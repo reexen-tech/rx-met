@@ -22,6 +22,7 @@ from aimet_onnx.quantization_roles import QuantizationInputRoles
 from aimet_onnx.math_scalar_constants import scalar_constant_values
 from .validation import validate_quantizer_state
 from .linear import linear_groups, validate_legacy_linear_boundaries
+from .gemm import validate_gemm_coefficients
 from .conv_bn import conv_bn_groups
 
 _FLOAT_TENSOR_TYPES = frozenset({
@@ -249,6 +250,7 @@ class CompilerEncodingConverter:
                     changed = True
 
     def convert(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        validate_gemm_coefficients(self.original_model)
         validate_legacy_linear_boundaries(self.original_model)
         for group in conv_bn_groups(self.original_model).values():
             parameters = [*group['conv_param_tensors'], *group['bn_param_tensors']]

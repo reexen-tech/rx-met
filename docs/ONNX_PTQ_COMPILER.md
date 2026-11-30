@@ -114,8 +114,9 @@ ONNX 示例从 Speech Commands v0.02 抽样并提取 MFCC，数据集和前处�
 自动生成的校准与验证 MFCC 分别写入 `mfcc_feeds/calib/` 和 `mfcc_feeds/val/`，标签记录在 `mfcc_feeds/manifest.json`。
 
 命令退出码为 0，日志输出“量化流程完成”及 metadata 路径，并生成下述配套文件，
-即表示标准示例完成。`<prefix>.meta.json` 中的 `coverage`、`clean_onnx_vs_fp32`
-用于进一步确认制品完整性与输出一致性；执行 Po2 后另记录 `all_power_of_2` 等转换结果。
+即表示标准示例完成。`<prefix>.meta.json` 的 `evaluation` 记录各阶段的评估结果，
+其中 `reloaded` 是重新加载后的结果；有分类标签时包含任务精度。
+执行 Po2 后另记录 `all_power_of_2` 等转换结果。
 
 ## 输出
 
@@ -128,16 +129,19 @@ ONNX 示例从 Speech Commands v0.02 抽样并提取 MFCC，数据集和前处�
 - `<prefix>.json`：编译器的节点输入、输出和参数编码；
 - `<prefix>.aimet.encodings`：用于重载的 AIMET 原始编码；
 - `<prefix>.encodings`：底层 QuantSim 导出保留的 AIMET 原始编码；
-- `<prefix>.meta.json`：输入 shape、校准数量、覆盖率、所选转换及各阶段的输出比较。
+- `<prefix>.meta.json`：输入 shape、校准数量、所选转换及各阶段的评估结果。
 
-metadata 记录实际执行的量化阶段。恢复验证始终比较实际导出前的
-最终量化输出，不要求存在 Po2 阶段。
+示例 metadata 记录实际执行的量化阶段及重新加载后的评估，不要求存在 Po2 阶段。
 
 导出时自动补全 `graph.value_info`。中间张量可以保留符号维度，标量使用零维 shape；
 无法推导 dtype、rank 或维度时会报错。重载检查使用磁盘中已有的标注。
 
 ONNX 的 `aimet_onnx.rx_ptq.export_onnx_json()` 返回 `onnx`、`encodings`、`aimet_encodings`
 路径及 `coverage`、`onnx_shapes` 报告；原入口 `export_onnx_compiler_artifacts()` 保留原参数与返回值。
+将该返回字典、一份模型输入和相同量化配置传给 `load_onnx_ptq_artifacts()`，可得到
+已加载编码、可直接推理的 QuantSim，无需再次校准。加载接口自动检查模型与编码的
+完整性、图映射和量化网格一致性，调用方不需要读取内部规范化报告。
+
 `run_onnx_ptq()` 则返回这三条路径和 `metadata` 路径，覆盖率与 shape 报告写入 metadata。
 需要逐样本结果时，可传入 `on_evaluation(stage, batches)`。每个已执行的 `fp32`、`ptq`、
 `po2` 阶段评估完成后调用一次，`batches` 按输入顺序保存每次前向的结果，每个结果列表按
@@ -150,7 +154,35 @@ ONNX 输出顺序包含 NumPy 数组。回调应只读使用这些数组，自�
 模型前抛出 `ValueError`。底层导出与恢复接口继续支持合法的 affine 网格。
 PyTorch 同名导出入口及其元组返回值见[导出与重载](Export_and_reload.md)。
 
+需要数值回归时，可使用 `verify_onnx_ptq_artifacts()` 比较重载输出与给定参考，或使用
+[独立制品对照工具](../scripts/README.md#cpu-与-gpu-制品对照)。这些检查由测试与验证流程
+承担；使用示例演示导出、加载和任务精度评估。
+
 ## 全连接量化边界
+
+对于标准 ONNX `Gemm`，`create_onnx_ptq_sim()` 在创建量化器前将非单位系数折入
+独占的 FP32 常量参数：`B′ = alpha × B`、`C′ = beta × C`，再将对应系数设为 1。
+`alpha` 只折入右侧权重 B；转置属性和参数名保留。参数可来自 initializer 或标准
+`Constant`。处理这类 Gemm 时，其 FP32 `Constant` 权重和偏置会转换为同名
+initializer，包括系数保持为 1 的一侧。没有 C 输入时，`beta` 直接规范为 1。
+原始输入文件及调用方提供的模型不变。
+
+后续权重校准、激活校准、bias 对齐和可选 Po2 转换均使用规范图，导出也保存该图
+及其编码，避免编译时再对使用旧网格的参数折叠系数。需要缩放的参数若为动态输入、
+可被模型输入覆盖、非 FP32、含非有限值，或缩放后发生 FP32 溢出，会明确报错。
+零、负系数可用于符合上述条件的独占参数；其他位宽、参数形状和 bias 网格约束
+继续按现有量化配置与校验执行。
+
+非单位系数涉及共享常量参数时暂不自动处理：矩阵输入的 `alpha != 1` 或偏置的
+`beta != 1` 若涉及多个使用端口，会报错并列出参数名、系数及使用位置；参数同时
+作为图输出也计入共享用途。该检查覆盖 initializer 和标准 `Constant` 的直接使用，
+包括零、负系数和多个消费者使用相同非单位系数的情况，不自动复制共享参数。
+单位系数的参数共享继续遵循原有位宽、通道轴和 bias 网格一致性检查。
+
+编译器编码导出和 `load_onnx_ptq_artifacts()` 拒绝仍保留非单位 Gemm 系数的图；
+`verify_onnx_ptq_artifacts()` 复用同一加载检查。
+已有这类 ONNX 与编码时，应从原始浮点模型重新创建 QuantSim 并校准；不能在导出或
+恢复时才折叠参数，也不能把旧编码套到规范图。
 
 `create_onnx_ptq_sim()` 在建立量化器前将可证明等价的 `MatMul -> Add(bias)`
 规范为完整全连接，只在 `xW+b` 后量化输出，与 PyTorch 标准 `nn.Linear` 一致。
@@ -172,12 +204,15 @@ Gemm 保留原 MatMul 节点名，原 Add 别名、形状与规范化映射保�
 `QuantizedLinear` 类型规则继续区分激活和权重。会丢失的内部端口配置、冲突配置
 和共享 bias 的不兼容累加器网格在修改前拒绝。显式关闭 bias 量化的配置继续保留。
 
-`run_onnx_ptq()` 使用全部校准和验证输入检查原始图与规范图的 FP32 输出，要求
-有限值且满足 `atol=1e-6, rtol=1e-5`。超限失败，不自动放宽；此门槛仅用于浮点
-规范化，不用于放宽量化结果。规范图与导出 Clean ONNX 仍要求输出精确相同，
-量化编码及重载输出继续使用原有严格检查。metadata 的 `linear_normalization`
-记录映射和浮点误差，`clean_onnx_vs_fp32` 保留对原始图的真实比较，
-`clean_onnx_vs_normalized_fp32` 记录导出精确检查。
+创建 QuantSim 时先用 `dummy_input` 检查原始图与规范图的 FP32 输出；
+`run_onnx_ptq()` 的内部验证还使用全部校准和验证输入检查，要求输出有限且满足
+`atol=1e-6, rtol=1e-5`。该容差允许系数折叠改变浮点运算顺序产生的舍入差异；超限
+失败，不自动放宽，也不用于放宽量化结果。该封装流程还要求规范图与导出 Clean ONNX
+输出精确相同，并严格检查量化编码及重载输出。`run_onnx_ptq()` metadata 的
+`linear_normalization` 记录映射、`gemm_coefficients` 系数折叠记录和浮点误差，
+`clean_onnx_vs_fp32` 保留对原始图的真实比较，
+`clean_onnx_vs_normalized_fp32` 记录导出精确检查。测试或独立验证工具可调用
+`verify_onnx_normalization()` 复用浮点等价检查，获得规范图输出和比较报告。
 
 模型结构变化后需重新生成配套 ONNX 和 JSON，不能把旧编码单独套到新模型。
 

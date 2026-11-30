@@ -5,7 +5,7 @@
 包含一次前向所需的全部输入。用首份 feed 创建 QuantSim，应用混合精度配置后将
 校准 feeds 交给 sim.compute_encodings。校准后对齐 bias，比较浮点和量化输出。
 示例还演示了后端要求 Power-of-2 时如何转换 scale、重新对齐 bias。
-export_onnx_json 导出产物，verify_onnx_ptq_artifacts 验证恢复后的量化输出。
+export_onnx_json 导出产物，load_onnx_ptq_artifacts 加载后可继续推理和评估任务精度。
 已有 ONNX 和校准目录的项目也可直接调用 aimet_onnx.rx_ptq.run_onnx_ptq。
 
 在 KWS 示例的工作目录中自动读取最近一次成功的 GRU ONNX 导出：
@@ -52,10 +52,9 @@ from aimet_onnx.rx_ptq import (
     evaluate_onnx_dataset,
     export_onnx_json,
     force_model_io_quantizers,
+    load_onnx_ptq_artifacts,
     load_onnx_ptq_inputs,
     load_onnx_validation_inputs,
-    run_onnx_feed,
-    verify_onnx_ptq_artifacts,
     write_onnx_ptq_metadata,
 )
 from aimet_common.run_context import execution
@@ -431,18 +430,10 @@ def _run_onnx_ptq(run, args) -> None:
         }
 
     # ------------------------------------------------------------------
-    # 步骤 6: QAT 微调
-    #   ONNX PTQ 直接使用已训练的权重，此阶段仅打印提示。
-    # ------------------------------------------------------------------
-    with stage("步骤 6: QAT 微调", timings):
-        print("ONNX 直量化路径没有 QAT，跳过 freeze_quantizer_parameters / finetune")
-
-    # ------------------------------------------------------------------
-    # 步骤 7: 保存量化产物
+    # 步骤 6: 保存量化产物
     #   导出 clean ONNX 和部署所需的编译器 JSON，同时保存可重载的 AIMET 原始编码。
     # ------------------------------------------------------------------
-    with stage("步骤 7: 保存量化产物", timings):
-        quantized_batches = [run_onnx_feed(sim, feed) for feed in evaluation_feeds]
+    with stage("步骤 6: 保存量化产物", timings):
         artifacts = export_onnx_json(
             sim, original_model, run.exports, filename_prefix
         )
@@ -450,35 +441,23 @@ def _run_onnx_ptq(run, args) -> None:
         print(f"ONNX 模型 (.onnx): {artifacts['onnx']}")
         print(f"量化参数 (.json):  {artifacts['encodings']}")
         print(f"原始 AIMET 编码 (调试参考): {artifacts['aimet_encodings']}")
-        print(
-            "coverage: "
-            f"{artifacts['coverage']['mapped_quantizers']}/"
-            f"{artifacts['coverage']['enabled_quantizers']}"
-        )
 
     # ------------------------------------------------------------------
-    # 步骤 8: 重新加载并验证
-    #   同时检查浮点图、恢复后的量化输出和 compiler encodings。
+    # 步骤 7: 重新加载并评估
+    #   使用导出接口返回的产物加载模型，再用相同验证集评估任务精度。
     # ------------------------------------------------------------------
-    with stage("步骤 8: 重新加载并验证", timings):
-        _, clean_evaluation = evaluate_onnx_dataset(
-            artifacts["onnx"], evaluation_feeds, reference=fp32_batches, providers=providers
-        )
-        clean_report = clean_evaluation["comparison"]
-        print_compare_report("clean ONNX vs FP32", clean_report)
-        if any(item["max_abs"] > 0 for item in clean_report):
-            raise RuntimeError("clean ONNX 与 FP32 不一致，请检查 export 是否改图")
-        reload_report = verify_onnx_ptq_artifacts(
-            artifacts, evaluation_feeds[0], quantized_batches[0], config_file=str(config_file),
+    with stage("步骤 7: 重新加载并评估", timings):
+        restored = load_onnx_ptq_artifacts(
+            artifacts, evaluation_feeds[0], config_file=str(config_file),
             param_type=PARAM_TYPE, activation_type=ACTIVATION_TYPE,
             quant_scheme=QUANT_SCHEME, percentile_value=PERCENTILE_VALUE,
             providers=providers,
-            validation_feeds=evaluation_feeds, expected_validation_outputs=quantized_batches,
-            validation_labels=validation_labels,
         )
-        print_compare_report("恢复后的量化输出 vs 保存前", reload_report)
-        print_accuracy_report("恢复验证", reload_report[0])
-        print("✅ ONNX 维度、量化输出和 compiler encodings 恢复验证通过")
+        _, reload_evaluation = evaluate_onnx_dataset(
+            restored, evaluation_feeds, labels=validation_labels, providers=providers)
+        evaluations['reloaded'] = reload_evaluation
+        print(f"重新加载后完成 {reload_evaluation['feed_count']} 份样本推理")
+        print_accuracy_report("重新加载后的模型", reload_evaluation)
 
     metadata_path = write_onnx_ptq_metadata(
         run.exports,
@@ -500,13 +479,9 @@ def _run_onnx_ptq(run, args) -> None:
             "percentile_value": PERCENTILE_VALUE,
             "align_bias_scale": True,
             "bias_bitwidth": BIAS_BITWIDTH,
-            "coverage": artifacts["coverage"],
-            "onnx_shapes": artifacts["onnx_shapes"],
             "ptq_vs_fp32": ptq_report,
             "bias_align": bias_report,
             **po2_metadata,
-            "clean_onnx_vs_fp32": clean_report,
-            "restored_quantized_vs_pre_export": reload_report,
             "onnx": str(artifacts["onnx"]),
             "compiler_encodings": str(artifacts["encodings"]),
             "aimet_encodings": str(artifacts["aimet_encodings"]),

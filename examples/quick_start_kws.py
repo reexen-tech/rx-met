@@ -4,7 +4,7 @@ PyTorch 量化脚本参考实现：用 RX-MET 量化 kws_streaming 的 att_mh_rn
 编写自己的脚本时，先读 _run_kws()。它从浮点训练开始，创建 QuantizationSimModel，
 设置位宽，在 compute_encodings() 中校准，再对齐 INT32 bias（Sb = Sx * Sw）。
 示例随后演示按部署要求选用的 Power-of-2 转换和 QAT 微调，保存主权重、导出
-ONNX 和配套编码 JSON，并重建 QuantSim 比较同一输入的输出。已有浮点检查点、
+ONNX 和配套编码 JSON，并重建 QuantSim 加载权重和编码、评估任务精度。已有浮点检查点、
 只做 PTQ 时，读 _run_kws_ptq()。源码仓库中的 docs/PyTorch_quantization.md 提供自有模型的接入模板。
 
 接入自己的模型时，对照以下实现替换项目代码：
@@ -16,7 +16,7 @@ ONNX 和配套编码 JSON，并重建 QuantSim 比较同一输入的输出。已
       为自己的模型提供实际推理前处理后的代表性样本，dummy_input、校准前向与
       ONNX 导出应采用相同的输入格式。此例校准取自关闭随机增强的训练集。
     * 训练与验证：qat_finetune() 在 sim.model 上计算分类损失，evaluate() 比较分类
-      准确率。按任务替换训练循环、损失和指标，再比较各量化阶段的输出与精度。
+      准确率。按任务替换训练循环、损失和指标，再比较各量化阶段的任务精度。
 
 本例按 google-research/kws_streaming/models/att_mh_rnn.py 搭建卷积、两层双向
 QuantGRU 或 QuantLSTM（每方向 128 单元）、四头注意力和分类层。Speech Commands
@@ -451,7 +451,6 @@ def _run_kws_ptq(args, run):
         po2_report = apply_power_of_2_workflow(sim.model, align_bias_scale=False, verbose=True)
         align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
         stage_outputs["po2"] = outputs(sim.model)
-    expected_output = outputs(sim.model)
     checkpoint = run.checkpoints / "att_mh_rnn_kws_ptq.pth"
     save_checkpoint(sim.get_original_model(sim.model, qdq_weights=False), checkpoint, args.rnn_type,
                     speech_features=frontend)
@@ -468,7 +467,6 @@ def _run_kws_ptq(args, run):
     load_quantizer_encodings(restored.model, load_path=str(enc_path), skip_if_not_found=False,
                              allow_overwrite=False, verbose=True)
     stage_outputs["restored"] = outputs(restored.model)
-    restore_delta = float(np.abs(stage_outputs["restored"] - expected_output).max())
     metadata = {
         "mode": "ptq-only", "device": str(DEVICE), "rnn_type": args.rnn_type,
         "fp_checkpoint": str(args.fp_checkpoint.resolve()),
@@ -477,7 +475,6 @@ def _run_kws_ptq(args, run):
         "validation_dir": str(validation_dir.resolve()), "validation_count": len(validation),
         "calibration_sha256": hashlib.sha256(b"".join(feed["input"].tobytes() for feed in waveform_feeds)).hexdigest(),
         "validation_sha256": hashlib.sha256(b"".join(feed["input"].tobytes() for feed in waveform_validation)).hexdigest(),
-        "restore_max_abs": restore_delta, "restore_atol": 1e-5, "restore_rtol": 1e-4,
         "onnx": str(onnx_path), "encodings": str(enc_path),
     }
     if po2_report is not None:
@@ -485,16 +482,17 @@ def _run_kws_ptq(args, run):
     if labels is not None:
         metadata["accuracy"] = {name: classification_accuracy([[array]], labels)
                                 for name, array in stage_outputs.items()}
+        for name, report in metadata["accuracy"].items():
+            print(f"{name} 分类精度: {report['top1_accuracy'] * 100:.2f}%")
     (run.exports / "att_mh_rnn_kws_ptq.metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    np.testing.assert_allclose(stage_outputs["restored"], expected_output, atol=1e-5, rtol=1e-4)
-    print(f"PTQ-only 完成；恢复误差: {restore_delta:.6g}")
+    print(f"PTQ-only 完成；已重新加载量化模型并评估 {len(validation)} 份输入")
     print("最终产物请配套使用 .onnx 模型和 .json 量化参数：")
     print(f"ONNX 模型 (.onnx): {onnx_path}")
     print(f"量化参数 (.json):  {enc_path}")
 
 
 # ============================================================================
-# 主流程：标准 RX-MET 量化 + 加载验证
+# 主流程：标准 RX-MET 量化 + 加载评估
 # ============================================================================
 def main(argv=None):
     args = parse_args(argv)
@@ -603,12 +601,6 @@ def _run_kws(args, run):
         # 主权重与量化参数分开保存；避免检查点依赖 QuantSim 的内部 Python 状态。
         original_model = sim.get_original_model(sim.model, qdq_weights=False)
         save_checkpoint(original_model, qat_state_pth, args.rnn_type, speech_features=frontend)
-        # 在导出前保留测试样本的输出，恢复后比较数值而不只比较准确率。
-        reload_input = next(iter(loaders["test"]))[0].to(DEVICE)
-        sim.model.eval()
-        with torch.no_grad():
-            expected_output = sim.model(reload_input).detach().clone()
-
         sim.model.cpu().eval()
         onnx_path, enc_path = export_onnx_json(
             sim,
@@ -623,7 +615,7 @@ def _run_kws(args, run):
         print(f"ONNX 模型 (.onnx): {onnx_path}")
         print(f"量化参数 (.json):  {enc_path}")
 
-    with stage("步骤 8: 重新加载并验证", timings):
+    with stage("步骤 8: 重新加载并评估", timings):
         fresh_model = _new_model(args.rnn_type).eval()
         fresh_prepared = prepare_model(fresh_model)
         load_checkpoint(fresh_prepared, qat_state_pth, args.rnn_type, DEVICE, speech_features=frontend)
@@ -649,23 +641,13 @@ def _run_kws(args, run):
             verbose=True,
         )
 
-        fresh_sim.model.eval()
-        with torch.no_grad():
-            restored_output = fresh_sim.model(reload_input)
-        torch.testing.assert_close(restored_output, expected_output, atol=1e-5, rtol=1e-4)
-        print(f"恢复输出最大绝对误差: {(restored_output - expected_output).abs().max().item():.6g}")
         reload_accuracy = evaluate(fresh_sim.model, loaders["test"], DEVICE)
-        gap = abs(qat_accuracy - reload_accuracy) * 100
         print(f"QAT 保存前精度:    {qat_accuracy * 100:.2f}%")
         print(f"重新加载后精度:    {reload_accuracy * 100:.2f}%")
-        if gap < 0.5:
-            print(f"✅ 精度差异 {gap:.3f}%，加载验证通过")
-        else:
-            raise RuntimeError(f"恢复前后精度差异 {gap:.3f} 个百分点，检查点验证失败")
 
     print_accuracy_summary(fp_accuracy, ptq_accuracy, po2_accuracy, qat_accuracy, reload_accuracy)
     print_stage_timings(timings)
-    print("\n量化流程完成（已通过加载验证）\n")
+    print("\n量化流程完成\n")
 
 
 if __name__ == "__main__":

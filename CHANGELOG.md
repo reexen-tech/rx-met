@@ -8,10 +8,13 @@
 
 ### Added
 
+- ONNX PTQ 新增 `load_onnx_ptq_artifacts()`，加载同次导出的模型与编码后返回可推理的 QuantSim，并在库内检查图映射、覆盖率和量化网格一致性。
 - `run_onnx_ptq()` 支持 `on_evaluation(stage, batches)`，按实际执行的 FP32、PTQ 和 Po2 阶段交付各评估批次的输出，由调用方决定如何使用和归档。
 
 ### Changed
 
+- KWS 和 ONNX PTQ 使用示例聚焦校准、任务精度、导出和加载，移除内部规范化报告及逐值恢复断言；ONNX 示例 metadata 用 `evaluation.reloaded` 记录加载后的评估，完整数值回归继续由测试和独立验证流程执行。
+- RX ONNX PTQ 在校准前将 Gemm 的非单位 `alpha`、`beta` 折入独占 FP32 常量权重和偏置，再导出同一规范图及编码；涉及共享常量参数时明确报错，暂不自动复制。仍带非单位系数的旧 ONNX 与编码需重新校准，不能在导出或恢复时临时折叠。
 - PyTorch v2 整数 QuantSim 默认启用已有 QuantGRU / QuantLSTM 的内部量化，仅使用基础配置时也会参与量化；混合精度配置继续支持显式禁用和位宽覆盖。恢复循环层保持浮点的阶段时，需在创建 QuantSim 后、加载编码前重新应用禁用设置。
 - KWS 和 ONNX PTQ 示例的逐样本推理归档迁至独立验证工具，CPU/CUDA 对照继续比较三个阶段的输出，并验证导出后的重载结果。
 - KWS 公共定义拆分为 `examples/common/kws_data.py` 和 `kws_model.py`，分别提供数据前处理与模型、检查点支持，两个示例独立调用这些模块。

@@ -1,6 +1,6 @@
 # 运行示例
 
-两份代码示例都演示了导出和重新加载，便于在自己的项目中检查量化结果。
+两份代码示例展示准备模型、校准、可选 QAT、导出和重新加载，并评估量化前后的任务精度。
 
 - 为 PyTorch 模型编写量化代码时，可从 [quick_start_kws.py](quick_start_kws.py) 看如何把量化接入训练循环。
 - 已有静态 ONNX 时，可从 [quick_start_onnx_ptq.py](quick_start_onnx_ptq.py) 看如何用校准数据做 PTQ。
@@ -18,7 +18,7 @@
 | `prepare_model()` 和 `quantsim.QuantizationSimModel` | 参考示例用 `aimet_torch.model_preparer.prepare_model` 准备模型，再用符合模型输入格式的 `dummy_input` 创建 QuantSim。`prepare_model()` 里的 FX 排除项和 `configure_attention_quantizers()` 中按层名共享编码的处理针对 KWS 网络，换模型时按实际结构决定是否需要。 |
 | 校准和 PTQ 评估 | 用 `apply_mixed_precision_bitwidth` 为模型应用位宽配置。在 `aimet.nn.compute_encodings(sim.model)` 上下文中，让自己的校准数据经过 `sim.model`，再调用 `align_bias_scale` 并用自己的验证集评估。脚本中的 `aimet` 是 `aimet_torch.v2` 的导入别名。 |
 | QAT 微调 | 需要 QAT 时，参考 `freeze_quantizer_parameters` 和 `qat_finetune()`，使用项目自己的训练数据、损失函数和优化器微调 `sim.model`。 |
-| 导出和恢复 | 参考 `aimet_torch.rx_export.export_onnx_json` 中的 `export_onnx_json` 导出浮点 ONNX 与配套的量化 JSON。另存模型权重，按相同配置重建 QuantSim，加载权重和编码，用同一输入比较导出前和恢复后的输出。 |
+| 导出和恢复 | 参考 `aimet_torch.rx_export.export_onnx_json` 中的 `export_onnx_json` 导出浮点 ONNX 与配套的量化 JSON。另存模型权重，按相同配置重建 QuantSim，加载权重和编码后继续推理、评估任务精度。 |
 
 **试跑 GRU 示例。** 按应用包 README 复制示例并启动 CUDA 容器。将 [Speech Commands v0.02](https://storage.googleapis.com/download.tensorflow.org/data/speech_commands_v0.02.tar.gz) 解压到宿主机挂载的数据目录，然后在容器的 `/workspace` 执行：
 
@@ -32,7 +32,7 @@ python3 examples/quick_start_kws.py \
 
 ### 从浮点检查点运行 PTQ
 
-只做校准和 PTQ 时，可阅读同一脚本的 `_run_kws_ptq()`：它先加载浮点权重，再校准、评估、导出并验证恢复结果。用本示例的浮点检查点试跑时，在上面的命令中加上 `--ptq-only --fp-checkpoint /models/model_fp_kws.pth`，模型类型与检查点保持一致。CPU 包支持这一模式，运行时另加 `--device cpu`。
+只做校准和 PTQ 时，可阅读同一脚本的 `_run_kws_ptq()`：它先加载浮点权重，再校准、评估、导出，最后重新加载模型。用本示例的浮点检查点试跑时，在上面的命令中加上 `--ptq-only --fp-checkpoint /models/model_fp_kws.pth`，模型类型与检查点保持一致。CPU 包支持这一模式，运行时另加 `--device cpu`。
 
 ## ONNX PTQ：量化已有模型
 
@@ -40,9 +40,13 @@ python3 examples/quick_start_kws.py \
 
 1. **准备输入。** 示例用 `load_onnx_ptq_inputs` 读取模型和已完成前处理的样本。写自己的数据加载器时，每次前向将处理后的数组组织成 `{输入名: NumPy 数组}` 字典，各输入的形状（含 batch 维）和 dtype 与 ONNX 一致。验证数据和评估指标按自己的任务准备。
 2. **创建 QuantSim 并校准。** 参考 `create_onnx_ptq_sim`，用模型和第一份输入创建 QuantSim，再设置位宽和输入输出量化器。脚本用 `sim.compute_encodings(feeds)` 遍历校准输入，随后用 `align_onnx_bias_scale` 对齐 bias。Po2 转换按目标后端需要选用。
-3. **导出并验证。** 参考 `export_onnx_json` 导出 ONNX 和编译器量化参数，用 `verify_onnx_ptq_artifacts` 比较恢复前后的输出。示例在有分类验证标签时计算 Top-1。换成其他任务时，可用 `evaluate_onnx_dataset` 返回的输出计算自己的指标。
+3. **导出和加载。** 参考 `export_onnx_json` 导出 ONNX 和编译器量化参数，再用 `load_onnx_ptq_artifacts` 加载同次导出的模型和编码。示例在有分类验证标签时计算 Top-1。换成其他任务时，可用 `evaluate_onnx_dataset` 返回的输出计算自己的指标。
 
 若项目已有静态 ONNX 和预处理好的校准样本目录，也可从 `aimet_onnx.rx_ptq` 直接导入 `run_onnx_ptq` 调用封装流程。该接口默认使用 CPU provider；示例脚本的 `choose_providers()` 演示了如何选择 CUDA provider。
+
+输入模型中 Gemm 的非单位 `alpha` / `beta` 由库在校准前自动处理，支持独占的
+FP32 常量权重和偏置；共享参数的这类用法暂时报错，详见
+[全连接量化边界](../docs/ONNX_PTQ_COMPILER.md#全连接量化边界)。已有非单位系数模型的旧编码需要重新校准。
 
 **试跑 ONNX 示例。** 在包含已复制的 `examples/` 目录和 `output/quick_start_kws/gru/` 成功运行记录的工作目录中，将 Speech Commands v0.02 挂载到 `/datasets/speech_commands_v0.02`，执行：
 

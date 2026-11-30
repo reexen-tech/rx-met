@@ -24,10 +24,13 @@ from .compiler_encodings import CompilerEncodingConverter
 from .conv_bn import apply_conv_bn_boundaries
 from .evaluation import evaluate_onnx_dataset, load_onnx_validation_inputs
 from .mixed_precision import apply_onnx_mixed_precision_bitwidth, validate_linear_quantizer_config
-from .linear import linear_groups, normalize_linear_graph, validate_legacy_linear_boundaries
+from .linear import (
+    linear_groups, normalize_linear_graph, validate_legacy_linear_boundaries,
+)
 from .po2 import align_onnx_bias_scale, apply_power_of_2_workflow, disable_onnx_bias_quantizers
 from .execution import ptq_execution_providers
 from .validation import validate_quantizer_state
+from .gemm import normalize_gemm_coefficients, validate_gemm_coefficients
 
 _EXAMPLES_CONFIG = Path(__file__).resolve().parent / "config"
 if not _EXAMPLES_CONFIG.is_dir():
@@ -68,6 +71,24 @@ def _check_linear_float_equivalence(reference, actual, *, atol=1e-6, rtol=1e-5):
 def _float_session(model, providers):
     import onnxruntime as ort
     return ort.InferenceSession(model.SerializeToString(), providers=ptq_execution_providers(providers))
+
+
+def verify_onnx_normalization(
+    sim: Any,
+    original_model: onnx.ModelProto,
+    feeds: Sequence[Dict[str, np.ndarray]],
+    *,
+    reference_batches: Sequence[Sequence[np.ndarray]] | None = None,
+    providers: Sequence[str] = ("CPUExecutionProvider",),
+) -> tuple[List[List[np.ndarray]], List[Dict[str, Any]]]:
+    """Check all supplied feeds and return normalized FP32 outputs and the report."""
+    if reference_batches is None:
+        reference_batches, _ = evaluate_onnx_dataset(
+            _float_session(original_model, providers), feeds, providers=providers)
+    normalized, _ = evaluate_onnx_dataset(
+        _float_session(sim._rx_normalized_model, providers), feeds, providers=providers)
+    report = _check_linear_float_equivalence(reference_batches, normalized)
+    return normalized, report
 
 
 def _enforce_linear_boundaries(sim, model):
@@ -192,11 +213,13 @@ def create_onnx_ptq_sim(
     """Create QuantSim, force IO quantizers, then set RX percentile."""
     from .input_quantization import InputQuantizationSim
 
-    normalized_model = normalize_linear_graph(original_model)
+    linear_groups(original_model)  # Validate persisted aliases before changing any Gemm attributes.
+    normalized_model, gemm_coefficients = normalize_gemm_coefficients(original_model)
+    normalized_model = normalize_linear_graph(normalized_model)
     groups = linear_groups(normalized_model)
     validate_linear_quantizer_config(normalized_model, config_file)
     normalization_report = []
-    if groups:
+    if groups or gemm_coefficients:
         reference = _float_session(original_model, providers).run(None, dummy_input)
         actual = _float_session(normalized_model, providers).run(None, dummy_input)
         normalization_report = _check_linear_float_equivalence([reference], [actual])
@@ -216,6 +239,7 @@ def create_onnx_ptq_sim(
     )
     sim._rx_normalized_model = normalized_model
     sim._rx_linear_groups = groups
+    sim._rx_gemm_normalization = gemm_coefficients
     sim._rx_linear_normalization_report = normalization_report
     force_model_io_quantizers(sim, normalized_model)
     if apply_conv_bn_boundaries(sim, normalized_model, config_file=config_file):
@@ -292,6 +316,63 @@ def export_onnx_json(
 
 
 @logged_operation(capture_config=False)
+def load_onnx_ptq_artifacts(
+    artifacts: Dict[str, Any],
+    dummy_input: Dict[str, np.ndarray],
+    *,
+    config_file: str | None,
+    param_type: str = "int8",
+    activation_type: str = "int8",
+    quant_scheme: str = "percentile",
+    percentile_value: float = 99.99,
+    providers: Sequence[str] = ("CPUExecutionProvider",),
+    work_dir: str | Path | None = None,
+) -> Any:
+    """Load exported artifacts into a ready QuantSim, checking graph and encodings.
+
+    ``artifacts`` is the dictionary returned by :func:`export_onnx_json` or
+    :func:`run_onnx_ptq`. No calibration or reference outputs are required.
+    When ``work_dir`` is omitted, the returned session owns its temporary files.
+    """
+    from aimet_onnx.quantsim import load_encodings_to_sim
+
+    model = onnx.load(str(artifacts["onnx"]))
+    validate_gemm_coefficients(model)
+    validate_onnx_shapes(model)
+    onnx.checker.check_model(str(artifacts["onnx"]), full_check=True)
+    try:
+        saved_payload = load_compiler_encodings(artifacts["encodings"])
+        validate_compiler_encoding_graph(model, saved_payload)
+    except ValueError as error:
+        raise RuntimeError(f"Saved compiler encodings failed strict validation: {error}") from error
+    coverage = artifacts.get("coverage")
+    if coverage is None:
+        if "metadata" not in artifacts:
+            raise ValueError("Artifact coverage is required; provide export artifacts or workflow metadata")
+        coverage = json.loads(Path(artifacts["metadata"]).read_text(encoding="utf-8"))["coverage"]
+    restored = create_onnx_ptq_sim(
+        model, dummy_input, config_file=config_file, param_type=param_type,
+        activation_type=activation_type, quant_scheme=quant_scheme,
+        percentile_value=percentile_value, providers=providers, work_dir=work_dir,
+    )
+    restored._rx_expected_quantizers = frozenset(
+        coverage["enabled_quantizer_names"]
+    )
+    restored._rx_expected_native_recurrent = frozenset(
+        coverage.get("enabled_native_recurrent_nodes", ())
+    )
+    load_encodings_to_sim(
+        restored, str(artifacts["aimet_encodings"]), strict=False,
+        allow_overwrite=False, disable_missing_quantizers=True,
+    )
+    validate_quantizer_state(restored)
+    loaded_payload, _ = CompilerEncodingConverter(restored, model).convert()
+    if loaded_payload != saved_payload:
+        raise RuntimeError("Restored quantizers do not match the saved compiler encodings")
+    return restored
+
+
+@logged_operation(capture_config=False)
 def verify_onnx_ptq_artifacts(
     artifacts: Dict[str, Any],
     feed: Dict[str, np.ndarray],
@@ -310,38 +391,14 @@ def verify_onnx_ptq_artifacts(
     validation_labels: Sequence[int] | None = None,
 ) -> List[Dict[str, Any]]:
     """Restore saved quantization, verify compiler grids, and compare outputs."""
-    from aimet_onnx.quantsim import load_encodings_to_sim
-
     if (validation_feeds is None) != (expected_validation_outputs is None):
         raise ValueError("Validation feeds and expected outputs must be supplied together")
-    model = onnx.load(str(artifacts["onnx"]))
-    validate_onnx_shapes(model)
-    onnx.checker.check_model(str(artifacts["onnx"]), full_check=True)
-    try:
-        saved_payload = load_compiler_encodings(artifacts["encodings"])
-        validate_compiler_encoding_graph(model, saved_payload)
-    except ValueError as error:
-        raise RuntimeError(f"Saved compiler encodings failed strict validation: {error}") from error
     with tempfile.TemporaryDirectory(prefix="rx-met-onnx-reload-") as work_dir:
-        restored = create_onnx_ptq_sim(
-            model, feed, config_file=config_file, param_type=param_type,
+        restored = load_onnx_ptq_artifacts(
+            artifacts, feed, config_file=config_file, param_type=param_type,
             activation_type=activation_type, quant_scheme=quant_scheme,
             percentile_value=percentile_value, providers=providers, work_dir=work_dir,
         )
-        restored._rx_expected_quantizers = frozenset(
-            artifacts["coverage"]["enabled_quantizer_names"]
-        )
-        restored._rx_expected_native_recurrent = frozenset(
-            artifacts["coverage"].get("enabled_native_recurrent_nodes", ())
-        )
-        load_encodings_to_sim(
-            restored, str(artifacts["aimet_encodings"]), strict=False,
-            allow_overwrite=False, disable_missing_quantizers=True,
-        )
-        validate_quantizer_state(restored)
-        loaded_payload, _ = CompilerEncodingConverter(restored, model).convert()
-        if loaded_payload != saved_payload:
-            raise RuntimeError("Restored quantizers do not match the saved compiler encodings")
         outputs = run_onnx_feed(restored, feed, providers)
         report = compare_outputs(expected_outputs, outputs)
         for index, (expected, actual) in enumerate(zip(expected_outputs, outputs)):
@@ -471,23 +528,22 @@ def run_onnx_ptq(
     )
     normalized_model = sim._rx_normalized_model
     groups = linear_groups(normalized_model)
+    gemm_coefficients = sim._rx_gemm_normalization
     normalized_reference_batches = reference_batches
-    normalization = {'groups': list(groups.values()), 'atol': 1e-6, 'rtol': 1e-5}
-    if groups:
-        normalized_session = _float_session(normalized_model, providers)
-        calibration_reference = reference_batches
-        if evaluation_feeds is not feeds:
-            calibration_reference, _ = evaluate_onnx_dataset(model_path, feeds, providers=providers)
-        normalized_calibration, _ = evaluate_onnx_dataset(normalized_session, feeds, providers=providers)
-        normalization['calibration'] = _check_linear_float_equivalence(
-            calibration_reference, normalized_calibration)
+    normalization = {'groups': list(groups.values()), 'gemm_coefficients': gemm_coefficients,
+                     'atol': 1e-6, 'rtol': 1e-5}
+    if groups or gemm_coefficients:
+        normalized_calibration, normalization['calibration'] = verify_onnx_normalization(
+            sim, original_model, feeds,
+            reference_batches=reference_batches if evaluation_feeds is feeds else None,
+            providers=providers)
         if evaluation_feeds is feeds:
             normalized_reference_batches = normalized_calibration
+            normalization['evaluation'] = normalization['calibration']
         else:
-            normalized_reference_batches, _ = evaluate_onnx_dataset(
-                normalized_session, evaluation_feeds, providers=providers)
-        normalization['evaluation'] = _check_linear_float_equivalence(
-            reference_batches, normalized_reference_batches)
+            normalized_reference_batches, normalization['evaluation'] = verify_onnx_normalization(
+                sim, original_model, evaluation_feeds, reference_batches=reference_batches,
+                providers=providers)
     if bitwidth_config_file is None:
         bitwidth_config_file = str(DEFAULT_BITWIDTH_CONFIG)
     if bitwidth_config_file:
@@ -550,7 +606,7 @@ def run_onnx_ptq(
     )
     clean_report = clean_evaluation["comparison"]
     clean_normalized_report = clean_report
-    if groups:
+    if groups or gemm_coefficients:
         _, clean_normalized_evaluation = evaluate_onnx_dataset(
             artifacts['onnx'], evaluation_feeds, reference=normalized_reference_batches, providers=providers)
         clean_normalized_report = clean_normalized_evaluation['comparison']

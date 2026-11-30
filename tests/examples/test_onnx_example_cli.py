@@ -16,10 +16,56 @@ import onnx
 from onnx import helper
 
 from examples import quick_start_onnx_ptq as example
+from aimet_onnx.rx_ptq import pipeline
 from tests.support import onnx as fixtures
 
 
 class OnnxExampleCliTest(unittest.TestCase):
+    def test_scaled_gemm_is_normalized_before_example_calibration(self):
+        fixture = fixtures.OnnxFixture(self)
+        model = fixtures.make_graph()
+        model.graph.node[0].attribute.extend([
+            helper.make_attribute('alpha', .3), helper.make_attribute('beta', -.7)])
+        model_path = fixture.path / 'gemm.onnx'
+        onnx.save(model, model_path)
+        calibration, validation = fixture.path / 'calib', fixture.path / 'val'
+        calibration.mkdir()
+        validation.mkdir()
+        for index, offset in enumerate((0., 1.)):
+            np.save(calibration / f'{index}.npy', fixture.feed['x'] + offset)
+            np.save(validation / f'{index}.npy', fixture.feed['x'] + offset * .75)
+        mixed = fixture.path / 'mixed.json'
+        mixed.write_text('{}')
+        output = fixture.path / 'output'
+        exported_artifacts = {}
+        expected = []
+        feeds = [{'x': fixture.feed['x'] + offset} for offset in (0., .75)]
+        export = example.export_onnx_json
+
+        def capture(sim, *args, **kwargs):
+            expected.extend(pipeline.run_onnx_feed(sim, feed) for feed in feeds)
+            artifacts = export(sim, *args, **kwargs)
+            exported_artifacts.update(artifacts)
+            return artifacts
+
+        with patch.object(example, 'export_onnx_json', side_effect=capture):
+            example.main(['--device', 'cpu', '--model', str(model_path),
+                '--calib-dir', str(calibration), '--validation-dir', str(validation),
+                '--output-dir', str(output), '--prefix', 'gemm',
+                '--config-file', str(fixture.config), '--quant-config', str(mixed)])
+        metadata_path, = output.glob('*/exports/gemm.meta.json')
+        metadata = json.loads(metadata_path.read_text())
+        self.assertEqual(metadata['evaluation']['reloaded']['feed_count'], 2)
+        report = pipeline.verify_onnx_ptq_artifacts(exported_artifacts, feeds[0], expected[0],
+            config_file=str(fixture.config), quant_scheme=example.QUANT_SCHEME,
+            percentile_value=example.PERCENTILE_VALUE, validation_feeds=feeds,
+            expected_validation_outputs=expected)
+        self.assertTrue(all(entry['max_abs'] == 0 for entry in report))
+        exported = onnx.load(metadata_path.parent / 'gemm.onnx')
+        attrs = {attr.name: helper.get_attribute_value(attr) for attr in exported.graph.node[0].attribute}
+        self.assertEqual((attrs['alpha'], attrs['beta']), (1., 1.))
+        self.assertEqual(onnx.load(model_path).SerializeToString(), model.SerializeToString())
+
     def test_removing_entire_po2_stage_preserves_affine_bias_export_and_reload(self):
         fixture = fixtures.OnnxFixture(self)
         root = fixture.path
@@ -52,11 +98,11 @@ class OnnxExampleCliTest(unittest.TestCase):
         metadata_path, = (root / "output").glob("*/exports/affine.meta.json")
         self.assertFalse(list(metadata_path.parent.glob("*.npz")))
         metadata = json.loads(metadata_path.read_text())
-        self.assertEqual(set(metadata["evaluation"]), {"fp32", "ptq"})
+        self.assertEqual(set(metadata["evaluation"]), {"fp32", "ptq", "reloaded"})
         self.assertNotIn("po2_vs_fp32", metadata)
         self.assertNotIn("all_power_of_2", metadata)
         self.assertEqual(metadata["bias_align"]["modified"], 1)
-        self.assertTrue(all(item["max_abs"] == 0 for item in metadata["restored_quantized_vs_pre_export"]))
+        self.assertEqual(metadata['evaluation']['reloaded']['feed_count'], 2)
         payload = json.loads((metadata_path.parent / "affine.json").read_text())
         bias, weight = (payload["param_encodings"][name] for name in ("b", "w"))
         self.assertEqual(bias["bitwidth"], 32)
@@ -92,9 +138,7 @@ class OnnxExampleCliTest(unittest.TestCase):
             metadata = json.loads(metadata_path.read_text())
             for stage in ("fp32", "ptq", "po2"):
                 self.assertEqual(metadata["evaluation"][stage]["feed_count"], 2)
-            restored = metadata["restored_quantized_vs_pre_export"][0]
-            self.assertEqual(restored["value_count"], 2)
-            self.assertEqual(restored["max_abs"], 0)
+            self.assertEqual(metadata['evaluation']['reloaded']['feed_count'], 2)
             self.assertEqual(onnx.load(metadata_path.parent / "scalar.onnx").graph.output[0].type.tensor_type.shape.dim, [])
             self.assertIn("po2", metadata["evaluation"])
             self.assertNotIn("example", metadata)

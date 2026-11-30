@@ -1,10 +1,12 @@
 """ONNX export and strict restored-output validation."""
 
+import gc
 import json
+from pathlib import Path
 import unittest
 import numpy as np
 import onnx
-from aimet_onnx.rx_ptq import pipeline
+from aimet_onnx.rx_ptq import load_onnx_ptq_artifacts, pipeline
 from aimet_onnx.rx_ptq.po2 import apply_power_of_2_workflow
 from aimet_onnx.rx_ptq.input_quantization import input_quantizer
 
@@ -33,6 +35,24 @@ class OnnxArtifactsTest(unittest.TestCase):
                 artifacts, expected = self.fixture.artifacts(matmul_add=matmul_add, mixed=mixed)
                 report = self.fixture.verify(artifacts, expected)
                 self.assertTrue(all(item['max_abs'] == 0 for item in report))
+
+    def test_load_returns_ready_sim_with_owned_temporary_files(self):
+        artifacts, expected = self.fixture.artifacts(mixed=True)
+        restored = load_onnx_ptq_artifacts(artifacts, self.feed,
+            config_file=str(self.config), quant_scheme='tf')
+        gc.collect()
+        self.assertTrue(Path(restored.session.model_dir).is_dir())
+        actual = pipeline.run_onnx_feed(restored, self.feed)
+        for left, right in zip(actual, expected):
+            np.testing.assert_array_equal(left, right)
+
+    def test_load_uses_requested_work_directory(self):
+        artifacts, expected = self.fixture.artifacts()
+        directory = self.path / 'reload-work'
+        restored = load_onnx_ptq_artifacts(artifacts, self.feed,
+            config_file=str(self.config), quant_scheme='tf', work_dir=directory)
+        self.assertTrue((directory / 'model.onnx').is_file())
+        np.testing.assert_array_equal(pipeline.run_onnx_feed(restored, self.feed)[0], expected[0])
 
     def test_matmul_input_precision_survives_export_and_reload(self):
         fixture = fixtures.OnnxGraphFixture(self)
@@ -108,6 +128,11 @@ class OnnxArtifactsTest(unittest.TestCase):
                 self.assertEqual(bias['bitwidth'], 32)
                 sx = payload['activation_encodings']['fc']['input']['0']['scale']
                 np.testing.assert_array_equal(bias['scale'], np.asarray(weight['scale']) * sx)
+                restored = load_onnx_ptq_artifacts(result, self.feed,
+                    config_file=str(self.config), quant_scheme='tf')
+                final_stage = 'po2' if enable_po2 else 'ptq'
+                np.testing.assert_array_equal(pipeline.run_onnx_feed(restored, self.feed)[0],
+                                              stages[final_stage][0][0])
 
     def test_pipeline_requires_bias_alignment_before_loading_model(self):
         with self.assertRaisesRegex(ValueError, 'requires align_bias_scale=True'):

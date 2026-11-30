@@ -97,6 +97,8 @@ class KwsOptionalPo2Test(unittest.TestCase):
         original_load = example.load_quantizer_encodings
         restored_models = set()
         waveforms = torch.randn(2, example.TARGET_LEN) * .02
+        probe = torch.randn(2, *example.FEATURE_SHAPE)
+        exported_outputs = []
         data = TensorDataset(waveforms, torch.tensor([2, 3]))
         loader = DataLoader(data, batch_size=2, shuffle=False, num_workers=0)
         loaders = {name: loader for name in ('train', 'val', 'test', 'calib')}
@@ -115,12 +117,23 @@ class KwsOptionalPo2Test(unittest.TestCase):
             report = original_load(model, *args, **kwargs)
             restored_models.add(id(model))
             self.assert_bias_grid(model)
+            model.eval()
+            with torch.no_grad():
+                actual = model(probe.to(next(model.parameters()).device)).detach().cpu()
+            torch.testing.assert_close(actual, exported_outputs[-1], atol=1e-5, rtol=1e-4)
             return report
 
         exported = []
 
         def export(sim, *args, **kwargs):
             self.assert_bias_grid(sim.model)
+            original_device = next(sim.model.parameters()).device
+            try:
+                sim.model.to(self.device)
+                with torch.no_grad():
+                    exported_outputs.append(sim.model(probe.to(self.device)).detach().cpu())
+            finally:
+                sim.model.to(original_device)
             for name, module, operator in named_native_recurrent(sim.model):
                 if operator.onnx_type == 'GRU':
                     self.assertEqual(module.use_pot2_scale, not skip_po2)
@@ -178,7 +191,9 @@ class KwsOptionalPo2Test(unittest.TestCase):
                         if not skip_po2:
                             expected_stages.add('po2')
                         self.assertEqual(set(metadata['accuracy']), expected_stages)
-                        self.assertLessEqual(metadata['restore_max_abs'], 1e-5)
+                        self.assertNotIn('restore_max_abs', metadata)
+                        self.assertNotIn('restore_atol', metadata)
+                        self.assertNotIn('restore_rtol', metadata)
                         self.assertFalse((root / 'exports/outputs.npz').exists())
                     else:
                         self.assertTrue((root / 'checkpoints/att_mh_rnn_kws_qat.pth').is_file())

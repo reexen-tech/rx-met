@@ -13,10 +13,12 @@ from .pipeline import (
     export_onnx_compiler_artifacts,
     export_onnx_json,
     force_model_io_quantizers,
+    load_onnx_ptq_artifacts,
     load_onnx_ptq_inputs,
     run_onnx_feed,
     run_onnx_ptq,
     verify_onnx_ptq_artifacts,
+    verify_onnx_normalization,
     write_onnx_ptq_metadata,
 )
 
@@ -53,10 +55,12 @@ __all__ = [
     "inspect_model_inputs",
     "inspect_model_input_dtypes",
     "iter_calibration_feeds",
+    "load_onnx_ptq_artifacts",
     "load_onnx_ptq_inputs",
     "load_onnx_validation_inputs",
     "run_onnx_feed",
     "run_onnx_ptq",
     "verify_onnx_ptq_artifacts",
+    "verify_onnx_normalization",
     "write_onnx_ptq_metadata",
 ]
