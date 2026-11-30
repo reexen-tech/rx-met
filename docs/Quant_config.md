@@ -125,6 +125,39 @@ apply_mixed_precision_bitwidth(
 | `per_channel_quantization` | 校准前调整已有 `weight` 量化器的粒度；逐通道支持 Linear、Conv1d/2d/3d 和 `groups=1` 的 ConvTranspose1d/2d/3d |
 | `disable_quantization` | 是否禁用匹配模块的量化器 |
 
+### 静态 MatMul 的角色配置
+
+PyTorch QuantSim 自动规范化的静态 MatMul 按当前实际类型 `QuantizedLinear` 配置，
+与普通 Linear 使用同样的名称、类型、通配及默认匹配规则。原模块名称可保留用于定位；
+原图来源和端口信息只用于转换记录、导出与诊断，不改变 JSON2 字段的含义。
+
+`weight_bitwidth` 设置权重，`input_bitwidth` 设置唯一激活输入，
+`per_channel_quantization` 设置权重粒度。可使用统一的 Linear 类型规则：
+
+```json
+{
+  "layer_type_config": {
+    "QuantizedLinear": {
+      "weight_bitwidth": 8,
+      "input_bitwidth": 16,
+      "output_bitwidth": 16,
+      "per_channel_quantization": true
+    }
+  }
+}
+```
+
+已有上述规则时，无需再为原左常量 MatMul 添加特殊层配置。应删除此前为左常量编写的
+`input_bitwidths: [8,16]` 条目；如需单层覆盖，使用明确的 weight/input 字段。
+`input_signed`、`input_symmetric` 只设置激活，权重由 `weight_signed`、
+`weight_symmetric` 控制，不会因原图中的端口位置而隐式关联。
+
+PyTorch 的 `input_bitwidths` 和 `input_signeds` 按当前模块的输入量化器槽解释。
+列表超过实际输入数量会在修改量化器之前报错，防止多余字段被忽略。已规范化的
+Linear 只有一个激活输入，因此 `[8,16]` 和 `[16,8]` 都不是其合法输入列表；
+导出 ONNX 的右权重属于独立参数，不能据 ONNX 的两条输入边填写 Linear 的输入列表。
+普通双动态输入 MatMul 仍支持 `[8,16]` 等两端口配置。
+
 ### 整数符号与对称性
 
 Torch 和 ONNX 的整数量化默认使用 INT 和对称量化，JSON1 遗漏激活或参数的

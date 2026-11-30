@@ -9,6 +9,7 @@
 ### Added
 
 - ONNX PTQ 新增 `load_onnx_ptq_artifacts()`，加载同次导出的模型与编码后返回可推理的 QuantSim，并在库内检查图映射、覆盖率和量化网格一致性。
+- PyTorch QuantSim 自动将 FX 图中受支持的单侧静态矩阵 MatMul 规范化为权重算子，支持左右常量、singleton 广播与静态视图；无需用户改写模型。JSON2 按当前 QuantizedLinear 类型和 weight/input 角色配置，旧双端口特例需删除；超过实际输入数量的列表会报错。导出标准右权重 MatMul 及显式逐通道轴。旧逐张量量化状态需重新校准。
 - `run_onnx_ptq()` 支持 `on_evaluation(stage, batches)`，按实际执行的 FP32、PTQ 和 Po2 阶段交付各评估批次的输出，由调用方决定如何使用和归档。
 
 ### Changed

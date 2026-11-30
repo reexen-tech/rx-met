@@ -31,7 +31,9 @@ from .custom_gru_onnx import (
 from .postprocess import postprocess_all
 from .postprocess.io_utils import load_encodings, save_encodings
 from .parameter_names import restore_parameter_names
-from .linear import prepare_linear_export, restore_linear_names
+from .linear import (
+    finalize_static_matmul_encodings, prepare_linear_export, restore_linear_names,
+)
 from .validation import (
     collect_expected_encodings, observe_non_tensor_inputs, validate_exported_artifacts,
 )
@@ -283,6 +285,7 @@ def export_onnx_json(
         save_encodings(encodings, enc_out_path)
         export_recurrent_encodings(sim.model, onnx_path, enc_out_path)
         restore_parameter_names(onnx_path, original_model, expected_encodings)
+        finalize_static_matmul_encodings(onnx_path, enc_out_path, sim.model, expected_encodings)
         validate_exported_artifacts(
             onnx_path, enc_out_path, expected_encodings,
             scalar_inputs=scalar_inputs, reference_graph=reference_graph,

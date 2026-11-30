@@ -121,6 +121,24 @@ QuantLSTM 支持 `bias=False`。无 bias GRU 的接入选择见[循环层约束]
 权重与偏置名称保持对应，不新增中间量化位置，也不修改训练侧 QuantSim。
 乘一、加零和单输入 Concat 的量化边界保留在最终 ONNX。
 
+### 静态 MatMul
+
+PyTorch QuantSim 在校准前规范化的静态矩阵乘法，导出为标准右常量 MatMul。
+左常量路径通常含输入和输出的 Transpose，常量转置直接折叠进 initializer；不引入
+自定义 ONNX 算子。外部输入输出形状保持，内部节点和权重存储方向可能变化。
+
+内部 Linear 权重为 `[输出通道, 输入通道]`，ONNX 右权重为
+`[输入通道, 输出通道]`。逐通道 scale 的数量和顺序不变，最终编译器参数编码
+显式记录 `axis=1`；方阵也不能依赖 scale 数量猜测轴。
+权重位于 `param_encodings`，动态输入位于算子的 `input[0]`，同一权重边不重复
+生成另一份激活量化。布局变换沿用原量化网格。
+
+恢复时，从原浮点模型重建相同的准备/QuantSim 流程，再加载保存的量化模型
+`state_dict` 与编码。规范化后的主权重和 QuantSim 状态使用内部结构的键，不能直接
+严格加载到未经转换的原模型；已有原始浮点检查点仍在准备模型之前正常加载。
+从旧双输入逐张量配方切换到新权重逐通道配方时需重新校准，不能沿用旧冻结编码
+或直接承诺旧优化器状态续训。工具执行的转换见 `config/static_matmul.json`。
+
 ### GELU
 
 `prepare_model()` 自动把 `nn.GELU` 和 `F.gelu` 替换为显式计算模块，保留
@@ -170,9 +188,12 @@ torch.save(
 )
 
 fresh_model = model_preparer.prepare_model(build_model().eval())
+template_sim = quantsim.QuantizationSimModel(fresh_model, **sim_options)
+master_model = template_sim.get_original_model(template_sim.model, qdq_weights=False)
+del template_sim
 state = torch.load("output/master_weights.pth", map_location="cpu", weights_only=True)
-fresh_model.load_state_dict(state, strict=True)
-fresh_sim = quantsim.QuantizationSimModel(fresh_model, **sim_options)
+master_model.load_state_dict(state, strict=True)
+fresh_sim = quantsim.QuantizationSimModel(master_model, **sim_options)
 fresh_sim.set_percentile_value(99.99)  # 使用 Percentile 时沿用保存侧的设置
 apply_mixed_precision_bitwidth(fresh_sim.model, config_file=bitwidth_config)
 load_quantizer_encodings(
@@ -184,9 +205,10 @@ load_quantizer_encodings(
 fresh_sim.model.eval()
 ```
 
-模型有自定义量化开关或输入量化策略时，还需在恢复侧重新应用，例如 KWS 的 attention
-量化器设置。`get_original_model()` 提取后的参数名须与准备后的目标模型一致；如果模型
-适配改变了命名或权重布局，需要显式迁移并校验，不可跳过不匹配项。
+模板 QuantSim 使目标主模型包含同样的内部规范化，即使原模型含左常量 MatMul，也能
+严格匹配保存的权重键。它仅用于重建拓扑，不需要校准。模型有自定义量化开关或输入量化
+策略时，还需在恢复侧重新应用，例如 KWS 的 attention 量化器设置。额外的项目自定义
+图改写也必须保持一致，不可跳过不匹配项。
 
 ### QuantSim state_dict
 

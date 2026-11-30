@@ -333,6 +333,11 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
             model = copy.deepcopy(model)
             in_place = True
 
+        # 在内部副本、创建量化器之前识别静态矩阵权重，让它接受正常的 W/A 配置。
+        # 用户无需改写原模型；先按普通输入量化再在导出时转置会留下错误的量化粒度。
+        from aimet_torch.static_matmul import normalize_static_matmuls
+        static_matmul_rewrites = normalize_static_matmuls(model)
+
         model = _convert_to_qmodel(model)
 
         from .fx_parameters import ParameterQuantizers, bind_parameter_quantizers
@@ -448,6 +453,12 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
                 config_file=config_file,
                 default_data_type=default_data_type,
             )
+
+        if static_matmul_rewrites:
+            # 将角色和形状映射写入同次 SDK 运行记录，用户无需从新图猜测原端口含义。
+            from aimet_common.run_context import get_run
+            get_run(self).snapshot_config(
+                {'version': 1, 'operators': static_matmul_rewrites}, 'static_matmul')
 
         bind_parameter_quantizers(self.model)
 

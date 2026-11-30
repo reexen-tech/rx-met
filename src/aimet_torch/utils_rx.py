@@ -619,6 +619,20 @@ def classify_unused_layer_type_config_keys(
     return sorted(ignored), sorted(unknown)
 
 
+def _validate_input_config_size(name, module, settings):
+    """在修改任何量化器之前校验当前模块的输入槽，拒绝多余的端口设置。"""
+    quantizers = getattr(module, 'input_quantizers', None)
+    if quantizers is None:
+        return
+    for field in ('input_bitwidths', 'input_signeds'):
+        values = settings.get(field)
+        if values is not None and len(values) > len(quantizers):
+            raise ValueError(
+                f'{name} ({type(module).__name__}).{field}: got {len(values)} entries, '
+                f'but the current module has {len(quantizers)} input quantizer slot(s); '
+                'configure parameters with weight_bitwidth/weight_signed instead of extra input entries'
+            )
+
 
 def _set_weight_granularity(module, per_channel, name):
     import copy
@@ -780,10 +794,14 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
     for name, module in sim_model.named_modules():
         if any(name == native or name.startswith(native + '.') for native in recurrent_names):
             continue
-        settings, _, _ = select_layer_config(name, type(module).__name__, layer_type_config, layer_name_config)
+        settings, _, _ = select_layer_config(
+            name, type(module).__name__, layer_type_config, layer_name_config,
+        )
         if settings is None and default_disable_quantization:
             continue
         settings = settings or {}
+        # 先完整校验当前量化模型，再统一应用设置，避免过期配置被部分执行。
+        _validate_input_config_size(name, module, settings)
         if settings.get('disable_quantization', False):
             continue
         bindings = [(role if role in ('weight', 'bias') else 'param', None, q)
@@ -818,7 +836,7 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
         matched_pattern = None
 
         layer_config, match_type, matched_pattern = select_layer_config(
-            name, module_type, layer_type_config, layer_name_config
+            name, module_type, layer_type_config, layer_name_config,
         )
         if match_type in ('name', 'pattern'):
             stats['name_matched_count'] += 1

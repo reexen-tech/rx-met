@@ -134,6 +134,28 @@ FX 参数及多输入模型时，先核对[图准备与导出约束](Export_and_
 项目 JSON 的 `layer_name_config`；名称查找、配置示例和生效校验见
 [按单个 PyTorch 算子设置位宽](Quant_config.md#按单个-pytorch-算子设置位宽)。
 
+### 静态矩阵乘法
+
+对准备后的 FX 图，QuantSim 在创建量化器之前自动识别单侧静态矩阵的 MatMul，
+并在内部转换为无 bias Linear。用户继续提供原模型；默认 `in_place=False` 在副本上转换。
+左常量的激活和输出方向由工具自动转置，模型外部的输入输出形状保持。
+矩阵权重走普通参数量化路径，粒度服从基础配置和混合精度覆盖；使用
+`per_channel_quantization=True` 可获得逐输出通道权重，激活继续使用逐张量量化。
+
+支持二维浮点矩阵、前导维全部为 1 的广播矩阵，以及可解析的静态形状/转置视图。
+单独使用的可训练参数保持可训练，固定 Tensor/buffer 保持冻结。前向中有写入的
+buffer 和被调用叶子模块的状态保持原计算。模型任意模块或全局注册了 forward/backward
+hook 时，整个模型跳过静态 MatMul 规范化；工具不能假定 hook 只读取数据。
+共享可训练权重、非 singleton 批量常量等尚不支持的改写明确报错。动态×动态的
+MatMul 不转为 Linear。运行目录的 `config/static_matmul.json` 记录已转换节点、
+原常量来源、形状、方向及权重轴。
+
+原节点名称保留用于定位，JSON2 按当前 QuantizedLinear 类型及 weight/input 角色配置；
+旧双端口特殊规则应删除，具体见
+[静态 MatMul 配置](Quant_config.md#静态-matmul-的角色配置)。转换后的量化模型状态
+具有新的权重与量化器名称；旧逐张量网格需要重新校准，不能直接用来恢复新的逐通道配方。
+导出图和检查点的对应关系见[静态 MatMul 导出](Export_and_reload.md#静态-matmul)。
+
 ## 3. 校准并评估 PTQ
 
 ```python
@@ -244,15 +266,19 @@ print("Master weights:", weights_path)
 
 ## 7. 严格恢复并比较结果
 
-这里保存的是准备后模型的主权重，因此先用相同方法准备新的模型、严格加载主权重，
-再创建 QuantSim 并加载配套编码。`skip_if_not_found=False` 会把部分加载失败转为异常，
+这里保存的是 QuantSim 提取的主权重，可能包含静态 MatMul 规范化后的内部键。
+先按相同流程创建一个模板 QuantSim，提取与保存侧一致的主模型，再严格加载主权重并重建
+最终 QuantSim。第二次创建沿用已规范化的拓扑，不重复转换。`skip_if_not_found=False` 会把部分加载失败转为异常，
 仍需检查加载统计和恢复结果；它不做反向覆盖检查，无法保证文件覆盖每个目标量化器。
 
 ```python
 fresh_model = model_preparer.prepare_model(build_model().to(device).eval())
+template_sim = create_sim(fresh_model)
+master_model = template_sim.get_original_model(template_sim.model, qdq_weights=False)
+del template_sim
 saved = torch.load(weights_path, map_location="cpu", weights_only=True)
-fresh_model.load_state_dict(saved["model"], strict=True)
-restored_sim = create_sim(fresh_model)
+master_model.load_state_dict(saved["model"], strict=True)
+restored_sim = create_sim(master_model)
 load_report = load_quantizer_encodings(
     restored_sim.model,
     load_path=encodings_path,
