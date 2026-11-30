@@ -357,6 +357,41 @@ Torch 的 FX 参数与普通参数复用同一套量化器创建规则。选择 
 和自定义模块的 weight/bias 同样按所设百分位校准。ONNX PTQ 按本次调用指定的方案
 校准，不通过 ONNX metadata 强制覆盖参数策略。
 
+## AdaRound：可选 PTQ 优化
+
+AdaRound 使用无标签校准样本优化权重的向上或向下取整选择，使量化层输出接近
+浮点层输出。Torch 和 ONNX 都提供独立接口；当前两个 quick-start 示例及
+`run_onnx_ptq()` 不调用 AdaRound，也没有启用它的命令行开关。自定义流程接入时，
+需按以下接口和条件处理。
+
+| 模型路径 | 接口与输入 | 结果 |
+| --- | --- | --- |
+| Torch | `aimet_torch.adaround.Adaround.apply_adaround(...)`；接收 `nn.Module`、`dummy_input`、包含校准 DataLoader 的 `AdaroundParameters` 及输出路径等参数 | 返回更新权重后的模型，另存权重量化编码，供后续 QuantSim 加载 |
+| ONNX | `aimet_onnx.apply_adaround(sim, inputs, ...)`；接收 ONNX QuantSim 和 `{输入名: NumPy 数组}` 样本集合 | 原地更新 sim 中的权重并冻结对应编码，重建推理 session |
+
+只有 ONNX 模型时也可使用 ONNX 接口；内部优化使用 PyTorch，不要求提供原始
+Torch 模型。Torch 版本支持 `Conv2d`、`ConvTranspose2d`、`Linear`；ONNX 版本
+支持带常量权重的二维 `Conv` / `ConvTranspose`、`Gemm` 和 `MatMul`。两者均不
+优化原生 GRU/LSTM 内部权重，因此 KWS 中的循环层误差不能由该模块直接解决。
+
+接入时须保持权重、量化网格和导出产物一致：
+
+- **按最终权重网格优化。** 位宽、通道粒度、scale 和 offset 要与部署配置一致。
+  Torch 接口的 `default_param_bw` 默认为 4，使用当前 W8 或混合位宽配置时须显式
+  对齐。需要 Po2 时，应在最终 Po2 权重网格上做 AdaRound；优化后再改变权重
+  scale，原有取整选择可能失效。Torch 顶层接口自行创建 QuantSim 并计算权重编码，
+  不能假定它会自动沿用外部 sim 的 Po2 网格。
+- **保存更新后的权重。** 后续激活校准、bias 对齐和评估应使用优化后的模型，并
+  保留对应权重编码。当前 RX ONNX 导出从创建 sim 时保存的模型副本生成 clean
+  ONNX，不会自动同步 AdaRound 修改的权重；自定义接入需先适配权重回写与导出，
+  再用同一输入核对导出、重载后的量化输出，不能直接沿用当前导出步骤。
+- **单独验证精度收益。** 可先在普通卷积、全连接权重量化误差明显的 PTQ-only
+  模型上做对照。当前 ONNX 接口默认每层优化 10,000 次；Torch 默认在最低参数量化位宽
+  不低于 8 时为 10,000 次，低于 8 时为 15,000 次，会增加离线处理时间。
+  使用相同校准集、独立验证集和最终部署网格比较任务精度与耗时。
+  KWS 完整流程中的 QAT 会继续更新权重，AdaRound 作为初始化是否有益也需实测，
+  不保证两者叠加后精度更高。
+
 ## GRU / LSTM 原生适配
 
 `create_onnx_ptq_sim` 自动识别标准 GRU 和 LSTM，分别调用 `quant_gru` / `quant_lstm`

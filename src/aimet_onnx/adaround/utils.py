@@ -123,6 +123,10 @@ def read_attributes_for_op(module_info: ModuleInfo) -> Dict:
                 attributes["strides"] = list(attribute.ints)
             elif attribute.name == "group":
                 attributes["group"] = attribute.i
+    elif module_info.type == "Gemm":
+        for attribute in module_info_attribute:
+            if attribute.name in ("alpha", "beta"):
+                attributes[attribute.name] = attribute.f
     return attributes
 
 

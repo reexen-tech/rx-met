@@ -63,3 +63,11 @@ python3 examples/quick_start_onnx_ptq.py \
 `--calib-dir` 接收已预处理的 NPY/NPZ 样本。脚本默认从校准目录旁的 `val/` 读取验证样本；该目录不存在时，用校准样本比较数值。使用 CPU 包时加上 `--device cpu`。量化配置见[示例配置说明](config/README.md)。
 
 对采用标准 KWS 前处理、输入为 `input: float32 [1,49,20]` 的模型，可省略 `--calib-dir`，用 `--data-dir` 指定 Speech Commands v0.02，默认路径为 `/datasets/speech_commands_v0.02`。脚本从共享的 [common/kws_data.py](common/kws_data.py) 加载数据和 MFCC 前处理，生成的特征分别写入本次运行的 `mfcc_feeds/calib/` 和 `mfcc_feeds/val/`。
+
+## 可选优化：AdaRound
+
+AdaRound 可用校准样本优化普通卷积和全连接的权重取整。Torch、ONNX 均有接口，
+但这两个示例及 `run_onnx_ptq()` 尚未接入，也没有相应命令行开关。
+若计划在 PTQ-only 流程中试验，先阅读 [AdaRound 接入边界](../docs/ONNX_PTQ_COMPILER.md#adaround可选-ptq-优化)：
+需保持最终权重网格一致，并处理更新权重的导出；启用 Po2 时，在最终 Po2 权重网格上优化。
+AdaRound 不覆盖原生 GRU/LSTM 内部权重，精度收益应通过独立验证集比较。

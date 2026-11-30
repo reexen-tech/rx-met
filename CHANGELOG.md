@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- 修复 ONNX AdaRound 在 Gemm 层重建时忽略 `alpha`、`beta` 的问题，按原系数分别缩放舍入后的矩阵乘积和偏置，保留非单位系数的输出与优化梯度。
 - 修复 PyTorch QuantSim 在省略 `config_file` 或使用内置默认配置时，将合法 ONNX 类型 `Mean`、`If` 误判为不支持的问题。`op_type` 接受标准 ONNX 名称，保留未知名称与超级组类型校验，不改变共享配置的量化规则。
 
 ## [1.1.3b1] - 2026-11-24

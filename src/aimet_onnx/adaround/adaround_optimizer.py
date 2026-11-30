@@ -324,15 +324,21 @@ class AdaroundOptimizer:
             )
             out_data = functional.pad(out_data, pad=torch_padding)
         elif quant_module.type in ["Gemm"]:
+            attributes = read_attributes_for_op(quant_module)
             if not quant_module.transposed_params:
                 # Pytorch requires tranposed weights in functional.linear
                 adarounded_weights = adarounded_weights.t()
-            bias = None
-            if "bias" in quant_module.params:
+            # Gemm scales the rounded matrix product and bias independently.
+            # Folding alpha into weights before rounding would change their grid.
+            out_data = attributes.get("alpha", 1.0) * functional.linear(
+                inp_data, adarounded_weights
+            )
+            beta = attributes.get("beta", 1.0)
+            if "bias" in quant_module.params and beta != 0:
                 bias = torch.from_numpy(
                     numpy_helper.to_array(quant_module.params["bias"].tensor)
                 ).to(device)
-            out_data = functional.linear(inp_data, adarounded_weights, bias=bias)
+                out_data = out_data + beta * bias
         elif quant_module.type in ["MatMul"]:
             out_data = torch.matmul(inp_data, adarounded_weights)
 
