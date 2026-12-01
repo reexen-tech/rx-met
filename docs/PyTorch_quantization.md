@@ -185,6 +185,8 @@ do_po2 = True
 if do_po2:
     po2_report = apply_power_of_2_workflow(
         sim.model,
+        method="cover_range",
+        tolerance=0.02,
         align_bias_scale=False,
         verbose=True,
     )
@@ -196,6 +198,9 @@ Po2 改变输入和权重 scale 后，再独立调用 `align_bias_scale()` 更�
 然后评估。设 `do_po2 = False` 时，沿用第 3 节已经对齐的 affine PTQ 网格，后续 QAT、
 导出和恢复顺序相同。参数范围与检查规则见[校准和 Power-of-2](Quant_config.md#校准和-power-of-2)。
 原生 GRU/LSTM 使用自己的 bias 编码与重缩放规则，普通层的对齐不改变循环层内部 bias。
+`method` 和 `tolerance` 统一控制普通层与原生 GRU/LSTM；例如 `tolerance=0.0`
+关闭 `cover_range` 的容差分支。比较不同策略时，每次从同一份 Po2 前的校准状态开始，
+不要在已经转换的整模型上反复切换参数。
 应分别记录 PTQ 和实际执行的 Po2 阶段精度，再决定是否需要 QAT。
 
 ## 5. 可选：CUDA QAT

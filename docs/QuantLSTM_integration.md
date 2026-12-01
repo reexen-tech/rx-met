@@ -102,6 +102,8 @@ model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn)
 5. 如需统一转换到 Po2，调用 `apply_power_of_2_workflow(..., align_bias_scale=False)`，
    再独立对齐普通 bias 并评估，在冻结参数和 QAT 前完成。
    该入口分别处理普通量化器与原生循环层；模型只有循环层时仍执行并验证原生 Po2。
+   `method`、`tolerance` 对两类目标统一生效，并覆盖循环层的初始 Po2 策略。
+   默认 `"cover_range"`、`0.02` 保持不变；可设 `tolerance=0.0` 关闭容差分支。
 6. CPU 路径直接评估和导出；CUDA 路径可冻结量化参数后执行 QAT，沿用已校准网格。
 7. 配套保存主权重和编码，重建模型后比较相同输入的输出及任务指标。
 
@@ -149,12 +151,12 @@ GRU 与 LSTM 的配置接口并不相同。LSTM 使用原生 sparse override，�
 
 ## 实现归属与统一接入
 
-LSTM 修改先在独立 `quant-lstm` 仓库实现，再将源码同步至 `operators/quant-lstm/`。
-专属逻辑集中于 `pytorch/lstm_aimet.py`，不依赖 AIMET：
+rx-met 使用 `operators/quant-lstm/` 中的源码构建 LSTM 算子包。
+框架适配的专属逻辑集中于其 `pytorch/lstm_aimet.py`，不依赖 AIMET：
 
 - `load_bitwidth_config()` 解析 `LSTM_config`，与 GRU 使用同名配置入口。
 - `calibration_context()` 管理收集、完成校准、锁定及异常恢复。
-- `enable_po2()` 负责本算子的 scale 转换与数值审计。
+- `validate_po2()` 预检策略和当前状态；`enable_po2()` 负责本算子的 scale 转换与数值审计。
 - `export_quant_params_to_aimet_format()` / `load_quant_params_from_aimet_format()`
   负责编码，工具包不解析 h/c 状态、内部算子和门顺序。
 - `normalize_quant_lstm_onnx()` 负责节点及参数命名，共享 initializer 安全复制。
@@ -168,7 +170,7 @@ GRU 提供 `calibration_context()`、`enable_po2()` 和 `owns_quantization`，
 原生算子的 `owns_quantization=True` 使通用量化配置跳过这些模块，避免二次量化。
 
 QuantLSTM 的 `load_quant_config()`、`percentile_value`、量化参数锁和安全复制行为
-也在原仓库实现；复制模型保留已生成的参数 JSON 及 Po2 转换所需的校准范围，
+均在 `operators/quant-lstm/` 实现；复制模型保留已生成的参数 JSON 及 Po2 转换所需的校准范围，
 不复制 C++ 校准收集器，正在校准时禁止复制。接口详情见
 [算子集成文档](../operators/quant-lstm/docs/aimet_integration.md)。
 

@@ -121,8 +121,20 @@ gru.use_quantization = True
 ```
 
 独立模块默认使用 affine scale。如需 Po2，在校准后、参数锁定和 QAT 前调用
-`gru.enable_po2()`；默认取整策略为 `CoverRange`，容差为 2%。
-JSON 字段、默认值和加载时机见[配置说明](pytorch/config/README.md)。
+`gru.enable_po2(method="cover_range", tolerance=0.02)`；默认策略为 `cover_range`，
+相对容差为 2%。`round` 选择最近的 2 的幂；`cover_range` 在校准范围接近 2 的幂时
+使用最近值，否则扩大 scale 来覆盖范围。`tolerance=0` 关闭该接近判断，
+强制覆盖原范围。容差只影响 `cover_range`。
+
+调用 `enable_po2()` 不传参数时继承实例当前策略，也可在校准前调用该接口启用 Po2。
+用 `gru.po2_method`、`gru.po2_tolerance` 查询当前策略。
+已启用 Po2 后再次指定不同策略，会从保留的原始校准统计重算双向网格；
+只加载编码、没有原始统计时需重新校准。锁定状态允许同配置重复调用，拒绝策略变更。
+正在收集校准数据时同样拒绝策略变更；先结束当前校准，再调整策略。
+`validate_po2(method=..., tolerance=...)` 可在整网转换前进行无副作用预检。
+独立编码保存格式在 `model_info` 中记录策略，公共编译器编码结构保持不变。
+整模型使用 rx-met 的 `apply_power_of_2_workflow()` 统一控制普通层和原生循环层。
+位宽、粒度等配置见[配置说明](pytorch/config/README.md)。
 
 输入和循环 bias 采用带训练余量的独立网格，普通层的 INT32 乘积 scale 对齐不会
 覆盖这些网格。校准规则、数值例子和部署约束见

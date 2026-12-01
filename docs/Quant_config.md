@@ -382,7 +382,9 @@ GRU 和 LSTM 的所有内部量化点默认均为对称量化。新建实例的 
 配置执行。对称性与 signedness 独立，sigmoid 门输出保持默认无符号量化。
 
 已有实例的配置合并规则不同：GRU 省略整个量化点时沿用当前值，但出现条目时，
-该条目省略的字段采用加载器默认值；LSTM 将 sparse override 合并到当前配置。
+该条目省略的字段采用加载器默认值；LSTM 的 `load_quant_config()` 和位宽配置加载
+均将 sparse override 合并到默认文件，省略字段恢复默认值。要保留 LSTM 当前配置并
+修改某个量化点，可使用 `adjust_quant_config(operator, **changes)`。
 修改已有配置时应按各算子的字段规则核对，不能假定省略字段总会保留原值。
 
 `quantization_granularity` 支持 `PER_TENSOR`、`PER_GATE` 和 `PER_CHANNEL`。
@@ -441,6 +443,8 @@ from aimet_torch.utils_rx import apply_power_of_2_workflow
 
 apply_power_of_2_workflow(
     sim.model,
+    method="cover_range",
+    tolerance=0.02,
     align_bias_scale=False,
     verbose=True,
 )
@@ -451,9 +455,33 @@ align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
 底层 `apply_power_of_2_workflow(..., align_bias_scale=True, bias_bitwidth=32)` 保留原有的
 合并调用方式；标准流程使用独立 helper，使 bias 对齐不依赖可选的 Po2 阶段。
 
-`apply_power_of_2_workflow()` 默认使用 `cover_range`。对普通量化器，若实数网格跨度
-`abs(rmax - rmin)` 与最近的 2 的幂的相对差小于默认 2%，scale 取最接近的 2 的幂；
-否则 scale 向上取整到 2 的幂。原生循环算子使用各自的 Po2 转换规则。
+`apply_power_of_2_workflow()` 的 `method`、`tolerance` 同时传给普通量化器和原生
+QuantGRU / QuantLSTM，默认分别为 `"cover_range"`、`0.02`。这两个参数控制
+Po2 转换，不改变此前选择的 MinMax、SQNR 或 Percentile 校准方法。
+
+| 参数 | 取值与行为 |
+| --- | --- |
+| `method="cover_range"` | 当校准网格跨度与最近的 2 的幂的相对差小于容差时，scale 取最接近的 2 的幂；否则向上取整到 2 的幂 |
+| `method="round"` | scale 取最接近的 2 的幂，不使用容差判断；仍校验 `tolerance` 的合法性 |
+| `tolerance` | 有限非负数，`0.02` 表示 2%；设为 `0.0` 可关闭接近幂次时的容差分支。GRU 要求非零值在 C++ float32 中可表示 |
+
+原生算子保留各自的位宽、对称性和范围构造规则；内部 bias 仍按各自的安全范围及
+余量规则处理，不能据此认为 `round` 会对内部 bias 无条件就近取整。
+
+全局工作流显式使用自己的 `method`、`tolerance`，覆盖循环层原先的 Po2 策略，
+包括已启用 Po2 的循环层。单独使用循环算子时，调用
+`gru.enable_po2(method=..., tolerance=...)` 或 `lstm.enable_po2(method=..., tolerance=...)`；
+省略的参数继承该实例当前策略，显式参数覆盖当前值。
+
+原生层重复应用已经生效的相同策略保持编码不变；改变策略时从保留的原始校准来源重新
+计算。若参数已锁定或缺少所需来源，会在应用原生转换前拒绝该请求。公共编译器编码
+不保存校准统计或策略来源；若导入的编码不能提供改变策略所需的原始范围，需要
+重新校准。原生独立参数文件及 pickle 保留策略配置。整网的不同策略对照应分别从同一份 Po2 转换前的
+校准状态开始，或用相同数据重新校准：普通量化器转换会覆盖当前网格，不能在已转换
+的模型上连续改变参数来代替独立消融实验。
+
+自定义策略要求匹配的 GRU / LSTM 算子包。旧包若不能应用这些参数，工作流会明确
+报错；升级 LSTM 时需要同时更新 Python 包和原生扩展，不能只替换 Python 文件。
 
 PyTorch 工作流分别处理普通 AIMET 量化器与原生 QuantGRU/QuantLSTM。模型只有原生
 循环层时，普通量化器列表可以为空，仍会执行原生 Po2，并同步、验证实际生效的编码。
@@ -464,6 +492,8 @@ PyTorch 工作流分别处理普通 AIMET 量化器与原生 QuantGRU/QuantLSTM�
 返回值保留原有统计字段，并增加 `verification`：`generic` 记录普通量化器数量，
 `native` 记录原生模块数量和编码验证结果。各分支的 `status` 为 `verified` 或
 `not_applicable`；没有启用的量化目标时，总状态为 `not_applicable`。
+原生模块的结果还记录当前 `po2_method`、`po2_tolerance`；实际 scale 是否为
+2 的幂由独立的编码校验确认，这两个配置字段不用于推断导入编码的历史来源。
 `all_power_of_2` 保留原有布尔兼容行为，无目标时仍为 `True`，不表示实际验证过模型。
 
 ### Conv/Linear bias 对齐的范围检查

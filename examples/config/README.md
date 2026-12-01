@@ -89,6 +89,15 @@ sigmoid 门输出的默认无符号设置与对称性独立。
 `comment` 字段用于配置说明。配置在校准前生效；已有量化参数时改变配置需先清除旧校准结果。
 恢复模型时，使用同次保存的权重与 encodings，并保持网络类型和配置一致。
 
+## Po2 策略
+
+校准后整网转换使用 `apply_power_of_2_workflow(model, method="cover_range", tolerance=0.02)`，
+同一组参数控制普通量化器、GRU 和 LSTM。`tolerance=0.0` 关闭近幂次容差分支；
+`method="round"` 改为就近取整，内部 bias 仍遵循算子的安全范围规则。
+
+示例先校准 affine 网格，再通过上述接口按需执行 Po2。参数约束、旧算子包兼容要求及
+消融实验的起始状态见[校准和 Power-of-2](../../docs/Quant_config.md#校准和-power-of-2)。
+
 ## MFCC 前处理与 Log 量化边界
 
 当前 KWS 示例在分类网络外以浮点计算 MFCC；QuantSim 校准和导出的 ONNX 接收

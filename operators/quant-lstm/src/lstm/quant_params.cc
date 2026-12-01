@@ -29,18 +29,20 @@ std::size_t checkedChannelCount(std::int64_t hidden_size) {
 
 quantization::CalibrationResult calibrateGroup(const CalibrationRange& range,
                                                const quantization::QuantizationType& type,
-                                               quantization::ScaleMode scale_mode, bool reserve_bias) {
+                                               const LstmOperatorQuantConfig& config, bool reserve_bias) {
     quantization::CalibrationResult result =
         quantization::calibrateMinMax(range.minimum, range.maximum, type);
-    if (scale_mode == quantization::ScaleMode::Pot2) {
-        result.param = quantization::convertScaleToPot2CoverRange(result, type).param;
+    if (config.scale_mode == quantization::ScaleMode::Pot2) {
+        result.param = quantization::convertScaleToPot2(
+            result, type, config.po2_method, config.po2_tolerance).param;
     }
     if (reserve_bias) {
-        // Bias-only calibration headroom; fixed/imported grids remain unchanged.
+        // bias 的安全预留范围独立于一般 scale 舍入策略；即使 round 也必须向上取整，
+        // 否则会缩窄累加器安全余量。固定/导入网格仍保持不变。
         const double extent = std::max(std::abs(static_cast<double>(range.minimum)),
                                        std::abs(static_cast<double>(range.maximum)));
         double scale = std::max(2.0 * extent, 0.01) / type.range().maximum;
-        if (scale_mode == quantization::ScaleMode::Pot2) {
+        if (config.scale_mode == quantization::ScaleMode::Pot2) {
             scale = std::exp2(std::ceil(std::log2(scale)));
         }
         if (!std::isfinite(scale) || scale > std::numeric_limits<float>::max()) {
@@ -264,7 +266,7 @@ LstmQuantParams finalizeQuantParams(const LstmOperatorQuantConfig& config,
         destination.group_diagnostics.reserve(group_count);
         for (const CalibrationRange& source_range : source_ranges) {
             const auto calibrated =
-                calibrateGroup(source_range, operator_config.type, config.scale_mode, isBiasOperator(id));
+                calibrateGroup(source_range, operator_config.type, config, isBiasOperator(id));
             compact_values.push_back(calibrated.param);
             destination.group_diagnostics.push_back(calibrated.diagnostics);
         }

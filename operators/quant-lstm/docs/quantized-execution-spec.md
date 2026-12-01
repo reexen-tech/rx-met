@@ -217,18 +217,18 @@ Affine 校准得到的连续 FP32 scale 是唯一 standard scale。外部导入�
 
 ### 6.2 POT2
 
-除第 5.5 节的 bias 外，原生 POT2 校准固定使用 `CoverRange` 和 `tolerance=0.02`，
-不提供 JSON 策略字段：
+除第 5.5 节的 bias 外，原生 POT2 校准由 Po2 接口的 `method` / `tolerance`
+控制；默认 `cover_range` / `0.02` 保持原有数值：
 
 ```text
 real_range = abs(r_max-r_min)
-near_pot = relative_distance(real_range, nearest_power_of_two) < 0.02
+near_pot = relative_distance(real_range, nearest_power_of_two) < tolerance
 n = -log2(S_calibrated)
-n_pot = near_pot ? RoundToNearestEven(n) : floor(n)
+n_pot = (method == "round" or near_pot) ? RoundToNearestEven(n) : floor(n)
 S_std = 2^(-n_pot)
 ```
 
-相对误差恰好为 `0.02` 时进入 floor 分支。`n_pot` 使用受检 `int8_t`。非对称 zero point 按 POT2 standard scale 重新计算。转换后的 scale 才是外部 standard scale。
+`cover_range` 的相对误差恰好等于容差时进入 floor 分支，容差为零时禁用 near_pot 分支。`n_pot` 使用受检 `int8_t`。非对称 zero point 按 POT2 standard scale 重新计算。转换后的 scale 才是外部 standard scale。
 
 ### 6.3 通用 M+shift
 

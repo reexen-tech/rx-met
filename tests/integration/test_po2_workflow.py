@@ -158,6 +158,112 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
                 finalize_compiler_encodings(document, require_po2=True)
                 self.assertTrue(document['activation_encodings'][name])
 
+    def policy_sim(self, device, mixed_config=MIXED_CONFIG):
+        """Use real signed half-valued weights with a known Po2 boundary."""
+        sim, _ = self.sim('pair', device, ordinary=True, calibrate=False,
+                          mixed_config=mixed_config)
+        sim.model.proj.weight.copy_(torch.eye(4, device=device))
+        sim.model.proj.bias.zero_()
+        for _, module, _ in named_native_recurrent(sim.model):
+            for name, parameter in module.named_parameters():
+                if name.startswith('weight_'):
+                    values = torch.arange(parameter.numel(), device=device).reshape(parameter.shape)
+                    parameter.copy_(values.remainder(2).to(parameter.dtype) - 0.5)
+                elif name.startswith('bias_'):
+                    parameter.zero_()
+        x = torch.linspace(-0.5, 0.5, 12, device=device).reshape(1, 3, 4)
+        with compute_encodings(sim.model):
+            sim.model(x)
+            sim.model(x * 0.6)
+        return sim, x
+
+    def test_shared_policy_changes_real_gru_lstm_and_ordinary_weight_grids(self):
+        for device in self.devices:
+            for method, tolerance, native_scale, ordinary_scale in (
+                ('cover_range', 0.02, 1 / 256, 1 / 128),
+                ('cover_range', 0.0, 1 / 128, 1 / 64),
+                ('round', 0.0, 1 / 256, 1 / 128),
+            ):
+                with self.subTest(device=device, method=method, tolerance=tolerance):
+                    # 不同全模型策略都从转换前统计开始，避免对普通层已舍入网格二次转换。
+                    sim, x = self.policy_sim(device)
+                    report = apply_power_of_2_workflow(
+                        sim.model, method=method, tolerance=tolerance, verbose=False)
+                    self.assert_report(report, generic=True, native=2)
+                    for name, document in self.native_encodings(sim.model).items():
+                        values = torch.as_tensor(document['param_encodings'][name + '.weight_ih.weight']['scale'])
+                        torch.testing.assert_close(values, torch.full_like(values, native_scale), atol=0, rtol=0)
+                    q = sim.model.proj.param_quantizers['weight']
+                    torch.testing.assert_close(q.get_scale(), torch.full_like(q.get_scale(), ordinary_scale), atol=0, rtol=0)
+                    for module_report in report['verification']['native']['modules']:
+                        self.assertEqual(module_report['po2_method'], method)
+                        self.assertEqual(module_report['po2_tolerance'], tolerance)
+                    self.assertTrue(torch.isfinite(sim.model(x)).all())
+
+    def test_workflow_overrides_initial_native_policy_before_generic_conversion(self):
+        config = json.loads(MIXED_CONFIG.read_text())
+        config['GRU_config']['default_config'].update(
+            use_po2_scale=True, po2_method='round', po2_tolerance=0.02)
+        config['LSTM_config']['quant_config'].update(
+            scale_mode='pot2', po2_method='round', po2_tolerance=0.02)
+        path = self.directory / 'initial-policy.json'
+        path.write_text(json.dumps(config))
+        for device in self.devices:
+            with self.subTest(device=device):
+                sim, _ = self.policy_sim(device, path)
+                before = self.native_encodings(sim.model)
+                apply_power_of_2_workflow(sim.model, method='cover_range', tolerance=0.0, verbose=False)
+                after = self.native_encodings(sim.model)
+                for name in before:
+                    self.assertNotEqual(before[name], after[name])
+                    values = torch.as_tensor(after[name]['param_encodings'][name + '.weight_ih.weight']['scale'])
+                    torch.testing.assert_close(values, torch.full_like(values, 1 / 128), atol=0, rtol=0)
+
+    def test_all_native_policies_are_preflighted_before_any_conversion(self):
+        for device in self.devices:
+            with self.subTest(device=device):
+                sim, _ = self.policy_sim(device)
+                targets = list(named_native_recurrent(sim.model))
+                self.assertEqual([op.onnx_type for _, _, op in targets], ['GRU', 'LSTM'])
+                targets[-1][1].set_quant_params_locked(True)
+                before = self.native_encodings(sim.model)
+                ordinary = collect_quantizer_info(sim.model)
+                with self.assertRaisesRegex(RuntimeError, 'locked'):
+                    apply_power_of_2_workflow(sim.model, tolerance=0.0, verbose=False)
+                self.assertEqual(before, self.native_encodings(sim.model))
+                self.assertEqual(ordinary, collect_quantizer_info(sim.model))
+                self.assertFalse(targets[0][1].use_po2_scale)
+
+    def test_old_native_wheel_cannot_silently_ignore_custom_policy(self):
+        for device in self.devices:
+            with self.subTest(device=device):
+                sim, _ = self.policy_sim(device)
+                module = next(named_native_recurrent(sim.model))[1]
+                before = self.native_encodings(sim.model)
+                ordinary = collect_quantizer_info(sim.model)
+                with patch.object(module, 'validate_po2', None):
+                    with self.assertRaisesRegex(RuntimeError, 'matching native operator package'):
+                        apply_power_of_2_workflow(sim.model, tolerance=0.0, verbose=False)
+                self.assertEqual(before, self.native_encodings(sim.model))
+                self.assertEqual(ordinary, collect_quantizer_info(sim.model))
+
+    def test_old_native_wheel_config_fails_before_ordinary_bitwidth_changes(self):
+        config = json.loads(MIXED_CONFIG.read_text())
+        config['layer_type_config']['QuantizedLinear']['weight_bitwidth'] = 4
+        config['GRU_config']['default_config']['po2_tolerance'] = 0.0
+        path = self.directory / 'requires-policy-support.json'
+        path.write_text(json.dumps(config))
+        for device in self.devices:
+            with self.subTest(device=device):
+                sim, _ = self.sim('pair', device, ordinary=True, calibrate=False)
+                weight = sim.model.proj.param_quantizers['weight']
+                before = weight.bitwidth
+                module = next(named_native_recurrent(sim.model))[1]
+                with patch.object(module, 'validate_po2', None):
+                    with self.assertRaisesRegex(RuntimeError, 'matching native operator package'):
+                        apply_mixed_precision_bitwidth(sim.model, str(path), verbose=False)
+                self.assertEqual(weight.bitwidth, before)
+
     def test_native_only_and_mixed_models_match_in_both_verbosity_modes(self):
         for device in self.devices:
             for kind, ordinary in (('gru', False), ('lstm', False), ('pair', False),

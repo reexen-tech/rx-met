@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- 修复 GRU 的 `enable_po2(method, tolerance)` 未传递策略参数，以及 LSTM 原生 Po2 校准固定使用默认策略的问题。普通层、GRU 和 LSTM 现在受 `apply_power_of_2_workflow()` 的同一组 `method`、`tolerance` 参数控制，默认保持 `cover_range` / `0.02`。已开启 Po2 的循环层可从保留的校准来源更换策略；锁定或缺少来源时明确报错。LSTM 需配套更新原生扩展。
 - 修复 ONNX AdaRound 在 Gemm 层重建时忽略 `alpha`、`beta` 的问题，按原系数分别缩放舍入后的矩阵乘积和偏置，保留非单位系数的输出与优化梯度。
 - 修复 PyTorch QuantSim 在省略 `config_file` 或使用内置默认配置时，将合法 ONNX 类型 `Mean`、`If` 误判为不支持的问题。`op_type` 接受标准 ONNX 名称，保留未知名称与超级组类型校验，不改变共享配置的量化规则。
 

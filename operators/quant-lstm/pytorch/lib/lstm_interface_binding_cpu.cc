@@ -299,6 +299,10 @@ class CalibrationSessionBinding {
             1, session_.collector().inputSize(), config_, finalized->quant_params};
         py::dict result;
         result["bundle_json"] = quant_lstm::exportQuantParamsBundle(bundle);
+        auto affine_config = config_;
+        affine_config.scale_mode = quant_lstm::quantization::ScaleMode::Affine;
+        result["affine_bundle_json"] = quant_lstm::exportQuantParamsBundle(
+            {1, session_.collector().inputSize(), affine_config, finalized->affine_quant_params});
         result["resolved_config_json"] = quant_lstm::toCanonicalJson(config_);
         result["safety"] = safetySummary(finalized->execution_params.diagnostics);
         result["batch_count"] = finalized->report.batch_count;
@@ -312,6 +316,19 @@ class CalibrationSessionBinding {
             }
         }
         result["activation_ranges"] = ranges;
+        // bias 的 FP64 headroom 不能由已舍入的 affine FP32 scale 还原。
+        // 保留校准时每组原始范围，供 Python 按相同公式转换；不写入部署编码。
+        py::dict bias_ranges;
+        for (const auto& op : finalized->report.operators) {
+            if (quant_lstm::isBiasOperator(op.id) && !op.groups.empty()) {
+                py::list groups;
+                for (const auto& group : op.groups) {
+                    groups.append(py::make_tuple(group.observed.minimum, group.observed.maximum));
+                }
+                bias_ranges[py::str(quant_lstm::quantOperatorName(op.id))] = groups;
+            }
+        }
+        result["bias_ranges"] = bias_ranges;
         return result;
     }
     void reset() { session_.reset(); }

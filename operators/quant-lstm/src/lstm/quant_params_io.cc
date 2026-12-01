@@ -192,6 +192,8 @@ std::string exportQuantParamsBundle(const LstmQuantParamsBundle& bundle) {
         {"hidden_size", bundle.quant_params.hidden_size},
         {"bias_enabled", bundle.quant_params.bias_enabled},
         {"scale_mode", scaleModeName(bundle.config.scale_mode)},
+        {"po2_method", po2MethodName(bundle.config.po2_method)},
+        {"po2_tolerance", bundle.config.po2_tolerance},
         {"operators", std::move(operators)},
     };
     return root.dump();
@@ -206,7 +208,7 @@ LstmQuantParamsBundle importQuantParamsBundle(std::string_view json_text, bool r
     }
     rejectUnknownKeys(
         root,
-        {"schema_version", "input_size", "hidden_size", "bias_enabled", "scale_mode", "operators"},
+        {"schema_version", "input_size", "hidden_size", "bias_enabled", "scale_mode", "po2_method", "po2_tolerance", "operators"},
         "quant params root");
 
     LstmQuantParamsBundle result;
@@ -220,6 +222,15 @@ LstmQuantParamsBundle importQuantParamsBundle(std::string_view json_text, bool r
     result.quant_params.bias_enabled = requiredBoolean(root, "bias_enabled");
     result.config.schema_version = result.schema_version;
     result.config.scale_mode = parseScaleMode(requiredString(root, "scale_mode"));
+    if (root.contains("po2_method")) {
+        result.config.po2_method = parsePo2Method(requiredString(root, "po2_method"));
+    }
+    if (root.contains("po2_tolerance")) {
+        if (!root["po2_tolerance"].is_number()) {
+            throw std::invalid_argument("po2_tolerance 必须是有限非负数");
+        }
+        result.config.po2_tolerance = root["po2_tolerance"].get<double>();
+    }
     if (!root.contains("operators")) {
         throw std::invalid_argument("operators 缺失");
     }

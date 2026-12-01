@@ -57,6 +57,8 @@ struct FinalizedLstmCalibration {
     LstmQuantParams quant_params;
     LstmExecutionParams execution_params;
     LstmCalibrationReport report;
+    // 保存同一组选定校准范围派生的 affine 网格，后续切换 Po2 策略不得重复舍入。
+    LstmQuantParams affine_quant_params;
 };
 
 // CUDA 校准先在设备端归约原始 checkpoint，再将紧凑的 range/histogram

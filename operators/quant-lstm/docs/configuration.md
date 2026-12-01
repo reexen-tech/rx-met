@@ -40,16 +40,27 @@ Python 不补充默认值。`QuantLSTM` 构造函数把 override 原文交给 C+
 }
 ```
 
-完整顶层结构为：
+常用顶层字段为：
 
 | 字段 | 类型 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `schema_version` | integer | 是 | 无 | 当前只接受 `1` |
-| `scale_mode` | string | 否 | `affine` | 可选 `affine` 或 `pot2` |
 | `operators` | object | 否 | 18 个默认量化点 | key 是真实量化点名称 |
 
 未知字段、重复 JSON key、`null`、错误类型和非法枚举会直接失败。resolver 不忽略
 无法识别的配置。
+
+新建实例使用 affine 网格。独立算子通过
+`module.enable_po2(method="cover_range", tolerance=0.02)` 选择 Po2 策略；
+整模型通过 rx-met 的 `apply_power_of_2_workflow()` 统一控制。
+
+`cover_range` 通常将 scale 向上取到最近的 2 的整数次幂；范围距离最近幂次的
+相对误差严格小于 `tolerance` 时改用最近舍入。容差必须是有限非负数，`0` 关闭该分支。
+`round` 始终使用最近舍入，
+容差对其数值结果无影响。bias 为保留累加器安全余量始终向上取整。
+接口参数对 MinMax、SQNR 和 Percentile 都生效。
+`enable_po2(method=None, tolerance=None)` 省略参数时
+沿用实例配置，显式参数覆盖实例策略，详见[Po2 转换约定](aimet_integration.md#已校准参数的-po2-转换)。
 
 ## 3. Operator 字段
 
@@ -151,7 +162,7 @@ canonical resolved config 时会移除，因此 `get_quant_config()` 不返回�
 | `sqnr` | 在 histogram 候选范围中选择量化噪声最小的范围 |
 
 非 bias 量化点的候选范围通过统一 MinMax、minimum-scale fallback、可选 POT2
-CoverRange 和执行参数派生链生成最终 standard scale/zp。`bias_ih/bias_hh` 不进行
+转换（由接口的 `method/tolerance` 控制）和执行参数派生链生成最终 standard scale/zp。`bias_ih/bias_hh` 不进行
 直方图裁剪，三种方法均从原始观测范围生成带训练余量的独立网格：
 `scale=max(2*max_abs,0.01)/qmax`、`zero_point=0`；POT2 将该 scale 向上取整到
 2 的整数次幂。加载参数不会再次加入余量。公式与适用阶段见
@@ -262,9 +273,14 @@ encodings；rx-met 的导出和回读格式见 [通用循环算子集成接口](
   "carrier": "cuda_fp32_qcarrier",
   "activation_mode": "real_sigmoid_tanh",
   "cublas_math_mode": "pedantic",
-  "standard_scale_mode": "affine"
+  "standard_scale_mode": "affine",
+  "po2_method": "cover_range",
+  "po2_tolerance": 0.02
 }
 ```
+
+旧原生参数文件省略 `po2_method`、`po2_tolerance` 时，分别按 `cover_range`、`0.02`
+读取。策略字段不包含重新校准所需的原始统计。
 
 CPU wheel 也沿用 `carrier: "cuda_fp32_qcarrier"` 这一格式标识以兼容原生 schema v1；
 它不表示该次执行使用了 CUDA。实际设备由所安装的 CPU/CUDA extension 及输入 tensor

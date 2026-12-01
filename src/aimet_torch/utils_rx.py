@@ -380,7 +380,8 @@ def apply_power_of_2_workflow(sim_model, method: str = "cover_range", tolerance:
 
     with log_details(verbose):
         original_info = print_quantizer_info(sim_model, "校准后的原始量化参数", verbose=verbose)
-        # Operators enforce their own locks before any ordinary quantizer changes.
+        # 原生层统一预检后，再由各算子从自己的校准来源派生编码。
+        # 同一 method/tolerance 控制普通层与 GRU/LSTM；bias 保留各自安全规则。
         apply_native_po2(native_targets, method, tolerance)
         native_info = verify_native_po2(native_targets)
         stats = apply_power_of_2_quantization(
@@ -786,8 +787,12 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
         'default_count': 0
     }
 
-    from aimet_torch.native_recurrent import named_native_recurrent
+    from aimet_torch.native_recurrent import (
+        named_native_recurrent, validate_native_po2_config_support,
+    )
     recurrent_modules = list(named_native_recurrent(sim_model))
+    # 在普通位宽变更前拒绝旧 wheel 无法消费的新策略字段，避免看似加载成功却未生效。
+    validate_native_po2_config_support(recurrent_modules, config)
     recurrent_names = {name for name, _, _ in recurrent_modules}
 
     domain_plan = QuantizerConfigPlan()

@@ -25,6 +25,17 @@ class QuantConfigSchemaTest(unittest.TestCase):
         StrictDraft202012Validator.check_schema(cls.override_schema)
         StrictDraft202012Validator.check_schema(cls.resolved_schema)
 
+    def test_po2_policy_fields(self) -> None:
+        for schema in (self.override_schema, self.resolved_schema):
+            validator = StrictDraft202012Validator(schema)
+            for method in ("cover_range", "round"):
+                for tolerance in (0, 0.02, 0.125):
+                    document = dict(self.default, po2_method=method, po2_tolerance=tolerance)
+                    validator.validate(document)
+            for field, value in (("po2_method", "floor"), ("po2_tolerance", -1),
+                                 ("po2_tolerance", True), ("po2_tolerance", "0")):
+                self.assertFalse(validator.is_valid(dict(self.default, **{field: value})))
+
     def test_default_is_complete_resolved_config(self) -> None:
         StrictDraft202012Validator(self.resolved_schema).validate(self.default)
         self.assertEqual(len(self.default["operators"]), 18)

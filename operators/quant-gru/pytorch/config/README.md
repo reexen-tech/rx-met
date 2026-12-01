@@ -115,6 +115,12 @@ x_hat = scale * (q - zero_point)
 
 affine 模式保存连续 scale，定点执行时将缩放比编码为乘子和移位。Po2 模式的 scale
 为 `2^-n`，按默认 `CoverRange` 规则生成。
+`enable_po2(method="cover_range", tolerance=0.02)` 以严格的相对误差 `< tolerance`
+判断校准范围跨度是否接近 2 的幂：
+满足时取最近的 Po2 scale，否则向上取 Po2 scale；`round` 始终取最近值。
+因此容差 `0` 与默认 `0.02` 的结果可能不同，不存在对所有模型都更优的容差。
+方法参数中的容差必须是有限非负数；传入 C++ 后使用 float32，会溢出为无穷大或
+从正数下溢为 0 的值也会被拒绝。
 
 | 位宽 | 有符号范围 | 无符号范围 |
 | --- | --- | --- |

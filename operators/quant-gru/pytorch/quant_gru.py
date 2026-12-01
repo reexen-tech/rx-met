@@ -81,6 +81,7 @@ ONNX 导出:
 import json
 import math
 import re
+import struct
 from contextlib import contextmanager, nullcontext
 
 import torch
@@ -1132,6 +1133,8 @@ class QuantGRU(nn.Module):
         use_quantization: 是否启用量化（默认 False）
         use_po2_scale: 是否使用 Power-of-2 scale（默认 False）
         use_pot2_scale: use_po2_scale 的兼容别名
+        po2_method: Po2 策略，'cover_range' 或 'round'（默认 'cover_range'）
+        po2_tolerance: cover_range 判断浮点范围接近 2 的幂的相对容差（默认 0.02）
     
     Attributes:
         use_quantization (bool): 量化开关
@@ -1170,6 +1173,8 @@ class QuantGRU(nn.Module):
             quant_storage_dtype: str = "float32",
             *,
             use_pot2_scale: Optional[bool] = None,
+            po2_method: str = "cover_range",
+            po2_tolerance: float = 0.02,
     ):
         super(QuantGRU, self).__init__()
 
@@ -1250,6 +1255,7 @@ class QuantGRU(nn.Module):
         # 位宽配置对象（直接初始化，避免延迟创建的线程安全问题）
         self._bitwidth_config = gru_ops.OperatorQuantConfig()  # 位宽配置(直接存储 C++ 对象)
         self._bitwidth_config.usePOT2_ = self._use_pot2_scale
+        self._set_po2_policy(*self._validate_po2_policy(po2_method, po2_tolerance))
 
         self._cublas_initialized = False  # CUDA 延迟初始化标志
         
@@ -1298,6 +1304,8 @@ class QuantGRU(nn.Module):
                 if unsigned_attr:
                     bitwidth_dict[unsigned_attr] = getattr(self._bitwidth_config, unsigned_attr)
             bitwidth_dict['usePOT2_'] = getattr(self._bitwidth_config, 'usePOT2_', self._use_pot2_scale)
+            bitwidth_dict['pot_scale_method_'] = self._bitwidth_config.pot_scale_method_
+            bitwidth_dict['pot_scale_tolerance_'] = self._bitwidth_config.pot_scale_tolerance_
             state['_bitwidth_config'] = bitwidth_dict
         
         # C++ 对象无法序列化，设为 None（反序列化后需重新校准）
@@ -1348,6 +1356,10 @@ class QuantGRU(nn.Module):
         
         self.__dict__.update(state)
         self._use_pot2_scale = bool(getattr(self._bitwidth_config, 'usePOT2_', getattr(self, '_use_pot2_scale', False)))
+        # 旧 checkpoint 没有策略字段，沿用此前 C++ 的 cover_range / 0.02 默认值。
+        self._set_po2_policy(
+            state.get('_po2_method', 'cover_range'), state.get('_po2_tolerance', 0.02)
+        )
 
     def reset_parameters(self):
         """权重初始化(与 nn.GRU 相同的均匀分布)"""
@@ -1466,6 +1478,19 @@ class QuantGRU(nn.Module):
         if ('use_po2_scale' in default_config and 'use_pot2_scale' in default_config
                 and bool(default_config['use_po2_scale']) != bool(default_config['use_pot2_scale'])):
             raise ValueError("use_po2_scale and use_pot2_scale conflict")
+        policy = self._validate_po2_policy(
+            default_config.get('po2_method', self.po2_method),
+            default_config.get('po2_tolerance', self.po2_tolerance),
+        )
+        requested_mode = bool(default_config.get(
+            'use_po2_scale', default_config.get('use_pot2_scale', self.use_po2_scale)
+        ))
+        # 先验证策略，避免无效参数或锁定状态留下半更新的量化开关。
+        if self._quant_params_locked and (
+                requested_mode != self.use_po2_scale
+                or policy != (self.po2_method, self.po2_tolerance)):
+            raise RuntimeError("QuantGRU encodings are locked; cannot change Po2 policy")
+        self._set_po2_policy(*policy)
         if 'disable_quantization' in default_config:
             self.use_quantization = not default_config['disable_quantization']
         if 'use_po2_scale' in default_config or 'use_pot2_scale' in default_config:
@@ -1676,16 +1701,101 @@ class QuantGRU(nn.Module):
         finally:
             self.calibrating = previous
 
-    def enable_po2(self, method="cover_range", tolerance=0.02):
-        """Select GRU's native PO2 encoding; it owns scale derivation."""
-        if self.use_po2_scale:
-            return
-        if self._quant_params_locked:
-            raise RuntimeError("QuantGRU encodings are locked; cannot change scale mode")
-        self.use_po2_scale = True
+    @staticmethod
+    def _validate_po2_policy(method, tolerance):
+        """统一验证 Python/JSON 参数，禁止无效配置被 C++ 默认分支悄悄接受。"""
+        if not isinstance(method, str) or method not in ('cover_range', 'round'):
+            raise ValueError("po2_method must be 'cover_range' or 'round'")
+        if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
+            raise ValueError("po2_tolerance must be a finite nonnegative number")
+        try:
+            tolerance = float(tolerance)
+            native_tolerance = struct.unpack('f', struct.pack('f', tolerance))[0]
+        except (OverflowError, struct.error) as error:
+            raise ValueError("po2_tolerance must be representable as finite float32") from error
+        if not math.isfinite(tolerance) or tolerance < 0:
+            raise ValueError("po2_tolerance must be a finite nonnegative number")
+        # C++ 配置使用 float32：禁止有限 Python 数变成 inf，或正容差变成严格覆盖的 0。
+        if not math.isfinite(native_tolerance) or (tolerance > 0 and native_tolerance == 0):
+            raise ValueError("po2_tolerance must be representable as finite nonzero float32 when positive")
+        return method, tolerance
 
-    def enable_pot2(self, method="cover_range", tolerance=0.02):
-        """Compatibility alias for enable_po2()."""
+    def _set_po2_policy(self, method, tolerance):
+        # 保存 Python 原值，避免 .02 转为 C++ float 后的微小误差破坏幂等判定。
+        self._po2_method, self._po2_tolerance = method, tolerance
+        self._bitwidth_config.pot_scale_method_ = {'round': 0, 'cover_range': 1}[method]
+        self._bitwidth_config.pot_scale_tolerance_ = tolerance
+
+    @property
+    def po2_method(self):
+        return self._po2_method
+
+    @property
+    def po2_tolerance(self):
+        return self._po2_tolerance
+
+    def _po2_policy_is_current(self, policy):
+        # 直接设置 use_po2_scale 只标记脏状态；已校准时不能把旧 affine 网格当成 Po2。
+        has_params = (self.quant_params is not None
+                      or getattr(self, 'quant_params_reverse', None) is not None)
+        return (self.use_po2_scale and policy == (self.po2_method, self.po2_tolerance)
+                and (not has_params or not self._quant_params_dirty))
+
+    def validate_po2(self, method=None, tolerance=None):
+        """无副作用预检，供整网转换在修改任意算子前检查全部原生循环层。"""
+        policy = self._validate_po2_policy(
+            self.po2_method if method is None else method,
+            self.po2_tolerance if tolerance is None else tolerance,
+        )
+        if self._po2_policy_is_current(policy):
+            return policy
+        if self._quant_params_locked:
+            raise RuntimeError("QuantGRU encodings are locked; cannot change Po2 policy")
+        # 收集一轮统计时固定策略；相同配置已在上方返回，仍允许幂等调用。
+        if self.calibrating:
+            raise RuntimeError("Cannot change QuantGRU Po2 policy during calibration")
+        if self.quant_params is not None or getattr(self, 'quant_params_reverse', None) is not None:
+            suffixes = ('', '_reverse') if self.bidirectional else ('',)
+            for suffix in suffixes:
+                if self._use_histogram_collection():
+                    collector = getattr(self, 'hist_collectors' + suffix)
+                    available = collector is not None and collector.is_valid()
+                else:
+                    available = getattr(self, 'quant_ranges' + suffix) is not None
+                if not available:
+                    raise RuntimeError(
+                        "QuantGRU cannot change Po2 policy without original calibration "
+                        "statistics; recalibrate first (请重新校准)"
+                    )
+        return policy
+
+    def enable_po2(self, method=None, tolerance=None):
+        """启用或重配 Po2；省略参数继承当前配置，由 C++ 从原始统计推导网格。"""
+        policy = self.validate_po2(method, tolerance)
+        if self._po2_policy_is_current(policy):
+            return
+        old = (self.use_po2_scale, self.po2_method, self.po2_tolerance,
+               self._quant_params_dirty, self.quant_params,
+               getattr(self, 'quant_params_reverse', None))
+        try:
+            self._set_po2_policy(*policy)
+            self._use_pot2_scale = True
+            self._bitwidth_config.usePOT2_ = True
+            # 已校准时立即重算，防止仍读到旧网格；不对已 Po2 的 scale 二次舍入。
+            if old[4] is not None or old[5] is not None:
+                self.finalize_calibration()
+        except Exception:
+            # 双向任一方向重算失败时恢复旧状态，不能留下前后方向不一致的网格。
+            self._use_pot2_scale = old[0]
+            self._bitwidth_config.usePOT2_ = old[0]
+            self._set_po2_policy(old[1], old[2])
+            self._quant_params_dirty, self.quant_params = old[3], old[4]
+            if self.bidirectional:
+                self.quant_params_reverse = old[5]
+            raise
+
+    def enable_pot2(self, method=None, tolerance=None):
+        """enable_po2() 的兼容别名。"""
         return self.enable_po2(method=method, tolerance=tolerance)
 
     def is_calibrated(self) -> bool:
@@ -3556,6 +3666,8 @@ class QuantGRU(nn.Module):
             self._bitwidth_config = gru_ops.OperatorQuantConfig()
             self._bitwidth_config.usePOT2_ = use_pot2
             self._use_pot2_scale = use_pot2
+            # 公共编译器编码只描述现成网格，不携带生成策略；保留实例策略供下次校准。
+            self._set_po2_policy(self.po2_method, self.po2_tolerance)
             self.quant_params = gru_ops.GRUQuantParams()
             self.quant_params.hidden_ = self.hidden_size
             
@@ -3578,6 +3690,10 @@ class QuantGRU(nn.Module):
             
             # 清除脏标志
             self._quant_params_dirty = False
+            # 导入网格不包含原始统计，旧统计不能用于重新推导刚导入的模型网格。
+            self.quant_ranges = self.hist_collectors = None
+            if self.bidirectional:
+                self.quant_ranges_reverse = self.hist_collectors_reverse = None
             
             with log_details(verbose):
                 module_name_str = f" [{self._module_name}]" if self._module_name else ""
@@ -4500,6 +4616,8 @@ def _export_quant_params_impl(
             "batch_first": gru.batch_first,
             "bidirectional": gru.bidirectional,
             "use_pot2_scale": bool(gru.use_pot2_scale),
+            "po2_method": gru.po2_method,
+            "po2_tolerance": gru.po2_tolerance,
         },
         "operators": _build_operators_dict(gru._bitwidth_config, gru.quant_params, verbose),
     }
@@ -4617,8 +4735,13 @@ def _load_quant_params_impl(
             f"当前包含字段: {list(data.keys())}"
         )
     
+    # 独立保存格式记录策略；历史文件缺字段时按旧默认值恢复。
+    policy = gru._validate_po2_policy(
+        model_info.get("po2_method", "cover_range"), model_info.get("po2_tolerance", 0.02)
+    )
     # 解析 operators 字典
     gru._bitwidth_config = gru_ops.OperatorQuantConfig()
+    gru._set_po2_policy(*policy)
     gru.use_pot2_scale = bool(model_info.get("use_pot2_scale", False))
     gru._bitwidth_config.usePOT2_ = gru.use_pot2_scale
     gru.quant_params = gru_ops.GRUQuantParams()
@@ -4657,6 +4780,10 @@ def _load_quant_params_impl(
     
     # 清除脏标志
     gru._quant_params_dirty = False
+    # 文件仅保存编码，不能拿当前实例残留的旧统计重新计算另一套导入网格。
+    gru.quant_ranges = gru.hist_collectors = None
+    if gru.bidirectional:
+        gru.quant_ranges_reverse = gru.hist_collectors_reverse = None
     
     with log_details(verbose):
         print(f"\n[QuantGRU] 量化参数已从 {import_path} 加载")
