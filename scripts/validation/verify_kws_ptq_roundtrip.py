@@ -33,16 +33,15 @@ import torch
 from examples.common import kws_data, kws_model
 from aimet_common.evaluation import classification_accuracy, compare_output_batches
 from aimet_common.compiler_artifacts import validate_compiler_artifacts
-from aimet_onnx.rx_ptq import run_onnx_ptq, create_onnx_ptq_sim
+from aimet_onnx.rx_ptq import load_onnx_ptq_artifacts, run_onnx_ptq
 from aimet_onnx.rx_ptq.calibration import iter_calibration_feeds
 from aimet_onnx.rx_ptq.evaluation import evaluate_onnx_dataset
-from aimet_onnx.rx_ptq.mixed_precision import apply_onnx_mixed_precision_bitwidth
-from aimet_onnx.quantsim import load_encodings_to_sim
+from aimet_onnx.rx_ptq.reload import SIMULATION_METADATA_PROPERTY
 from aimet_torch.rx_export.export_onnx_json import export_onnx_json
 from aimet_torch.utils_rx import apply_power_of_2_workflow
 from scripts.validation.kws_ptq_worker import (
-    BITWIDTH_CONFIG_FILE,
-    CONFIG_FILE,
+    BASE_CONFIG_FILE,
+    NODE_OVERRIDE_CONFIG_FILE,
     PERCENTILE_VALUE,
     QUANT_SCHEME,
     calibrate_torch,
@@ -174,9 +173,14 @@ def compare_encodings(left, right):
 
 def compare_models(left_path, right_path):
     left, right = onnx.load(str(left_path)), onnx.load(str(right_path))
+    for model in (left, right):
+        for index in range(len(model.metadata_props) - 1, -1, -1):
+            if model.metadata_props[index].key == SIMULATION_METADATA_PROPERTY:
+                del model.metadata_props[index]
     a, b = ({item.name: item for item in model.graph.initializer} for model in (left, right))
     return {
         "file_equal": sha256(left_path) == sha256(right_path),
+        "model_equal": left == right,
         "sha256": {"torch": sha256(left_path), "onnx": sha256(right_path)},
         "node_count": [len(left.graph.node), len(right.graph.node)],
         "nodes_equal": list(left.graph.node) == list(right.graph.node),
@@ -228,6 +232,7 @@ def write_summary(output, report):
     rows = ["# KWS PTQ Roundtrip", "", "QAT steps: 0. Both passes use the same JSON snapshots and batch-1 feeds.", "",
             "| Check | Result |", "| --- | --- |",
             f"| ONNX file identical | {report['onnx']['file_equal']} |",
+            f"| ONNX model content identical | {report['onnx']['model_equal']} |",
             f"| Encoding JSON identical | {report['encodings']['json_equal']} |",
             f"| Torch/ONNX PTQ outputs identical | {all(item['max_abs'] == 0 for item in report['torch_vs_onnx_ptq']['comparison'])} |",
             f"| Torch/ONNX Po2 outputs identical | {report['functional_match']} |",
@@ -319,8 +324,8 @@ def run(args):
     stage_outputs = {}
     second = run_onnx_ptq(model_path=first_onnx, calibration_dir=feature_dir / "calib",
         validation_dir=feature_dir / "val", output_dir=args.output_dir / "onnx_ptq",
-        filename_prefix="att_mh_rnn_kws", config_file=str(configs[0]),
-        bitwidth_config_file=str(configs[1]), quant_scheme=QUANT_SCHEME,
+        filename_prefix="att_mh_rnn_kws", base_config_file=configs[0],
+        node_override_config_file=configs[1], quant_scheme=QUANT_SCHEME,
         percentile_value=PERCENTILE_VALUE, providers=CUDA_PROVIDERS,
         on_evaluation=stage_outputs.__setitem__)
     onnx_ptq_outputs = stage_outputs["ptq"]
@@ -334,12 +339,7 @@ def run(args):
         onnx_ptq=np.concatenate([batch[0] for batch in onnx_ptq_outputs]),
         torch_po2=np.concatenate([batch[0] for batch in torch_po2_outputs]),
         onnx_po2=np.concatenate([batch[0] for batch in stage_outputs["po2"]]), labels=labels)
-    restored = create_onnx_ptq_sim(onnx.load(first_onnx), feeds[0], config_file=str(configs[0]),
-        quant_scheme=QUANT_SCHEME, percentile_value=PERCENTILE_VALUE,
-        providers=CUDA_PROVIDERS)
-    apply_onnx_mixed_precision_bitwidth(restored, str(configs[1]), verbose=False)
-    load_encodings_to_sim(restored, str(second["aimet_encodings"]), strict=False,
-        allow_overwrite=False, disable_missing_quantizers=True)
+    restored = load_onnx_ptq_artifacts(second, feeds[0], providers=CUDA_PROVIDERS)
     restored_outputs, cross_evaluation = evaluate_onnx_dataset(restored, validation,
         reference=torch_po2_outputs, labels=labels)
     cross_evaluation["prediction_differences"] = sum(
@@ -355,7 +355,7 @@ def run(args):
     metadata = json.loads(second["metadata"].read_text())
     onnx_comparison = compare_models(first_onnx, second["onnx"])
     enc_comparison = compare_encodings(first, second_enc)
-    identical = (onnx_comparison["file_equal"] and enc_comparison["json_equal"]
+    identical = (onnx_comparison["model_equal"] and enc_comparison["json_equal"]
                  and ptq_functional_match and functional_match)
     report = {
         "status": "identical" if identical else "different", "qat_steps": 0,
@@ -379,15 +379,14 @@ def run(args):
         "restored_quantized_vs_pre_export": metadata["restored_quantized_vs_pre_export"],
         "artifacts": {"torch_onnx": str(first_onnx), "torch_encodings": str(first_enc),
                       "onnx_onnx": str(second["onnx"]), "onnx_encodings": str(second["encodings"]),
-                      "onnx_metadata": str(second["metadata"]),
-                      "onnx_aimet_encodings": str(second["aimet_encodings"])},
+                      "onnx_metadata": str(second["metadata"])},
     }
     for path, digest in fingerprints.items():
         if sha256(path) != digest:
             raise RuntimeError(f"Input changed during verification: {path}")
     (args.output_dir / "comparison.json").write_text(json.dumps(report, indent=2) + "\n")
     write_summary(args.output_dir, report)
-    print(f"ONNX identical: {onnx_comparison['file_equal']}", flush=True)
+    print(f"ONNX model content identical: {onnx_comparison['model_equal']}", flush=True)
     print(f"Encoding JSON identical: {enc_comparison['json_equal']}", flush=True)
     print(f"Torch/ONNX PTQ outputs identical: {ptq_functional_match}", flush=True)
     print(f"Torch/ONNX Po2 outputs identical: {functional_match}", flush=True)
@@ -401,8 +400,10 @@ def main():
     parser.add_argument("--rnn-type", "--rnn_type", choices=("gru", "lstm"), default="gru")
     parser.add_argument("--fp-checkpoint", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, default=Path("/datasets/speech_commands_v0.02"))
-    parser.add_argument("--config-file", type=Path, default=CONFIG_FILE)
-    parser.add_argument("--bitwidth-config", type=Path, default=BITWIDTH_CONFIG_FILE)
+    parser.add_argument("--base-config", "--config-file", dest="config_file", type=Path,
+                        default=BASE_CONFIG_FILE)
+    parser.add_argument("--node-override-config", "--bitwidth-config", dest="bitwidth_config",
+                        type=Path, default=NODE_OVERRIDE_CONFIG_FILE)
     parser.add_argument("--samples-per-class", type=int, default=20)
     parser.add_argument("--seed", type=int, default=kws_data.SEED)
     parser.add_argument("--output-dir", type=Path,

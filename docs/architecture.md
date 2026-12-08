@@ -32,8 +32,10 @@ flowchart LR
     Recurrent[QuantGRU / QuantLSTM 适配器] --> TorchFlow
     Recurrent --> OnnxFlow
 
-    TorchFlow --> TorchArtifacts[训练状态 / ONNX / encodings]
-    OnnxFlow --> OnnxArtifacts[Clean ONNX / encodings / metadata]
+    TorchFlow --> TorchArtifacts[ONNX 和编译器 JSON]
+    TorchFlow --> Checkpoints[训练检查点]
+    OnnxFlow --> OnnxArtifacts[Clean ONNX 和编译器 JSON]
+    OnnxFlow --> Reports[运行报告]
 
     Build[Docker 构建与发布模块] --> Runtime[版本化运行镜像]
     Runtime --> TorchFlow
@@ -69,7 +71,7 @@ flowchart LR
     FP[浮点 PyTorch 模型] --> Prepare[prepare_model]
     Prepare --> Sim[QuantizationSimModel]
     Base[QuantSim 基础配置] --> Sim
-    Sim --> Mixed[应用混合精度配置]
+    Sim --> Mixed[应用节点覆盖配置]
     Mixed --> Calibrate[compute_encodings 校准]
     Calibrate --> Bias[INT32 bias 对齐]
     Bias --> PTQEval[PTQ 评估]
@@ -89,7 +91,7 @@ flowchart LR
 流程接口遵循以下约束：
 
 1. `prepare_model` 在 QuantSim 创建前完成模型图规范化。
-2. 基础配置在创建 QuantSim 时加载，混合精度配置在校准前应用。
+2. 基础配置在创建 QuantSim 时加载，节点覆盖配置在校准前应用。
 3. `compute_encodings` 使用代表性数据收集激活范围，参数编码从模型权重和偏置计算。
 4. 校准后独立调用 `align_bias_scale()`，将普通 Conv/Linear bias 按 INT32、`Sb = Sx * Sw` 对齐，再评估 PTQ。
 5. Power-of-2 按目标后端要求选用。标准流程传入 `align_bias_scale=False` 转换 scale，随后独立重新对齐 bias 再评估；省略该块时沿用已对齐的 affine PTQ 网格。
@@ -131,7 +133,7 @@ flowchart LR
     Data[NPY / NPZ 校准样本] --> Inputs
     Inputs --> Sim[创建 ONNX QuantSim]
     BaseConfig[QuantSim 基础配置] --> Sim
-    Sim --> MixedConfig[应用混合精度配置]
+    Sim --> MixedConfig[应用节点覆盖配置]
     MixedConfig --> Calibration[校准]
     Calibration --> Bias[INT32 bias 对齐]
     Bias --> PTQEval[PTQ 评估]
@@ -140,12 +142,10 @@ flowchart LR
     PTQEval -->|保留 affine 网格| Final[最终量化状态]
     ReAlign --> Final
     Final --> Clean[Clean ONNX]
-    Final --> Raw[AIMET 原始 encodings]
-    Final --> Compiler[编译器 encodings]
-    Clean --> Restore[重建 QuantSim 并比较量化输出]
-    Raw -->|加载量化状态| Restore
-    Compiler -->|校验恢复后的网格| Restore
-    Restore --> Meta[metadata]
+    Final --> Compiler[编译器 JSON]
+    Clean -->|读取图和端口归属| Restore[重建 QuantSim 并评估]
+    Compiler -->|恢复量化网格| Restore
+    Restore --> Meta[评估报告]
 ```
 
 `run_onnx_ptq()` 提供端到端接口，始终独立对齐普通 bias。兼容参数 `align_bias_scale=False`
@@ -157,9 +157,9 @@ flowchart LR
 节点输入、节点输出或参数条目，并输出 `schema_version: 4`，统一使用
 `real = scale * (q - zero_point)`。导出过程检查覆盖率和
 孤立键。Clean ONNX 与编译器 encodings 作为同一组部署制品使用。
-恢复验证从 Clean ONNX 重建 QuantSim，加载同次导出的 `.aimet.encodings`，再将
-恢复后的编译器编码与磁盘 `.json` 对照，并比较导出前后的量化输出。编译器 JSON
-用于部署和网格校验，不作为 ONNX QuantSim 的编码加载文件。
+恢复验证从 clean ONNX 读取模拟端口归属和浮点评估舍入，从同次导出的编译器 JSON
+读取网格。加载器重建 QuantSim 后核对编译器编码。`run_onnx_ptq()` 比较导出前后的
+输出，ONNX PTQ 示例运行重载模型并记录验证指标。
 
 独立 ONNX 适配器的设计理由见
 [ADR 0001](./adr/0001-direct-onnx-ptq-compiler-adapter.md)，encoding 与 Po2 决策见
@@ -183,8 +183,8 @@ QuantGRU 的 CUDA `quant_storage_dtype` 选择独立的 FP32 或 INT32 载体计
 与载体选择分开。执行边界与替代旧共享前向方案的理由见
 [GRU 独立 carrier 决策](adr/0007-gru-independent-carriers-and-activation.md)。
 
-`apply_mixed_precision_bitwidth()` 识别循环层实例，并把混合精度 JSON 中的
-`GRU_config` / `LSTM_config` 交给对应算子。Python 接口调用原生扩展，扩展再
+`GRU_config` 和 `LSTM_config` 在 JSON1 中定义类型规则。`apply_node_override_config()` 按
+JSON2 的 `layer_name_config` 覆盖指定实例，并把合并后的配置交给对应算子。Python 接口调用原生扩展，扩展再
 调用 CPU/CUDA 实现。量化参数导出与整模型导出通过 `src/aimet_torch/rx_export`
 汇合。
 

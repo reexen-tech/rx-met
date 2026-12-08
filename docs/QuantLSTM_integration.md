@@ -88,13 +88,12 @@ model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn)
 整模型按以下顺序接入：
 
 1. 创建与原模型形状、方向、bias 和布局一致的 QuantGRU / QuantLSTM，严格加载浮点权重。
-2. 调用 `prepare_model()`，再创建 `QuantizationSimModel`。原生循环层保持叶节点，
-   通用量化器不会重复包裹其输入、输出和参数。整数 QuantSim 创建后自动启用这些
-   循环层的内部量化，使用原生配置；浮点 QuantSim 保留现有开关状态。
-3. 如需覆盖位宽或关闭部分算子量化，在校准前应用混合精度 JSON。
-   普通层读取 `layer_type_config` 等规则，循环层分别读取
-   `GRU_config` / `LSTM_config`；配置结构与默认值见[量化配置](Quant_config.md)和
-   [示例配置](../examples/config/README.md)。使用默认设置时可跳过此步。
+2. 调用 `prepare_model()`，再通过 `config_file` 把 JSON1 路径传给 `QuantizationSimModel`。
+   整类普通算子的规则写在 JSON1 的 `op_type`，原生循环层的类型规则写在顶层的
+   `GRU_config`、`LSTM_config`。原生循环层保持叶节点，由各算子管理其输入、输出和参数量化。
+   整数 QuantSim 缺省开启循环层的内部量化，浮点 QuantSim 的初始值沿用现有开关状态。
+3. 有节点例外时，在校准前应用 JSON2 的
+   `layer_name_config`。 [量化配置](Quant_config.md) · [示例配置](../examples/config/README.md)
 4. 使用同一次 `compute_encodings` 前向校准整模型。量化方案和 Percentile 值传入
    原生收集器，已锁定参数跳过收集，异常时恢复校准标志。新建原生循环层默认使用
    affine 网格。随后调用 `align_bias_scale(sim.model, bias_bitwidth=32)`，对齐普通层 bias 后评估 PTQ；

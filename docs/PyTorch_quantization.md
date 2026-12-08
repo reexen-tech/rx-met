@@ -45,7 +45,7 @@ from aimet_torch import model_preparer
 from aimet_torch.v2 import quantsim
 from aimet_torch.utils_rx import (
     align_bias_scale,
-    apply_mixed_precision_bitwidth,
+    apply_node_override_config,
     apply_power_of_2_workflow,
     freeze_quantizer_parameters,
     set_train_mode_freeze_bn,
@@ -60,7 +60,7 @@ fp_checkpoint = Path("/models/model_fp.pth")
 output_root = Path("output/my_model")
 config_dir = Path("/opt/rx-met/examples/config")
 base_config = config_dir / "base_config.json"
-bitwidth_config = config_dir / "node_override_config.json"
+node_override_config = config_dir / "node_override_config.json"
 
 train_loader, calibration_loader, validation_loader = make_loaders()
 model = build_model().to(device).eval()
@@ -96,9 +96,9 @@ print("FP32:", evaluate(model))
 
 ## 2. 准备模型并创建 QuantSim
 
-先在浮点模型上调用 `prepare_model()`，再创建模拟器，按需应用混合精度设置。
+先在浮点模型上调用 `prepare_model()`，再创建模拟器，按需应用节点覆盖配置。
 整数 QuantSim 默认启用已替换的 QuantGRU / QuantLSTM 内部量化；只使用基础配置时，
-可省略下面的 `apply_mixed_precision_bitwidth()` 调用，原生内部位宽沿用算子配置。
+可省略下面的 `apply_node_override_config()` 调用，原生内部位宽沿用算子配置。
 下面的辅助函数供首次量化和后续恢复共用，避免两侧配置不一致：
 
 ```python
@@ -112,8 +112,8 @@ def create_sim(prepared_model):
         default_param_bw=8,
     )
     sim.set_percentile_value(99.99)
-    apply_mixed_precision_bitwidth(
-        sim.model, config_file=str(bitwidth_config), verbose=True,
+    apply_node_override_config(
+        sim.model, node_override_config_file=node_override_config, verbose=True,
     )
     return sim
 
@@ -123,7 +123,7 @@ sim = create_sim(prepared)
 
 `dummy_input` 必须能走过实际前向路径。数据相关的 Python 控制流、自定义模块及部署图
 覆盖问题需要按模型适配；不要通过跳过量化器来掩盖导出错误。调用
-`apply_mixed_precision_bitwidth()` 后应确认所需的输入量化器存在，尤其是多输入算子的
+`apply_node_override_config()` 后应确认所需的输入量化器存在，尤其是多输入算子的
 第 2 路及后续输入。涉及 GELU、BatchNorm、
 FX 参数及多输入模型时，先核对[图准备与导出约束](Export_and_reload.md#图准备与后处理)。
 
@@ -132,14 +132,14 @@ FX 参数及多输入模型时，先核对[图准备与导出约束](Export_and_
 
 按单个算子调整位宽时，先查询本次 `sim.model` 的完整模块名并确认输入关系，再修改
 项目 JSON 的 `layer_name_config`；名称查找、配置示例和生效校验见
-[混合精度配置](Quant_config.md#混合精度配置)。
+[节点覆盖配置](Quant_config.md#节点覆盖配置)。
 
 ### 静态矩阵乘法
 
 对准备后的 FX 图，QuantSim 在创建量化器之前自动识别单侧静态矩阵的 MatMul，
 并在内部转换为无 bias Linear。用户继续提供原模型；默认 `in_place=False` 在副本上转换。
 左常量的激活和输出方向由工具自动转置，模型外部的输入输出形状保持。
-矩阵权重走普通参数量化路径，粒度服从基础配置和混合精度覆盖；使用
+矩阵权重走普通参数量化路径，粒度由基础配置和节点覆盖决定。使用
 `per_channel_quantization=True` 可获得逐输出通道权重，激活继续使用逐张量量化。
 
 支持二维浮点矩阵、前导维全部为 1 的广播矩阵，以及可解析的静态形状/转置视图。

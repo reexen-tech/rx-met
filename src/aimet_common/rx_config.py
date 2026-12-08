@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import tempfile
+import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from os import PathLike
@@ -74,17 +75,28 @@ def _unique(pairs):
     return result
 
 
-def resolve_json1_path(config_file: str | PathLike[str] | None) -> Path | None:
+def resolve_config_alias(value, legacy_value, name: str, legacy_name: str):
+    """Resolve one preferred configuration argument and its deprecated spelling."""
+    if legacy_value is None:
+        return value
+    if value is not None:
+        raise TypeError(f"Specify only one of {name} and {legacy_name}")
+    warnings.warn(f"{legacy_name} is deprecated; use {name} instead",
+                  DeprecationWarning, stacklevel=4)
+    return legacy_value
+
+
+def resolve_json1_path(config_file: str | PathLike[str] | None, *, argument_name="config_file") -> Path | None:
     """Resolve the public JSON1 argument before reading any rules."""
     if config_file is None:
         return None
     if not isinstance(config_file, (str, PathLike)):
-        raise TypeError("config_file must be a JSON1 file path or None")
+        raise TypeError(f"{argument_name} must be a JSON1 file path or None")
     path = Path(config_file)
     if not path.is_file():
         raise FileNotFoundError(
-            f"config_file {config_file!r} does not name a file. "
-            "Omit config_file to use the RX defaults."
+            f"{argument_name} {config_file!r} does not name a file. "
+            f"Omit {argument_name} to use the RX defaults."
         )
     return path.resolve()
 

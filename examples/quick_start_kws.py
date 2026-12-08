@@ -63,7 +63,7 @@ from aimet_torch.rx_export.export_onnx_json import export_onnx_json
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
 from aimet_torch.utils_rx import (
     align_bias_scale,
-    apply_mixed_precision_bitwidth,
+    apply_node_override_config,
     apply_power_of_2_workflow,
     freeze_quantizer_parameters,
     set_train_mode_freeze_bn,
@@ -118,8 +118,8 @@ PERCENTILE_VALUE = 99.99
 DEFAULT_BW = 8
 MAX_CALIB_BATCHES = 100
 
-CONFIG_FILE = _HERE / "config" / "base_config.json"
-BITWIDTH_CONFIG_FILE = _HERE / "config" / "node_override_config.json"
+BASE_CONFIG_FILE = _HERE / "config" / "base_config.json"
+NODE_OVERRIDE_CONFIG_FILE = _HERE / "config" / "node_override_config.json"
 OUTPUT_DIR = Path.cwd() / "output" / "quick_start_kws"
 
 
@@ -338,9 +338,11 @@ def parse_args(argv=None):
                         help="Speech Commands v0.02 目录（默认 /datasets/speech_commands_v0.02）")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR,
                         help="输出根目录；默认当前目录下的 output/quick_start_kws，自动追加 gru/ 或 lstm/")
-    parser.add_argument("--config-file", type=Path, default=CONFIG_FILE,
+    parser.add_argument("--base-config", "--config-file", dest="config_file",
+                        type=Path, default=BASE_CONFIG_FILE,
                         help="全模型通用规则 JSON1")
-    parser.add_argument("--quant-config", type=Path, default=BITWIDTH_CONFIG_FILE,
+    parser.add_argument("--node-override-config", "--quant-config", dest="quant_config",
+                        type=Path, default=NODE_OVERRIDE_CONFIG_FILE,
                         help="按节点名覆盖的 JSON2 配置")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--ptq-only", action="store_true",
@@ -440,7 +442,7 @@ def _run_kws_ptq(args, run):
                        default_param_bw=DEFAULT_BW)
     sim = quantsim.QuantizationSimModel(prepared, **sim_options)
     sim.set_percentile_value(PERCENTILE_VALUE)
-    apply_mixed_precision_bitwidth(sim.model, config_file=str(args.quant_config), verbose=True)
+    apply_node_override_config(sim.model, args.quant_config, verbose=True)
     configure_attention_quantizers(sim.model)
     sim.model.eval()
     with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
@@ -464,7 +466,7 @@ def _run_kws_ptq(args, run):
     load_checkpoint(fresh, checkpoint, args.rnn_type, DEVICE, speech_features=frontend)
     restored = quantsim.QuantizationSimModel(fresh, **sim_options)
     restored.set_percentile_value(PERCENTILE_VALUE)
-    apply_mixed_precision_bitwidth(restored.model, config_file=str(args.quant_config), verbose=True)
+    apply_node_override_config(restored.model, args.quant_config, verbose=True)
     configure_attention_quantizers(restored.model)
     load_quantizer_encodings(restored.model, load_path=str(enc_path), skip_if_not_found=False,
                              allow_overwrite=False, verbose=True)
@@ -565,9 +567,7 @@ def _run_kws(args, run):
             default_param_bw=DEFAULT_BW,
         )
         sim.set_percentile_value(PERCENTILE_VALUE)
-        apply_mixed_precision_bitwidth(
-            sim.model, config_file=str(args.quant_config), verbose=True,
-        )
+        apply_node_override_config(sim.model, args.quant_config, verbose=True)
         configure_attention_quantizers(sim.model)
 
     with stage("步骤 4: 校准 (PTQ)", timings):
@@ -633,9 +633,7 @@ def _run_kws(args, run):
             default_param_bw=DEFAULT_BW,
         )
         fresh_sim.set_percentile_value(PERCENTILE_VALUE)
-        apply_mixed_precision_bitwidth(
-            fresh_sim.model, config_file=str(args.quant_config), verbose=True,
-        )
+        apply_node_override_config(fresh_sim.model, args.quant_config, verbose=True)
         configure_attention_quantizers(fresh_sim.model)
 
         load_quantizer_encodings(

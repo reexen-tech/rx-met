@@ -150,21 +150,19 @@ cd /workspace
 | 对已有模型运行 ONNX PTQ | [量化已有 ONNX 模型](../examples/README.md#onnx-ptq量化已有模型)，准备静态 ONNX 和匹配的校准样本 |
 
 KWS 默认浮点训练和 QAT 各 1 epoch，用于学习流程，不能据此推断充分训练后的精度。
-示例验证重载输出，失败返回非零；产物位置和日志说明见[运行目录与日志](Runtime_outputs.md)。
+示例重载产物并运行验证数据。KWS 示例还比较恢复前后的输出。 [运行目录与日志](Runtime_outputs.md)
 
 ### 4.3 配置和一致性
 
-PyTorch 和 ONNX 采用两层配置。下表以 PyTorch 调用为例；完整字段、匹配优先级和校准后的
-修改限制见[PyTorch 配置参考](Quant_config.md)及 [ONNX PTQ 配置说明](ONNX_PTQ_COMPILER.md)。
+PyTorch 和 ONNX 共用两份配置。下表以 PyTorch 库调用为例。 [配置字段与匹配规则](Quant_config.md) · [ONNX PTQ 配置说明](ONNX_PTQ_COMPILER.md)
 
 | 配置 | 传入时机 | 控制内容 | 命名规则 |
 |------|----------|----------|----------|
-| **基础配置（JSON 1）** | 创建 `QuantizationSimModel` 时 | 是否量化、per-channel、对称性 | ONNX 算子名（如 `Conv`、`Gemm`、`Add`） |
-| **混合精度配置（JSON 2）** | `apply_mixed_precision_bitwidth` 时 | 普通层位宽与整数网格、循环层配置 | AIMET 量化后类名或完整模块名；循环层用 `GRU_config` / `LSTM_config` |
+| **基础配置（JSON1）** | 创建 `QuantizationSimModel` 时 | 整网默认、算子类型、原生循环层类型规则 | `op_type` 用 ONNX 算子名（如 `Conv`、`Gemm`、`Add`），原生类型用顶层 `GRU_config`、`LSTM_config` |
+| **节点例外（JSON2）** | `apply_node_override_config` 时 | 普通层和原生循环层的节点例外 | `layer_name_config` 用准备后的完整模块名或通配模式 |
 
-`QuantGRU` / `QuantLSTM` 的内部配置分别位于混合精度配置的 `GRU_config` /
-`LSTM_config` 中，普通层共用 `layer_type_config`。两种循环层配置可同时存在，
-模型中的算子读取各自配置。一次 `compute_encodings` 前向同时完成循环层和普通层校准。
+模型中的 QuantGRU 和 QuantLSTM 读取各自的类型配置及命名例外。一次
+`compute_encodings` 前向同时完成循环层和普通层校准。
 重建 QuantSim 时，`prepare_model` 参数、两份配置、默认位宽和量化方案必须与训练侧
 一致；否则量化器名称或参数会错位。
 

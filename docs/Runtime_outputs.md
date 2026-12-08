@@ -70,10 +70,10 @@ configure_output(timestamp_output=False)
 | `checkpoints/` | KWS 浮点、PTQ 和 QAT 主权重检查点 |
 | `_work/` | 本次流程由工具创建的中间文件 |
 
-Torch 与 ONNX PTQ 的最终编译器编码均为 `<prefix>.json`，与同次导出的 ONNX 一起使用。
-PyTorch 恢复示例通过 `load_quantizer_encodings()` 加载该 `.json`；ONNX PTQ 的恢复验证从
-`<prefix>.aimet.encodings` 重建 QuantSim，再对照编译器 `.json`。`<prefix>.encodings` 是
-底层 AIMET 导出留下的编码文件。具体恢复方式见[导出与恢复](Export_and_reload.md)。
+Torch 与 ONNX PTQ 的正式制品均为同次导出的 `<prefix>.onnx` 和 `<prefix>.json`。
+ONNX PTQ 从这两份文件恢复 QuantSim。PyTorch 训练恢复示例用
+`load_quantizer_encodings()` 加载配套的编码 JSON。旧目录中的 `.encodings` 和
+`.aimet.encodings` 可以忽略。`.meta.json` 供检查运行结果。 [导出与恢复](Export_and_reload.md)
 工具版本记录在 `run.json` 的 `tool` 中；编码文件中的 `version` / `schema_version`
 仍表示编码格式版本，不作为 RX-MET 软件版本。
 源码运行在 Git 可用时记录提交和修改状态，发布包运行记录包内清单的构建信息。
@@ -98,8 +98,8 @@ ONNX PTQ 示例默认读取当前工作目录 `output/quick_start_kws/gru/` 下�
 `exports/att_mh_rnn_kws.onnx`，可用 `--rnn-type lstm` 切换查找目录，或用 `--model` 指定路径。
 使用内置语音前处理时，校准和验证 MFCC 写入
 `mfcc_feeds/calib/` 和 `mfcc_feeds/val/`，标签记录在 `mfcc_feeds/manifest.json`。
-传入 `--calib-dir` 时直接读取指定的预处理样本。评估指标和恢复比较结果记录在
-`exports/<prefix>.meta.json`。
+传入 `--calib-dir` 时直接读取指定的预处理样本。示例的 `exports/<prefix>.meta.json`
+记录评估指标和重载后的推理结果。库函数 `run_onnx_ptq()` 另记录导出前后输出的比较。
 
 ## 日志与失败处理
 

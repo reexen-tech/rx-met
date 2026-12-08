@@ -594,10 +594,8 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
             args = (self.model, forward_pass_callback_args)
 
         # Run forward iterations so we can collect statistics to compute the appropriate encodings
-        from aimet_torch.rx_rules import calibration
-        with utils.in_eval_mode(self.model), torch.no_grad(), calibration():
-            with aimet_nn.compute_encodings(self.model):
-                _ = forward_pass_callback(*args)
+        with utils.in_eval_mode(self.model), torch.no_grad(), aimet_nn.compute_encodings(self.model):
+            _ = forward_pass_callback(*args)
 
     def export(
         self,

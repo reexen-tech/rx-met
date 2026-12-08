@@ -4,7 +4,7 @@ import json
 import unittest
 import numpy as np
 from onnx import TensorProto, helper, numpy_helper
-from aimet_onnx.rx_ptq import pipeline
+from aimet_onnx.rx_ptq import apply_node_override_config, pipeline
 from aimet_onnx.rx_ptq.input_quantization import input_quantizer
 from aimet_onnx.rx_ptq.mixed_precision import apply_onnx_mixed_precision_bitwidth
 
@@ -29,6 +29,39 @@ class OnnxConfigurationTest(unittest.TestCase):
         model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 13)], ir_version=8)
         return pipeline.create_onnx_ptq_sim(model, {'x': np.ones((1, 4), dtype=np.float32)},
             config_file=self.fixture.config, quant_scheme='tf', work_dir=self.path / 'activations')
+
+    def test_named_config_arguments_and_legacy_aliases_create_the_same_grids(self):
+        model = fixtures.make_graph()
+        overrides = self.path / "node_override_config.json"
+        overrides.write_text(json.dumps({"layer_name_config": {
+            "fc": {"output_bitwidth": 16, "params": {"bias": {"is_quantized": False}}},
+        }}))
+        canonical = pipeline.create_onnx_ptq_sim(
+            model, self.feed, base_config_file=self.config, node_override_config_file=overrides,
+            quant_scheme="tf",
+        )
+        with self.assertWarnsRegex(DeprecationWarning, "deprecated"):
+            legacy = pipeline.create_onnx_ptq_sim(
+                model, self.feed, config_file=self.config, bitwidth_config_file=overrides,
+                quant_scheme="tf",
+            )
+        for sim in (canonical, legacy):
+            self.assertEqual(sim.qc_quantize_op_dict["y"].bitwidth, 16)
+            self.assertFalse(sim.qc_quantize_op_dict["b"].enabled)
+
+        for pair in (
+            {"base_config_file": self.config, "config_file": self.config},
+            {"node_override_config_file": overrides, "bitwidth_config_file": overrides},
+        ):
+            with self.subTest(arguments=tuple(pair)), self.assertRaisesRegex(TypeError, "Specify only one"):
+                pipeline.create_onnx_ptq_sim(model, self.feed, **pair)
+
+        apply_node_override_config(canonical, node_override_config_file={}, verbose=False)
+        with self.assertWarnsRegex(DeprecationWarning, "apply_node_override_config"):
+            apply_onnx_mixed_precision_bitwidth(legacy, config_file={}, verbose=False)
+        for sim in (canonical, legacy):
+            self.assertEqual(sim.qc_quantize_op_dict["y"].bitwidth, 8)
+            self.assertTrue(sim.qc_quantize_op_dict["b"].enabled)
 
     def test_input_settings_do_not_overwrite_parameters(self):
         for matmul_add in (False, True):

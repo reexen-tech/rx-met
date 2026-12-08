@@ -38,6 +38,20 @@ def restore_native_encodings(sim, payload, *, allow_overwrite):
         module.__dict__.update(state)
 
 
+def load_compiler_native_encodings(sim, payload, *, allow_overwrite):
+    adapters = native_recurrent(sim)
+    if not adapters:
+        return
+    activations = {name: payload["activation_encodings"][name] for name in adapters
+                   if name in payload["activation_encodings"]}
+    params = {param: payload["param_encodings"][param] for name in activations
+              for param in adapters[name].parameter_names if param in payload["param_encodings"]}
+    native = {"activation_encodings": activations, "param_encodings": params,
+              "excluded_layers": [name for name in payload.get("excluded_layers", ()) if name in adapters]}
+    for module, state in _prepare_native_payload(adapters, native, allow_overwrite):
+        module.__dict__.update(state)
+
+
 def prepare_native_encoding_load(sim, payload, *, allow_overwrite):
     adapters = native_recurrent(sim)
     if not adapters:
@@ -47,6 +61,10 @@ def prepare_native_encoding_load(sim, payload, *, allow_overwrite):
     saved = payload.get("native_recurrent_encodings")
     if saved is None:
         raise ValueError("Missing native recurrent encodings; generic ONNX grids cannot restore recurrent internals")
+    return _prepare_native_payload(adapters, saved, allow_overwrite)
+
+
+def _prepare_native_payload(adapters, saved, allow_overwrite):
     actual = set(saved.get("activation_encodings", {})) | set(saved.get("excluded_layers", []))
     if actual != set(adapters):
         raise ValueError("Native recurrent encoding nodes differ from the ONNX graph")

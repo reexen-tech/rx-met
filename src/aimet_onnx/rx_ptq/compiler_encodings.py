@@ -102,18 +102,21 @@ class CompilerEncodingConverter:
         self.mapped: set[str] = set()
         self.unmapped: List[str] = []
         self.propagated: List[str] = []
+        self.propagated_ports: set[tuple[str, str, str]] = set()
         self.mixed_native_outputs: set[str] = set()
+        self.reload_bindings: dict = {}
 
     def _add_activation(
-        self, node_index: int, io_name: str, io_index: int, encoding: Dict[str, Any]
-    ) -> None:
+        self, node_index: int, io_name: str, io_index: int, encoding: Dict[str, Any],
+        *, propagated: bool = False,
+    ) -> bool:
         node_name = self.graph.node_names[node_index]
         if node_name in getattr(self.sim, "_excluded_layer_names", ()):
-            return
+            return False
         if io_name == "output" and (node_name, io_index) in getattr(self.sim, "_rx_disabled_output_ports", ()):
-            return
+            return False
         if node_name in getattr(self.sim, "_rx_native_recurrent", {}):
-            return  # The native operator supplies its complete port/internal schema.
+            return False  # Native operators supply their complete port/internal schema.
         node = self.original_model.graph.node[node_index]
         if io_name == "input" and self.input_roles.is_control_port(node_name, io_index):
             raise ValueError(f"Quantization encoding on ONNX control port: {node_name}.input[{io_index}]")
@@ -127,9 +130,13 @@ class CompilerEncodingConverter:
                 f"同一 node-io 存在冲突 encoding: {node_name}.{io_name}[{key}]"
             )
         io_entry[key] = copy.deepcopy(encoding)
+        if propagated:
+            self.propagated_ports.add((node_name, io_name, key))
+        return True
 
-    def _map_activation(self, tensor_name: str, encoding: Dict[str, Any]) -> bool:
+    def _map_activation(self, tensor_name: str, encoding: Dict[str, Any], *, propagated: bool):
         mapped = False
+        reference = None
         for node_index, input_index in self.graph.consumers.get(tensor_name, []):
             port = (self.graph.node_names[node_index], input_index)
             if self.input_roles.is_control_port(*port):
@@ -139,12 +146,14 @@ class CompilerEncodingConverter:
                 continue
             alias = getattr(self.sim, "_rx_input_quantizers", {}).get(port)
             if alias is None or not self.sim.qc_quantize_op_dict[alias].enabled:
-                self._add_activation(node_index, "input", input_index, encoding)
+                if self._add_activation(node_index, "input", input_index, encoding, propagated=propagated):
+                    reference = reference or ["activation_encodings", port[0], "input", str(input_index)]
             mapped = True
         for node_index, output_index in self.graph.producers.get(tensor_name, []):
-            self._add_activation(node_index, "output", output_index, encoding)
+            if self._add_activation(node_index, "output", output_index, encoding, propagated=propagated):
+                reference = ["activation_encodings", self.graph.node_names[node_index], "output", str(output_index)]
             mapped = True
-        return mapped
+        return mapped, reference
 
     def _encoding_from_quantizer(self, name: str, quantizer: Any) -> Dict[str, Any]:
         raw = quantizer.export_encodings("0.6.1")
@@ -310,6 +319,7 @@ class CompilerEncodingConverter:
                 continue
             if name in self.graph.initializers:
                 self.params[name] = encoding
+                self.reload_bindings[name] = {"record": ["param_encodings", name]}
                 self.mapped.add(name)
                 continue
             tensor_encodings[name] = encoding
@@ -334,16 +344,28 @@ class CompilerEncodingConverter:
         self._track_mixed_native_outputs(tensor_encodings, ports)
         self._propagate_grid_preserving(tensor_encodings)
 
+        propagated_tensors = set(self.propagated)
         for name, encoding in tensor_encodings.items():
-            if self._map_activation(name, encoding):
+            mapped, reference = self._map_activation(name, encoding, propagated=name in propagated_tensors)
+            if name not in enabled_activations:
                 continue
-            if name in enabled_activations:
+            if not mapped:
                 self.unmapped.append(name)
+            elif reference:
+                self.reload_bindings[name] = {"record": reference}
+            else:
+                # A live tensor grid can be hidden by consumer-local grids or exclusions.
+                self.reload_bindings[name] = {"encoding": encoding}
 
         node_indices = {name: index for index, name in self.graph.node_names.items()}
         for (node_name, input_index), alias in ports.items():
             if alias in port_encodings:
-                self._add_activation(node_indices[node_name], "input", input_index, port_encodings[alias])
+                binding = {"port": [node_name, input_index]}
+                if self._add_activation(node_indices[node_name], "input", input_index, port_encodings[alias]):
+                    binding["record"] = ["activation_encodings", node_name, "input", str(input_index)]
+                else:
+                    binding["encoding"] = port_encodings[alias]
+                self.reload_bindings[alias] = binding
 
         if self.unmapped:
             raise RuntimeError(

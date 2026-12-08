@@ -117,10 +117,14 @@ class OnnxBiasTest(unittest.TestCase):
         }}}))
         artifacts = pipeline.run_onnx_ptq(
             model_path=source, calibration_dir=calibration, output_dir=self.path / "result",
-            filename_prefix="bias", config_file=self.config,
-            bitwidth_config_file=overrides, quant_scheme="min_max", enable_po2=False,
+            filename_prefix="bias", base_config_file=self.config,
+            node_override_config_file=overrides, quant_scheme="min_max", enable_po2=False,
         )
         metadata = json.loads(artifacts["metadata"].read_text())
+        self.assertEqual(metadata["base_config_file"], str(self.config.resolve()))
+        self.assertEqual(metadata["node_override_config_file"], str(overrides))
+        self.assertEqual(metadata["config_file"], metadata["base_config_file"])
+        self.assertEqual(metadata["bitwidth_config_file"], metadata["node_override_config_file"])
         report = metadata["quantization_report"]["fc"]["params"]["bias"]
         actual = json.loads(artifacts["encodings"].read_text())["param_encodings"]["b"]
         self.assertEqual(report["requested"]["bitwidth"], 8)

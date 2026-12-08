@@ -107,7 +107,9 @@ class NativeOnnxGruTest(unittest.TestCase):
                 return [legacy_records(child) for child in value]
             return value
 
-        raw = json.loads(artifacts["aimet_encodings"].read_text())
+        raw_path = self.path / "direct-aimet-api.encodings"
+        sim._export_encodings(str(raw_path))
+        raw = json.loads(raw_path.read_text())
         raw["native_recurrent_encodings"] = legacy_records(raw["native_recurrent_encodings"])
         for layer in raw["native_recurrent_encodings"]["activation_encodings"].values():
             for kind in ("input", "output"):

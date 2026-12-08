@@ -19,6 +19,7 @@ from aimet_onnx.rx_ptq.pipeline import (
 from aimet_onnx.quantsim import load_encodings_to_sim
 from aimet_torch.rx_export.export_onnx_json import export_onnx_json as export_torch_compiler
 from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
+from aimet_torch.v2.nn import compute_encodings
 from aimet_torch.v2.quantsim import QuantizationSimModel
 
 
@@ -71,6 +72,48 @@ class PortPolicyTest(unittest.TestCase):
         expected = x.to(torch.bfloat16).float().relu().to(torch.float16).float()
         torch.testing.assert_close(sim.model[0](x), expected, atol=0, rtol=0)
 
+    def test_torch_calibration_pauses_float_rounding_for_both_entry_points(self):
+        x = torch.tensor([[-0.213, 0.42331, 1.12345]])
+
+        def calibrate(dtype, use_sim_method):
+            self.config_file.write_text(json.dumps({
+                "defaults": {"activations": {
+                    "is_input_quantized": False,
+                    "is_output_quantized": False,
+                }},
+                "op_type": {
+                    "Relu": {"unquantized_output_dtype": dtype},
+                    "Sigmoid": {"is_input_quantized": True, "is_output_quantized": True},
+                },
+            }))
+            model = nn.Sequential(nn.ReLU(), nn.Sigmoid()).eval()
+            sim = QuantizationSimModel(
+                model, x, config_file=self.config_file, quant_scheme="tf", default_output_bw=16
+            )
+            if use_sim_method:
+                sim.compute_encodings(lambda module: module(x))
+            else:
+                with torch.no_grad(), compute_encodings(sim.model):
+                    sim.model(x)
+            sigmoid = sim.model[1]
+            encodings = (
+                sigmoid.export_input_encodings("0.6.1"),
+                sigmoid.export_output_encodings("0.6.1"),
+            )
+            with torch.no_grad():
+                evaluated = sim.model[0](x)
+            return encodings, evaluated
+
+        baseline, unrounded = calibrate("float32", use_sim_method=True)
+        self.assertTrue(all(ports[0] for ports in baseline))
+        expected = unrounded.bfloat16().float()
+        self.assertFalse(torch.equal(expected, unrounded))
+        for use_sim_method in (True, False):
+            with self.subTest(use_sim_method=use_sim_method):
+                encodings, evaluated = calibrate("bfloat16", use_sim_method)
+                self.assertEqual(encodings, baseline)
+                torch.testing.assert_close(evaluated, expected, rtol=0, atol=0)
+
     def test_onnx_local_grid_clean_graph_and_restored_precision(self):
         graph = helper.make_graph(
             [
@@ -113,9 +156,9 @@ class PortPolicyTest(unittest.TestCase):
             self.assertEqual(
                 [n.op_type for n in clean.graph.node], ["Relu", "Conv", "Identity"]
             )
-            restored = load_onnx_ptq_artifacts(
-                artifacts, self.feed, config_file=None, quant_scheme="min_max"
-            )
+            self.config_file.unlink()
+            pair = {key: artifacts[key] for key in ("onnx", "encodings")}
+            restored = load_onnx_ptq_artifacts(pair, self.feed)
             for a, b in zip(before, restored.session.run(None, self.feed)):
                 np.testing.assert_array_equal(a, b)
 

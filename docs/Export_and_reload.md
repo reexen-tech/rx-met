@@ -12,12 +12,22 @@
 | 主权重检查点 | 保存模型权重及业务所需的网络类型、前处理状态等信息，供 PyTorch 重建模型 |
 | `<prefix>.onnx` | 不含 Q/DQ 的部署图，保存计算结构和模型参数 |
 | `<prefix>.json` | 与同次 ONNX 配套的公共编译器编码，当前为 schema 4 |
-| AIMET 原始 `.encodings` / `.aimet.encodings` | 原始量化模拟编码，用于对应框架的调试、重载和追溯 |
 | 阶段编码 JSON | `save_quantizer_encodings()` 保存的全部或部分量化网格，供分阶段校准和训练恢复 |
 
-ONNX 与最终编译器 JSON 必须配套使用。它们不代替 PyTorch 主权重检查点；编码文件
-不保存模型权重。调用方应使用导出接口返回的路径，不通过扫描前缀或替换文件后缀猜测
-最终编码。运行目录和配置快照见 [运行目录与日志](Runtime_outputs.md)。
+rx-met 的正式量化制品为同次导出的 `.onnx` 和编译器 `.json`。部署与 ONNX QuantSim
+重载使用该对文件。旧目录里如有 AIMET 遗留的 `.encodings` 或 `.aimet.encodings`，
+应忽略。主权重检查点用于 PyTorch 训练恢复。调用方使用导出接口返回的制品路径。
+运行报告和配置日志见 [运行目录与日志](Runtime_outputs.md)。
+
+### 形状算子的继承编码
+
+`Flatten`、`Reshape` 等形状算子传递已量化的数据时，编译器需要确定输出的量化类型。
+PyTorch 导出允许在编译器 JSON 中省略这类算子继承的端口编码。例如 `Conv → Flatten` 中，
+`rx-mlir` 导入时用已记录的 `Conv` 输出网格确定 `Flatten` 的量化类型。ONNX PTQ 会为可推导的
+浮点数据端口显式写入继承编码。两条路径的导出覆盖存在已知差异，统一显式导出暂缓处理。
+
+`load_onnx_ptq_artifacts()` 接受由恢复后的网格沿图推导出的继承记录缺项。显式保存的编码仍须
+与恢复结果逐项相符，独立量化点须提供自己的编码。
 
 ## 导出入口
 
@@ -74,17 +84,17 @@ artifacts = export_onnx_json(
 | --- | --- |
 | `onnx` | Clean ONNX 的 `Path` |
 | `encodings` | 最终编译器 `.json` 的 `Path` |
-| `aimet_encodings` | AIMET 原始 `.aimet.encodings` 的 `Path` |
 | `coverage` | 编译器编码覆盖率记录 |
 | `onnx_shapes` | ONNX shape 补全报告 |
+| `quantization_rules` | 供运行报告使用的配置快照 |
 
-ONNX 的原始 `.aimet.encodings` 用可选字段 `rx_port_exclusions` 保存逻辑端口的禁用状态。
-其中 `input` 和 `output` 分别列出 `[节点名, 端口序号]`。例如生产者输出保持 A16 时，
-下游单独关闭的输入仍能在重载后保持浮点。加载缺少该字段的旧版完整制品时，工具从随附
-的配置快照恢复端口规则。单独加载旧原始编码时，已恢复启用的量化点会清除目标模型上
-对应的旧禁用标记和浮点评估舍入。
+加载器按 ONNX 中保存的端口归属恢复独立输入网格和浮点评估舍入，从编译器
+JSON 读取实际位宽、scale 和 zero point。例如生产者输出使用 A16 时，下游单独关闭的
+输入仍保持对应的端口配置。运行 `run_onnx_ptq()` 或 ONNX PTQ 示例时，另有
+`.meta.json` 评估报告。
 
-旧 ONNX 名称 `export_onnx_compiler_artifacts()` 保留原参数和字典返回值。两框架
+兼容名称 `export_onnx_compiler_artifacts()` 接受同样的参数，返回与 `export_onnx_json()`
+相同的字典。两框架
 共用编译器字段规范化与校验，框架相关的图处理分别维护。ONNX PTQ 的完整输出、
 metadata 和重载验证见 [ONNX PTQ 编译器制品](ONNX_PTQ_COMPILER.md)。
 
@@ -168,7 +178,7 @@ FX 量化调用；提取 QDQ 权重模型时则把实际执行的参数网格应
 
 ## 权重和编码恢复
 
-首先确认检查点保存的是主权重还是量化模型状态。恢复时必须使用相同的网络类型、模型
+本节用于从 PyTorch 检查点继续评估或训练。首先确认检查点保存的是主权重还是量化模型状态。恢复时必须使用相同的网络类型、模型
 准备方式、基础配置及所用的可选覆盖配置、默认位宽和量化方案，不能用 `strict=False` 隐藏模型结构差异。
 
 ### 主权重检查点
@@ -185,7 +195,7 @@ KWS 在保存前调用 `sim.get_original_model(sim.model, qdq_weights=False)`，
 import torch
 from aimet_torch import model_preparer
 from aimet_torch.v2 import quantsim
-from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
+from aimet_torch.utils_rx import apply_node_override_config
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
 
 torch.save(
@@ -201,7 +211,7 @@ state = torch.load("output/master_weights.pth", map_location="cpu", weights_only
 master_model.load_state_dict(state, strict=True)
 fresh_sim = quantsim.QuantizationSimModel(master_model, **sim_options)
 fresh_sim.set_percentile_value(99.99)  # 使用 Percentile 时沿用保存侧的设置
-apply_mixed_precision_bitwidth(fresh_sim.model, config_file=bitwidth_config)
+apply_node_override_config(fresh_sim.model, node_override_config_file=node_override_config)
 load_quantizer_encodings(
     fresh_sim.model,
     load_path=encodings_path,
@@ -231,8 +241,9 @@ fresh_sim.model.eval()
 
 比较保存前和恢复后的同批输入输出及任务指标，记录容差和设备。KWS 按
 `atol=1e-5`、`rtol=1e-4` 比较输出，并对比测试精度；这些阈值不是所有模型的精度保证。
-KWS `--ptq-only` 与 ONNX 示例均以实际保存前的最终量化输出为基准，跳过 Po2 时比较 affine PTQ，
-执行 Po2 时比较转换并重新对齐 bias 后的结果。输出归档只记录实际执行的阶段。
+KWS `--ptq-only` 和 `run_onnx_ptq()` 以导出前的最终量化输出为基准做比较。
+跳过 Po2 时比较 affine PTQ，执行 Po2 时比较重新对齐 bias 后的结果。
+ONNX PTQ 示例报告重载后的推理样本数及可用的任务精度。输出归档只记录实际执行的阶段。
 名称错位通常来自模型准备、配置或默认位宽差异。固定编码后再创建训练 optimizer，
 需要继续 QAT 时按 [QAT 冻结要求](Quant_config.md#qat-和重新加载)设置量化器和 BatchNorm。
 

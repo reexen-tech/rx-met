@@ -130,8 +130,7 @@ class KwsConvPrecisionTest(unittest.TestCase):
             return model, block
 
         model, block = make()
-        kws.apply_mixed_precision_bitwidth(
-            model, config_file=str(kws.BITWIDTH_CONFIG_FILE), verbose=False)
+        kws.apply_node_override_config(model, kws.NODE_OVERRIDE_CONFIG_FILE, verbose=False)
         self.assertEqual(block.conv.param_quantizers['weight'].bitwidth, 8)
         self.assertEqual(block.conv.param_quantizers['bias'].bitwidth, 16)
         self.assertEqual(block.conv.output_quantizers[0].bitwidth, 16)

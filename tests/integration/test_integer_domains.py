@@ -266,10 +266,8 @@ class IntegerDomainWorkflowTest(unittest.TestCase):
                         self.assertEqual(record['dtype'], 'INT8' if signed else 'UINT8')
                         if symmetric:
                             self.assertTrue(all(point == 0 for point in record['zero_point']))
-                        fresh = pipeline.create_onnx_ptq_sim(model, feed, config_file=str(self.fixture.config),
-                            quant_scheme='percentile', providers=[provider], work_dir=root / 'fresh')
-                        self.fixture.apply_config(fresh, config)
-                        load_encodings_to_sim(fresh, str(files['aimet_encodings']), allow_overwrite=False)
+                        fresh = pipeline.load_onnx_ptq_artifacts(
+                            files, feed, providers=[provider], work_dir=root / 'fresh')
                         np.testing.assert_array_equal(fresh.session.run(None, feed)[0], expected[0])
                         for name, q in fresh.qc_quantize_op_dict.items():
                             if q.enabled:

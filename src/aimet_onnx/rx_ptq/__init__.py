@@ -3,9 +3,11 @@
 from .calibration import iter_calibration_feeds, inspect_model_inputs, inspect_model_input_dtypes
 from .compiler_encodings import CompilerEncodingConverter
 from .evaluation import evaluate_onnx_dataset, load_onnx_validation_inputs
-from .mixed_precision import apply_onnx_mixed_precision_bitwidth
+from .mixed_precision import apply_node_override_config, apply_onnx_mixed_precision_bitwidth
 from .pipeline import (
+    DEFAULT_BASE_CONFIG,
     DEFAULT_BITWIDTH_CONFIG,
+    DEFAULT_NODE_OVERRIDE_CONFIG,
     DEFAULT_QUANTSIM_CONFIG,
     compare_outputs,
     create_onnx_ptq_sim,
@@ -35,9 +37,12 @@ apply_mixed_precision_bitwidth = apply_onnx_mixed_precision_bitwidth
 
 __all__ = [
     "CompilerEncodingConverter",
+    "DEFAULT_BASE_CONFIG",
     "DEFAULT_BITWIDTH_CONFIG",
+    "DEFAULT_NODE_OVERRIDE_CONFIG",
     "DEFAULT_QUANTSIM_CONFIG",
     "apply_mixed_precision_bitwidth",
+    "apply_node_override_config",
     "apply_onnx_mixed_precision_bitwidth",
     "align_encoding_values",
     "align_onnx_bias_scale",

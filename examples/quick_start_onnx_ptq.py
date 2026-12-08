@@ -45,7 +45,7 @@ if str(_SRC) not in sys.path:
 
 from aimet_onnx.rx_ptq import (
     align_onnx_bias_scale,
-    apply_mixed_precision_bitwidth,
+    apply_node_override_config,
     apply_power_of_2_workflow,
     create_onnx_ptq_sim,
     disable_onnx_bias_quantizers,
@@ -73,9 +73,9 @@ PO2_METHOD = "cover_range"
 PO2_TOLERANCE = 0.02
 BIAS_BITWIDTH = 32
 
-# 分别控制 QuantSim 的基础量化规则和各层的混合精度。
-CONFIG_FILE = _HERE / "config" / "base_config.json"
-BITWIDTH_CONFIG_FILE = _HERE / "config" / "node_override_config.json"
+# 基础量化规则和节点覆盖配置。
+BASE_CONFIG_FILE = _HERE / "config" / "base_config.json"
+NODE_OVERRIDE_CONFIG_FILE = _HERE / "config" / "node_override_config.json"
 OUTPUT_DIR = Path.cwd() / "output" / "quick_start_onnx_ptq"
 DEVICE = "cuda"
 CALIB_LIMIT = None
@@ -181,8 +181,10 @@ def parse_args(argv=None):
     parser.add_argument("--device", choices=("cpu", "cuda"), default=DEVICE)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     parser.add_argument("--prefix")
-    parser.add_argument("--config-file", type=Path, default=CONFIG_FILE)
-    parser.add_argument("--quant-config", type=Path, default=BITWIDTH_CONFIG_FILE)
+    parser.add_argument("--base-config", "--config-file", dest="config_file", type=Path,
+                        default=BASE_CONFIG_FILE, help="基础配置 JSON1")
+    parser.add_argument("--node-override-config", "--quant-config", dest="quant_config", type=Path,
+                        default=NODE_OVERRIDE_CONFIG_FILE, help="节点覆盖配置 JSON2")
     parser.add_argument("--calib-limit", type=int, default=CALIB_LIMIT)
     parser.add_argument("--validation-limit", type=int)
     args = parser.parse_args(argv)
@@ -290,8 +292,8 @@ def _run_onnx_ptq(run, args) -> None:
     filename_prefix = args.prefix or f"{model_path.stem}_ptq"
     run.note_inputs(model=model_path)
     providers = choose_providers(args.device)
-    config_file = args.config_file
-    bitwidth_config = args.quant_config
+    base_config_file = args.config_file
+    node_override_config_file = args.quant_config
     timings: dict = {}
 
     print("=" * 70)
@@ -299,8 +301,8 @@ def _run_onnx_ptq(run, args) -> None:
     print("=" * 70)
     print(f"model:      {model_path}")
     print(f"calib:      {calib_dir or args.data_dir}")
-    print(f"config:     {config_file}")
-    print(f"bitwidth:   {bitwidth_config}")
+    print(f"base config:   {base_config_file}")
+    print(f"node overrides: {node_override_config_file}")
     print(f"providers:  {providers}")
     print(
         f"scheme:     {QUANT_SCHEME}={PERCENTILE_VALUE}  "
@@ -313,8 +315,8 @@ def _run_onnx_ptq(run, args) -> None:
     #   每份校准或验证样本提供模型执行一次前向所需的全部输入。
     # ------------------------------------------------------------------
     with stage("步骤 1: 加载数据和模型", timings):
-        if not config_file.is_file():
-            raise FileNotFoundError(f"量化配置不存在: {config_file}")
+        if not base_config_file.is_file():
+            raise FileNotFoundError(f"基础配置不存在: {base_config_file}")
         if calib_dir is None:
             run.note_inputs(dataset=args.data_dir)
             calib_dir, _ = prepare_kws_inputs(
@@ -352,16 +354,16 @@ def _run_onnx_ptq(run, args) -> None:
 
     # ------------------------------------------------------------------
     # 步骤 3: 创建 QuantizationSimModel
-    #   先按基础配置创建 QuantSim，再按混合精度配置设置各层位宽。
+    #   先按基础配置创建 QuantSim，再应用节点覆盖。
     # ------------------------------------------------------------------
     with stage("步骤 3: 创建 sim", timings):
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        if not bitwidth_config.is_file():
-            raise FileNotFoundError(f"混合精度配置不存在: {bitwidth_config}")
+        if not node_override_config_file.is_file():
+            raise FileNotFoundError(f"节点覆盖配置不存在: {node_override_config_file}")
         sim = create_onnx_ptq_sim(
             original_model,
             feeds[0],
-            config_file=str(config_file),
+            base_config_file=base_config_file,
             param_type=PARAM_TYPE,
             activation_type=ACTIVATION_TYPE,
             quant_scheme=QUANT_SCHEME,
@@ -370,9 +372,7 @@ def _run_onnx_ptq(run, args) -> None:
             work_dir=run.work / "aimet",
         )
         require_active_cuda_session(sim.session, args.device)
-        apply_mixed_precision_bitwidth(
-            sim, config_file=str(bitwidth_config), verbose=True
-        )
+        apply_node_override_config(sim, node_override_config_file, verbose=True)
         force_model_io_quantizers(sim, original_model)
         disabled_biases = disable_onnx_bias_quantizers(
             sim, preserve_shared_percentile=True)
@@ -431,7 +431,7 @@ def _run_onnx_ptq(run, args) -> None:
 
     # ------------------------------------------------------------------
     # 步骤 6: 保存量化产物
-    #   导出 clean ONNX 和部署所需的编译器 JSON，同时保存可重载的 AIMET 原始编码。
+    #   导出配套的 clean ONNX 和编译器 JSON。
     # ------------------------------------------------------------------
     with stage("步骤 6: 保存量化产物", timings):
         artifacts = export_onnx_json(
@@ -440,19 +440,13 @@ def _run_onnx_ptq(run, args) -> None:
         print("最终产物请配套使用 .onnx 模型和 .json 量化参数：")
         print(f"ONNX 模型 (.onnx): {artifacts['onnx']}")
         print(f"量化参数 (.json):  {artifacts['encodings']}")
-        print(f"原始 AIMET 编码 (调试参考): {artifacts['aimet_encodings']}")
 
     # ------------------------------------------------------------------
     # 步骤 7: 重新加载并评估
     #   使用导出接口返回的产物加载模型，再用相同验证集评估任务精度。
     # ------------------------------------------------------------------
     with stage("步骤 7: 重新加载并评估", timings):
-        restored = load_onnx_ptq_artifacts(
-            artifacts, evaluation_feeds[0], config_file=str(config_file),
-            param_type=PARAM_TYPE, activation_type=ACTIVATION_TYPE,
-            quant_scheme=QUANT_SCHEME, percentile_value=PERCENTILE_VALUE,
-            providers=providers,
-        )
+        restored = load_onnx_ptq_artifacts(artifacts, evaluation_feeds[0], providers=providers)
         _, reload_evaluation = evaluate_onnx_dataset(
             restored, evaluation_feeds, labels=validation_labels, providers=providers)
         evaluations['reloaded'] = reload_evaluation
@@ -488,7 +482,6 @@ def _run_onnx_ptq(run, args) -> None:
             **po2_metadata,
             "onnx": str(artifacts["onnx"]),
             "compiler_encodings": str(artifacts["encodings"]),
-            "aimet_encodings": str(artifacts["aimet_encodings"]),
         },
     )
     print_stage_timings(timings)

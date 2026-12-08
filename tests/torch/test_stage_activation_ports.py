@@ -7,6 +7,7 @@ import unittest
 import torch
 from torch import nn
 
+from aimet_torch.staged_quantization_manager import StagedQuantizationManager
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
 from aimet_torch.v2.quantization.affine import QuantizeDequantize
 
@@ -35,6 +36,28 @@ def load(target, node, version=None, **kwargs):
 
 
 class StageActivationPortsTest(unittest.TestCase):
+    def test_stage_node_override_names_and_legacy_aliases(self):
+        from aimet_torch.v2.quantsim import QuantizationSimModel
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            overrides = root / "nodes.json"
+            overrides.write_text(json.dumps({"layer_name_config": {"0": {"output_bitwidth": 16}}}))
+            stage_path = root / "stages.json"
+            stage_path.write_text(json.dumps({"stages": [
+                {"node_override_config_file": overrides.name},
+                {"bitwidth_config_file": overrides.name, "load_from_stages": []},
+            ]}))
+            manager = StagedQuantizationManager(str(stage_path), str(root / "output"), verbose=False)
+            sim = QuantizationSimModel(nn.Sequential(nn.ReLU()), torch.ones(1, 2), quant_scheme="tf")
+            self.assertEqual(Path(manager.get_stage_node_override_config_file(1)), overrides)
+            self.assertFalse(manager.prepare_stage(sim.model, 1, apply_node_overrides=False)["bitwidth_applied"])
+            with self.assertWarnsRegex(DeprecationWarning, "apply_node_overrides"):
+                self.assertFalse(manager.prepare_stage(sim.model, 1, apply_bitwidth=False)["bitwidth_applied"])
+            with self.assertWarnsRegex(DeprecationWarning, "node_override_config_file"):
+                self.assertTrue(manager.prepare_stage(sim.model, 2)["bitwidth_applied"])
+            self.assertEqual(sim.model[0].output_quantizers[0].bitwidth, 16)
+
     def assert_grid(self, quantizer, scale):
         self.assertTrue(quantizer.is_initialized())
         for name in ('min', 'max'):

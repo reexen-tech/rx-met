@@ -163,23 +163,84 @@ class OnnxArtifactsTest(unittest.TestCase):
                 self.assertTrue(all(item['max_abs'] == 0 for item in
                     metadata['restored_quantized_vs_pre_export']))
 
-    def test_missing_native_encoding_is_rejected(self):
+    def test_missing_compiler_output_grid_is_rejected(self):
         artifacts, expected = self.fixture.artifacts()
-        path = artifacts['aimet_encodings']
-        raw = json.loads(path.read_text())
-        raw['param_encodings'] = [item for item in raw['param_encodings'] if item['name'] != 'w']
-        path.write_text(json.dumps(raw))
-        with self.assertRaisesRegex(RuntimeError, 'Required quantizers.*w'):
+        path = artifacts['encodings']
+        payload = json.loads(path.read_text())
+        del payload['activation_encodings']['fc']['output']
+        path.write_text(json.dumps(payload))
+        with self.assertRaisesRegex(RuntimeError, 'compiler encodings?'):
             self.fixture.verify(artifacts, expected)
 
-    def test_modified_native_scale_is_rejected(self):
+    def _shape_artifacts(self):
+        fixture = fixtures.OnnxGraphFixture(self)
+        nodes = [
+            onnx.helper.make_node('Relu', ['x'], ['activated'], name='relu'),
+            onnx.helper.make_node('Flatten', ['activated'], ['flattened'], name='flatten'),
+            onnx.helper.make_node('Sigmoid', ['flattened'], ['y'], name='sigmoid'),
+        ]
+        sim, model, feed = fixture.model(nodes, {'x': [1, 2, 2]}, {'y': [1, 4]})
+        sim.compute_encodings([feed, {'x': feed['x'] * 1.5}])
+        artifacts = pipeline.export_onnx_json(sim, model, fixture.path / 'export', 'model')
+        self.assertIn('flattened', artifacts['coverage']['propagated_tensors'])
+        return artifacts, feed, pipeline.run_onnx_feed(sim, feed)[0]
+
+    def test_compiler_only_pair_loads_with_omitted_shape_records(self):
+        artifacts, feed, expected = self._shape_artifacts()
+        graph = onnx.load(artifacts['onnx'])
+        del graph.metadata_props[:]
+        onnx.save(graph, artifacts['onnx'])
+        path = artifacts['encodings']
+        payload = json.loads(path.read_text())
+        del payload['activation_encodings']['flatten']
+        path.write_text(json.dumps(payload))
+
+        restored = load_onnx_ptq_artifacts(artifacts, feed)
+
+        quantizer = restored.qc_quantize_op_dict.get('flattened')
+        self.assertFalse(quantizer is not None and quantizer.enabled)
+        np.testing.assert_array_equal(pipeline.run_onnx_feed(restored, feed)[0], expected)
+
+    def test_explicit_shape_record_with_conflicting_grid_is_rejected(self):
+        artifacts, feed, _ = self._shape_artifacts()
+        path = artifacts['encodings']
+        payload = json.loads(path.read_text())
+        activations = payload['activation_encodings']
+        different_grid = activations['sigmoid']['output']['0']
+        self.assertNotEqual(activations['flatten']['output']['0'], different_grid)
+        activations['flatten']['output']['0'] = different_grid
+        path.write_text(json.dumps(payload))
+
+        with self.assertRaisesRegex(RuntimeError, 'Restored quantizers do not match'):
+            load_onnx_ptq_artifacts(artifacts, feed)
+
+    def test_inconsistent_compiler_scale_is_rejected(self):
         artifacts, expected = self.fixture.artifacts()
-        path = artifacts['aimet_encodings']
-        raw = json.loads(path.read_text())
-        raw['param_encodings'][0]['scale'][0] *= 2
-        path.write_text(json.dumps(raw))
+        path = artifacts['encodings']
+        payload = json.loads(path.read_text())
+        payload['param_encodings']['w']['scale'][0] *= 2
+        path.write_text(json.dumps(payload))
         with self.assertRaisesRegex(RuntimeError, 'compiler encodings'):
             self.fixture.verify(artifacts, expected)
+
+    def test_model_and_compiler_json_are_sufficient_for_reload(self):
+        artifacts, expected = self.fixture.artifacts()
+        directory = self.path / 'deployment'
+        directory.mkdir()
+        pair = {key: directory / artifacts[key].name for key in ('onnx', 'encodings')}
+        for key, path in pair.items():
+            path.write_bytes(artifacts[key].read_bytes())
+        self.assertEqual(sorted(path.suffix for path in directory.iterdir()), ['.json', '.onnx'])
+        restored = load_onnx_ptq_artifacts(pair, self.feed)
+        for before, after in zip(expected, pipeline.run_onnx_feed(restored, self.feed)):
+            np.testing.assert_array_equal(before, after)
+
+        model = onnx.load(pair['onnx'])
+        del model.metadata_props[:]
+        onnx.save(model, pair['onnx'])
+        legacy = load_onnx_ptq_artifacts(pair, self.feed)
+        for before, after in zip(expected, pipeline.run_onnx_feed(legacy, self.feed)):
+            np.testing.assert_array_equal(before, after)
 
     def test_missing_compiler_weight_is_rejected(self):
         artifacts, expected = self.fixture.artifacts()

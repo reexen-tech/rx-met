@@ -228,8 +228,9 @@ class IoConfigurationPrecedenceTest(unittest.TestCase):
         pipeline.force_model_io_quantizers(sim, model)
         sim.compute_encodings([feed])
         apply_power_of_2_workflow(sim, align_bias_scale=False, verbose=False)
-        artifacts = pipeline.export_onnx_json(sim, model, self.fixture.path / "tamper-source", "model")
-        saved = json.loads(artifacts["aimet_encodings"].read_text())
+        raw_path = self.fixture.path / "direct-aimet-api.encodings"
+        sim._export_encodings(str(raw_path))
+        saved = json.loads(raw_path.read_text())
         self.assertEqual(saved["rx_quantization_overrides"]["schema_version"], 1)
 
         def state(target):

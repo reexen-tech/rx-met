@@ -1,6 +1,8 @@
 # 示例量化配置
 
-两个标准 CLI 均默认加载本目录的两份文件。要使用模型目录中的副本，分别传 `--config-file <模型目录>/config/base_config.json` 和 `--quant-config <模型目录>/config/node_override_config.json`。要只测 JSON1，CLI 的 `--quant-config` 传入内容为 `{}` 的文件。直接调用库时，省略 `config_file` 使用 RX 内置基础规则，省略 JSON2 参数则只应用基础规则。[标准示例](../README.md)
+从终端运行 `quick_start_kws.py` 或 `quick_start_onnx_ptq.py` 时，示例脚本默认加载本目录的两份文件。要使用模型目录中的配置，向脚本分别传入 `--base-config <模型目录>/config/base_config.json` 和 `--node-override-config <模型目录>/config/node_override_config.json`。需要跳过 JSON2 覆盖时，将脚本的 `--node-override-config` 指向内容为 `{}` 的 JSON 文件。 [示例运行方式](../README.md)
+
+通过 Python 调用时，PyTorch QuantSim 用 `config_file` 接收 JSON1，再用 `apply_node_override_config()` 应用 JSON2。ONNX PTQ 用 `base_config_file` 接收 JSON1，用 `node_override_config_file` 接收 JSON2。省略基础配置时使用 RX 内置规则。
 
 | 文件 | 作用 |
 | --- | --- |
@@ -11,9 +13,9 @@
 
 开关使用 JSON 布尔值 `true` 和 `false`。例如要开启所有 Conv 的 A16 输入，在 `op_type.Conv` 直接写 `"is_input_quantized": true` 和 `"input_bitwidth": 16`。对于两个数据输入的 Add，`"input_bitwidth": [8, null]` 只改第一路。仅填写位宽会保留该端口的启停状态。未整数量化的端口分别使用 `unquantized_input_dtype` 和 `unquantized_output_dtype` 做标准 cast 往返，可选 `float32`、`float16`、`bfloat16`。
 
-普通输入量化开关的 `null` 表示由前端按图决定，类型覆盖中的 `null` 表示继承。需要融合边界时，可在 `supergroups` 填写 `[{"op_list":["Conv","Relu"]}]`。高级选项按需填写，BN 统计量可在 `op_type.BatchNormalization.params` 按角色覆盖。未知字段和零匹配规则会发 Warning 并继续执行合法设置。完整字段表位于源码仓库的 `docs/Quant_config_proposal.md`。 [随包升级说明](../../CHANGELOG.md)
+普通输入量化开关的 `null` 表示由前端按图决定，类型覆盖中的 `null` 表示继承。需要融合边界时，可在 `supergroups` 填写 `[{"op_list":["Conv","Relu"]}]`。高级选项按需填写，BN 统计量可在 `op_type.BatchNormalization.params` 按角色覆盖。未知字段和零匹配规则会发 Warning 并继续执行合法设置。完整字段表见源码仓库的 `docs/Quant_config.md`。 [随包升级说明](../../CHANGELOG.md)
 
-KWS 的 `--rnn-type gru` 和 `--rnn-type lstm` 分别选择对应原生类型。两个算子用 `quantization_config` 设置整层启停和缩放策略，用 `operator_config` 设置点位。旧 JSON2 顶层类型规则仍可读取，旧字段会提示迁移。CLI 只替换 `--quant-config` 时仍加载示例 JSON1。同一原生类型字段归一化后取值不同时会报冲突，需将类型设置统一到 JSON1，或将实例差异移入对应节点名。普通 Conv、Linear 的 bias 校准后按运行参数对齐到 `Sb = Sx × Sw`，默认 INT32。GRU/LSTM 的 bias 使用原生网格。
+KWS 示例脚本的 `--rnn-type gru` 和 `--rnn-type lstm` 分别选择对应原生类型。两个算子用 `quantization_config` 设置整层启停和缩放策略，用 `operator_config` 设置点位。旧 JSON2 顶层类型规则仍可读取，旧字段会提示迁移。同一原生类型字段归一化后取值不同时会报冲突，需将类型设置统一到 JSON1，或将实例差异移入对应节点名。普通 Conv、Linear 的 bias 校准后按运行参数对齐到 `Sb = Sx × Sw`，默认 INT32。GRU/LSTM 的 bias 使用原生网格。
 
 ## Po2 策略
 

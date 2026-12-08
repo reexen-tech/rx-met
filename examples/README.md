@@ -16,7 +16,7 @@
 | 代码位置 | 在自己的量化脚本中如何使用 |
 | --- | --- |
 | `prepare_model()` 和 `quantsim.QuantizationSimModel` | 参考示例用 `aimet_torch.model_preparer.prepare_model` 准备模型，再用符合模型输入格式的 `dummy_input` 创建 QuantSim。`prepare_model()` 里的 FX 排除项和 `configure_attention_quantizers()` 中按层名共享编码的处理针对 KWS 网络，换模型时按实际结构决定是否需要。 |
-| 校准和 PTQ 评估 | 用 `apply_mixed_precision_bitwidth` 为模型应用位宽配置。在 `aimet.nn.compute_encodings(sim.model)` 上下文中，让自己的校准数据经过 `sim.model`，再调用 `align_bias_scale` 并用自己的验证集评估。脚本中的 `aimet` 是 `aimet_torch.v2` 的导入别名。 |
+| 校准和 PTQ 评估 | 用 `apply_node_override_config` 应用 JSON2。在 `aimet.nn.compute_encodings(sim.model)` 上下文中，让自己的校准数据经过 `sim.model`，再调用 `align_bias_scale` 并用自己的验证集评估。脚本中的 `aimet` 是 `aimet_torch.v2` 的导入别名。 |
 | QAT 微调 | 需要 QAT 时，参考 `freeze_quantizer_parameters` 和 `qat_finetune()`，使用项目自己的训练数据、损失函数和优化器微调 `sim.model`。 |
 | 导出和恢复 | 参考 `aimet_torch.rx_export.export_onnx_json` 中的 `export_onnx_json` 导出浮点 ONNX 与配套的量化 JSON。另存模型权重，按相同配置重建 QuantSim，加载权重和编码后继续推理、评估任务精度。 |
 

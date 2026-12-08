@@ -13,12 +13,15 @@ Torch 的 legacy 导出已定制为直接写入自身的加性 offset。ONNX 的
 
 两侧公开入口统一命名为 export_onnx_json，分别保留在 aimet_torch.rx_export 和
 aimet_onnx.rx_ptq。为兼容长期使用的接口，Torch 保留原参数、默认值及两个字符串路径的
-元组返回值；ONNX 返回包含 onnx、encodings、aimet_encodings 和 coverage 的字典。
+元组返回值；ONNX 返回包含 onnx、encodings 和 coverage 的字典。
 旧 ONNX 名称 export_onnx_compiler_artifacts 保留原参数及字典返回值。
 
 公共格式及纯数据校验放在 aimet_common.compiler_encodings，不导入 Torch 或 ONNX Runtime。
 前端分别负责模型导出、节点映射和源网格语义转换；GRU/LSTM 专用处理继续留在 Torch 路径。
 原有通用处理改为调用公共实现。
+
+两条导出路径交付配套的 ONNX 和编译器 JSON。ONNX 模拟重载所需的端口归属和
+评估状态随模型保存，已校准网格从编译器 JSON 读取。
 
 以上记录该决策形成时的接口和分工。后续 ONNX PTQ 已支持独立的 GRU/LSTM 原生适配，
 导出接口也加入了 `onnx_shapes` 报告；当前行为见 [ONNX PTQ 编译器产物](../ONNX_PTQ_COMPILER.md)。

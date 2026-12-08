@@ -12,8 +12,8 @@ import numpy as np
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CONFIG_FILE = ROOT / "examples/config/base_config.json"
-BITWIDTH_CONFIG_FILE = ROOT / "examples/config/node_override_config.json"
+BASE_CONFIG_FILE = ROOT / "examples/config/base_config.json"
+NODE_OVERRIDE_CONFIG_FILE = ROOT / "examples/config/node_override_config.json"
 FILENAME_PREFIX = "att_mh_rnn_kws_ptq"
 QUANT_SCHEME = "percentile"
 PERCENTILE_VALUE = 99.99
@@ -35,7 +35,7 @@ def evaluate_torch(model, feeds, device):
 
 def make_torch_sim(model, sample, device, config_file, bitwidth_config):
     import torch
-    from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
+    from aimet_torch.utils_rx import apply_node_override_config
     from aimet_torch.v2 import quantsim
 
     from examples.common import kws_model
@@ -46,7 +46,7 @@ def make_torch_sim(model, sample, device, config_file, bitwidth_config):
         config_file=str(config_file), default_output_bw=8, default_param_bw=8,
     )
     sim.set_percentile_value(PERCENTILE_VALUE)
-    apply_mixed_precision_bitwidth(sim.model, config_file=str(bitwidth_config), verbose=False)
+    apply_node_override_config(sim.model, bitwidth_config, verbose=False)
     kws_model.configure_attention_quantizers(sim.model)
     sim.model.eval()
     return sim
@@ -116,7 +116,7 @@ def run_torch(args):
         run.note_inputs(checkpoint=args.fp_checkpoint, calibration=args.calib_dir,
                         validation=args.validation_dir)
         prepared = kws_model.prepare_model(model.cpu()).to(device).eval()
-        sim = calibrate_torch(prepared, calibration, device, CONFIG_FILE, BITWIDTH_CONFIG_FILE)
+        sim = calibrate_torch(prepared, calibration, device, BASE_CONFIG_FILE, NODE_OVERRIDE_CONFIG_FILE)
         align_bias_scale(sim.model, bias_bitwidth=32, verbose=False)
         stages["ptq"] = evaluate_torch(sim.model, validation, device)
         apply_power_of_2_workflow(sim.model, align_bias_scale=False, verbose=False)
@@ -132,7 +132,7 @@ def run_torch(args):
         )
         fresh = kws_model.prepare_model(kws_model.make_model(args.rnn_type, device).eval())
         kws_model.load_checkpoint(fresh, checkpoint, args.rnn_type, device, speech_features=frontend)
-        restored = make_torch_sim(fresh, calibration[0], device, CONFIG_FILE, BITWIDTH_CONFIG_FILE)
+        restored = make_torch_sim(fresh, calibration[0], device, BASE_CONFIG_FILE, NODE_OVERRIDE_CONFIG_FILE)
         load_quantizer_encodings(restored.model, load_path=str(encodings_path), skip_if_not_found=False,
                                  allow_overwrite=False, verbose=False)
         np.testing.assert_allclose(evaluate_torch(restored.model, validation, device), stages["po2"],
@@ -153,8 +153,8 @@ def run_onnx(args):
     stages = {}
     artifacts = run_onnx_ptq(
         model_path=args.model, calibration_dir=args.calib_dir, validation_dir=args.validation_dir,
-        output_dir=args.output_dir, filename_prefix=FILENAME_PREFIX, config_file=str(CONFIG_FILE),
-        bitwidth_config_file=str(BITWIDTH_CONFIG_FILE), providers=providers,
+        output_dir=args.output_dir, filename_prefix=FILENAME_PREFIX, base_config_file=BASE_CONFIG_FILE,
+        node_override_config_file=NODE_OVERRIDE_CONFIG_FILE, providers=providers,
         on_evaluation=stages.__setitem__,
     )
     return artifacts["onnx"], artifacts["encodings"], stages

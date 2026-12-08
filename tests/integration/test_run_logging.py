@@ -203,9 +203,8 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
         self.assertEqual(record['outputs']['exports/model.json']['sha256'], runtime._sha256(result['encodings']))
         for suffix in ('.encodings', '.aimet.encodings'):
             raw = result['encodings'].with_suffix(suffix)
-            self.assertTrue(raw.is_file())
-            self.assertNotIn('schema_version', json.loads(raw.read_text()))
-            self.assertNotIn('schema_version', record['outputs']['exports/' + raw.name])
+            self.assertFalse(raw.exists())
+            self.assertNotIn('exports/' + raw.name, record['outputs'])
         self.assertEqual(record['inputs']['model_path']['sha256'], runtime._sha256(source))
         self.assertEqual(record['status'], 'success')
         self.assertFalse((directory / '_work').exists())
@@ -253,8 +252,10 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
         root = self.path / 'fixed-torch'
         sim = self.torch_sim()
         stage = runtime.get_run(sim).root
-        onnx_path, encodings_path = export_onnx_json(
-            sim, str(root), 'model', dummy_input_shape=(1, 4))
+        with patch('aimet_torch._base.quantsim.save_json_yaml',
+                   side_effect=AssertionError('RX export attempted to write historical encodings')):
+            onnx_path, encodings_path = export_onnx_json(
+                sim, str(root), 'model', dummy_input_shape=(1, 4))
         self.assertEqual(Path(onnx_path), root / 'exports/model.onnx')
         self.assertEqual(Path(encodings_path), root / 'exports/model.json')
         onnx.checker.check_model(onnx.load(onnx_path))
@@ -266,10 +267,9 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
                          document['schema_version'])
         self.assertEqual(record['outputs']['exports/model.json']['sha256'],
                          runtime._sha256(Path(encodings_path)))
-        raw_path = root / 'exports/model.encodings'
-        self.assertTrue(raw_path.is_file())
-        self.assertNotIn('schema_version', json.loads(raw_path.read_text()))
-        self.assertNotIn('schema_version', record['outputs']['exports/model.encodings'])
+        self.assertEqual({file.name for file in (root / 'exports').iterdir()},
+                         {'model.onnx', 'model.json'})
+        self.assertNotIn('exports/model.encodings', record['outputs'])
         self.assertIn('model.json', (root / 'run.log').read_text())
         self.assertFalse(stage.exists())
 

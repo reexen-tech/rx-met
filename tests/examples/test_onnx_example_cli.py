@@ -52,12 +52,12 @@ class OnnxExampleCliTest(unittest.TestCase):
             example.main(['--device', 'cpu', '--model', str(model_path),
                 '--calib-dir', str(calibration), '--validation-dir', str(validation),
                 '--output-dir', str(output), '--prefix', 'gemm',
-                '--config-file', str(fixture.config), '--quant-config', str(mixed)])
+                '--base-config', str(fixture.config), '--node-override-config', str(mixed)])
         metadata_path, = output.glob('*/exports/gemm.meta.json')
         metadata = json.loads(metadata_path.read_text())
         self.assertEqual(metadata['evaluation']['reloaded']['feed_count'], 2)
         report = pipeline.verify_onnx_ptq_artifacts(exported_artifacts, feeds[0], expected[0],
-            config_file=str(fixture.config), quant_scheme=example.QUANT_SCHEME,
+            base_config_file=fixture.config, quant_scheme=example.QUANT_SCHEME,
             percentile_value=example.PERCENTILE_VALUE, validation_feeds=feeds,
             expected_validation_outputs=expected)
         self.assertTrue(all(entry['max_abs'] == 0 for entry in report))

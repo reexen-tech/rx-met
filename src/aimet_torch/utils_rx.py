@@ -6,7 +6,8 @@ from typing import Dict, Any, Iterable, Mapping, Set, Tuple
 import json
 import math
 from pathlib import Path
-from aimet_common.run_context import log_details, log_print as print, logged_operation
+from aimet_common.run_context import get_run, log_details, log_print as print, logged_operation
+from aimet_common.utils import deprecated
 
 
 # ============================================================================
@@ -671,8 +672,10 @@ def _set_weight_granularity(module, per_channel, name):
     module.param_quantizers['weight'] = replacement
 
 
-@logged_operation
-def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = True) -> Dict[str, int]:
+@logged_operation(capture_config=False)
+def apply_node_override_config(
+    sim_model, node_override_config_file: str | Path | dict | None, verbose: bool = True
+) -> Dict[str, int]:
     """在基础量化规则上应用 JSON2 节点例外。
 
     ``layer_name_config`` 使用准备后的 Torch 模块名或 ONNX 节点名。精确名优先，
@@ -682,21 +685,18 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
 
     Args:
         sim_model: Torch 的 QuantizationSimModel.model 或 ONNX QuantSim
-        config_file: JSON2 配置文件路径
+        node_override_config_file: JSON2 配置文件路径或配置对象
         verbose: 是否打印详细信息
 
     Returns:
         统计字典，包含各类型层的设置数量
     """
     if hasattr(sim_model, "qc_quantize_op_dict"):
-        from aimet_onnx.rx_ptq.mixed_precision import (
-            apply_onnx_mixed_precision_bitwidth,
-        )
+        from aimet_onnx.rx_ptq import apply_node_override_config as apply_onnx_overrides
 
-        return apply_onnx_mixed_precision_bitwidth(
-            sim_model, config_file, verbose=verbose
-        )
+        return apply_onnx_overrides(sim_model, node_override_config_file, verbose=verbose)
 
+    get_run().snapshot_config(node_override_config_file, "config_file")
     from aimet_torch.v2.nn import BaseQuantizationMixin
     if (hasattr(sim_model, "_rx_quantization_rules") or any(
             isinstance(module, BaseQuantizationMixin) or getattr(module, "owns_quantization", False)
@@ -704,7 +704,8 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
         from aimet_common.rx_config import QuantizationRules
         from aimet_torch.rx_rules import apply_rules
         base = getattr(sim_model, "_rx_quantization_rules", None)
-        rules = base.with_nodes(config_file) if base else QuantizationRules(None, config_file)
+        rules = (base.with_nodes(node_override_config_file) if base
+                 else QuantizationRules(None, node_override_config_file))
         return apply_rules(sim_model, rules, verbose=verbose)
 
     from aimet_common.mixed_precision import (
@@ -712,7 +713,7 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
     )
     
     # 加载配置
-    config = load_mixed_precision_config(config_file)
+    config = load_mixed_precision_config(node_override_config_file)
     
     default_bitwidth = config.get('default_bitwidth', {})
     default_config = config.get('default_config', {})  # 读取 default_config 字段
@@ -728,9 +729,9 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
     
     with log_details(verbose):
         print("\n" + "="*70)
-        print("🔧 应用混合精度位宽配置")
+        print("🔧 应用节点覆盖配置")
         print("="*70)
-        print(f"📄 配置文件: {config_file}")
+        print(f"📄 配置文件: {node_override_config_file}")
         print(f"📝 默认位宽: weight={default_bitwidth.get('weight', 8)}-bit, output={default_bitwidth.get('output', 8)}-bit")
         if default_disable_quantization:
             print(f"📝 默认策略: 禁用所有未匹配层的量化")
@@ -1045,7 +1046,7 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
     
     for name, module, op in recurrent_modules:
         module.set_module_name(name)
-        module.load_bitwidth_config(config_file, verbose=verbose)
+        module.load_bitwidth_config(node_override_config_file, verbose=verbose)
         key = op.package
         stats[f"{key}_count"] = stats.get(f"{key}_count", 0) + 1
         for state in ("enabled", "disabled"):
@@ -1074,6 +1075,13 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
         print("="*70)
 
     return stats
+
+
+@deprecated("Use apply_node_override_config instead.")
+def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = True) -> Dict[str, int]:
+    """Compatibility entry point for JSON2 node overrides."""
+    return apply_node_override_config(sim_model, config_file, verbose=verbose)
+
 
 def _infer_quant_module_device(module) -> "torch.device | None":
     """从已有 quantizer / 参数 / buffer 推断模块设备。"""
