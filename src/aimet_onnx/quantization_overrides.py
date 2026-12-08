@@ -2,8 +2,65 @@
 
 from collections import Counter
 
+import numpy as np
+
 
 OVERRIDES_KEY = 'rx_quantization_overrides'
+PORTS_KEY = 'rx_port_exclusions'
+
+
+def export_port_exclusions(sim):
+    """Logical ports can be disabled independently of an active tensor-wide grid."""
+    if not hasattr(sim, '_rx_disabled_input_ports') and not hasattr(sim, '_rx_disabled_output_ports'):
+        return None
+    ports = {side: sorted(getattr(sim, f'_rx_disabled_{side}_ports', ()))
+             for side in ('input', 'output')}
+    return {'version': 1, **ports}
+
+
+def validate_port_exclusions(sim, document, legacy_snapshot=None):
+    raw = document.get(PORTS_KEY, legacy_snapshot)
+    if PORTS_KEY not in document and raw is None:
+        return None
+    if (not isinstance(raw, dict) or set(raw) != {'version', 'input', 'output'}
+            or type(raw['version']) is not int or raw['version'] != 1):
+        raise ValueError('Invalid RX port exclusion metadata')
+    model = _source_model(sim)
+    nodes = {node.name: node for node in model.graph.node}
+    counts = Counter(node.name for node in model.graph.node)
+    encoded = _encoding_names(document)
+    result = {}
+    for side in ('input', 'output'):
+        ports = set()
+        if not isinstance(raw[side], list):
+            raise ValueError(f'Invalid RX {side} port exclusions')
+        for item in raw[side]:
+            if (not isinstance(item, (list, tuple)) or len(item) != 2
+                    or not isinstance(item[0], str) or type(item[1]) is not int):
+                raise ValueError(f'Invalid RX {side} port: {item!r}')
+            name, i = port = tuple(item)
+            if counts[name] != 1 or name in getattr(sim, '_rx_native_recurrent', {}):
+                raise ValueError(f'Unknown or non-generic RX port owner {name!r}')
+            tensors = getattr(nodes[name], side)
+            if not 0 <= i < len(tensors) or not tensors[i] or port in ports:
+                raise ValueError(f'Invalid or duplicated RX port {name}.{side}[{i}]')
+            tensor = tensors[i]
+            roles = sim._input_roles
+            dtype = sim.activation_dtypes.get(tensor)
+            if ((side == 'input' and roles.is_control_port(name, i))
+                    or tensor in roles.control_only or dtype is None or np.dtype(dtype).kind != 'f'):
+                raise ValueError(f'RX exclusion on a control or non-floating port: {name}.{side}[{i}]')
+            if side == 'input':
+                # An encoded producer may still feed this excluded consumer port.
+                owned = getattr(sim, '_rx_input_quantizers', {}).get(port)
+            else:
+                group = getattr(sim, '_rx_linear_groups', {}).get(name)
+                owned = group['output'] if group and i == 0 else tensors[i]
+            if owned in encoded:
+                raise ValueError(f'RX excluded port {name}.{side}[{i}] also has an active encoding')
+            ports.add(port)
+        result[side] = ports
+    return result
 
 
 def export_quantization_overrides(sim):
@@ -86,7 +143,29 @@ def validate_quantization_overrides(sim, document):
     return {field: list(state[field]) for field in ('disabled_quantizers', 'excluded_layers')}
 
 
-def restore_quantization_overrides(sim, state):
+def restore_quantization_overrides(sim, state, ports=None, *, loaded_names=(), partial=False):
+    # A complete legacy file describes tensor grids and layer exclusions. It
+    # cannot declare a per-port exception inherited from the *target* simulation.
+    for side in ('input', 'output'):
+        attribute = f'_rx_disabled_{side}_ports'
+        if ports is not None:
+            setattr(sim, attribute, set(ports[side]))
+        elif not partial:
+            setattr(sim, attribute, set())
+        elif getattr(sim, attribute, None):
+            nodes = {node.name: node for node in _source_model(sim).graph.node}
+            remaining = set()
+            for port in getattr(sim, attribute):
+                name, i = port
+                tensor = getattr(nodes[name], side)[i]
+                if side == 'input':
+                    tensor = getattr(sim, '_rx_input_quantizers', {}).get(port, tensor)
+                elif i == 0 and name in getattr(sim, '_rx_linear_groups', {}):
+                    tensor = sim._rx_linear_groups[name]['output']
+                if tensor not in loaded_names:
+                    remaining.add(port)
+            setattr(sim, attribute, remaining)
+    sim.__dict__.pop('_rx_last_effective', None)
     if state is None:
         disabled = getattr(sim, '_rx_explicit_disabled_quantizers', set())
         if disabled:

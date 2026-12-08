@@ -34,10 +34,10 @@ class OnnxOperandPrecisionTest(unittest.TestCase):
         self.assertEqual(payload["activation_encodings"]["window"]["input"]["0"]["bitwidth"], 16)
         self.assertTrue(np.isfinite(sim.session.run(None, feeds)[0]).all())
 
-    def test_shared_precision_conflict_through_transpose_is_atomic(self):
+    def test_independent_precisions_through_transpose_survive_reload(self):
         for reverse in (False, True):
             with self.subTest(reverse=reverse):
-                sim, _, _ = self.fixture.model([
+                sim, model, feed = self.fixture.model([
                     helper.make_node("Relu", ["x"], ["before"], name="producer"),
                     helper.make_node("Transpose", ["before"], ["moved"], name="transpose", perm=[1, 0]),
                     helper.make_node("Relu", ["moved"], ["y"], name="consumer"),
@@ -45,18 +45,26 @@ class OnnxOperandPrecisionTest(unittest.TestCase):
                 if reverse:
                     ops = dict(reversed(list(sim.connected_graph.get_all_ops().items())))
                     sim.connected_graph.get_all_ops = lambda: ops
-                original = {name: q.bitwidth for name, q in sim.qc_quantize_op_dict.items()}
-                with self.assertRaisesRegex(ValueError, "Conflicting shared quantizer bitwidth"):
-                    self.fixture.apply_config(sim, {"layer_name_config": {
-                        "producer": {"output_bitwidth": 16}, "consumer": {"input_bitwidth": 8}}})
-                self.assertEqual(original, {name: q.bitwidth for name, q in sim.qc_quantize_op_dict.items()})
+                self.fixture.apply_config(sim, {"layer_name_config": {
+                    "producer": {"output_bitwidth": 16}, "consumer": {"input_bitwidth": 8}}})
+                sim.compute_encodings([feed])
+                artifacts = pipeline.export_onnx_json(sim, model, self.path / str(reverse), "model")
+                restored = pipeline.load_onnx_ptq_artifacts(
+                    artifacts, feed, config_file=str(self.fixture.config), quant_scheme="tf")
+                for subject in (sim, restored):
+                    consumer = subject.connected_graph.get_all_ops()["consumer"]
+                    producer_grid = subject.qc_quantize_op_dict["before"]
+                    consumer_grid = input_quantizer(subject, consumer, 0)
+                    self.assertEqual((producer_grid.enabled, producer_grid.bitwidth), (True, 16))
+                    self.assertEqual((consumer_grid.enabled, consumer_grid.bitwidth), (True, 8))
+                np.testing.assert_array_equal(sim.session.run(None, feed)[0], restored.session.run(None, feed)[0])
 
     def test_shared_matmul_input_returned_as_output_keeps_independent_grids(self):
         sim, model, feed = self.fixture.model([
             helper.make_node('MatMul', ['x', 'x'], ['y'], name='matmul'),
         ], {'x': [2, 2]}, {'x': [2, 2], 'y': [2, 2]})
         self.fixture.apply_config(sim, {'layer_name_config': {'matmul': {
-            'input_bitwidths': [8, 16], 'output_bitwidth': 16}}})
+            'input_bitwidth': [8, 16], 'output_bitwidth': 16}}})
         sim.qc_quantize_op_dict['x'].set_bitwidth(16)
         op = sim.connected_graph.get_all_ops()['matmul']
         self.assertEqual(input_quantizer(sim, op, 0).bitwidth, 8)
@@ -85,16 +93,17 @@ class OnnxOperandPrecisionTest(unittest.TestCase):
             {'w': np.ones((3, 2), dtype=np.float32)})
         self.fixture.apply_config(sim, {'layer_name_config': {
             'pool': {'output_bitwidth': 16},
-            'matmul': {'input_bitwidths': [8, 8]},
+            'matmul': {'input_bitwidth': [8, 8]},
         }})
         self.assertEqual(sim.qc_quantize_op_dict['pooled'].bitwidth, 16)
         op = sim.connected_graph.get_all_ops()['matmul']
         self.assertEqual(input_quantizer(sim, op, 0).bitwidth, 8)
 
-    def test_matmul_constant_uses_input_precision_and_per_tensor_grid(self):
+    def test_matmul_static_weight_can_use_a_per_tensor_grid(self):
         sim, model = self.fixture.sim(bias=False)
-        self.fixture.apply_config(sim, {"layer_type_config": {"QuantizedMatMul": {
-            "input_bitwidth": 16, "input_symmetric": True, "output_bitwidth": 8}}})
+        self.fixture.apply_config(sim, {"layer_name_config": {"fc": {
+            "input_bitwidth": 16, "input_symmetric": True, "output_bitwidth": 8,
+            "weight_bitwidth": 16, "per_channel_quantization": False}}})
         self.assertEqual(sim.qc_quantize_op_dict["x"].bitwidth, 16)
         weight = sim.qc_quantize_op_dict["w"]
         self.assertEqual(weight.bitwidth, 16)
@@ -106,75 +115,75 @@ class OnnxOperandPrecisionTest(unittest.TestCase):
         self.assertEqual(payload["param_encodings"]["w"]["bitwidth"], 16)
         self.assertEqual(len(payload["param_encodings"]["w"]["scale"]), 1)
 
-    def test_matmul_input_bitwidths_keep_constant_port_indices(self):
+    def test_matmul_static_weight_affine_format_is_independent_of_input_format(self):
         sim, _ = self.fixture.sim(bias=False)
-        self.fixture.apply_config(sim, {"layer_type_config": {"QuantizedMatMul": {
-            "input_bitwidths": [8, 16], "input_symmetric": False}}})
+        self.fixture.apply_config(sim, {"layer_name_config": {"fc": {
+            "input_bitwidth": [8], "weight_bitwidth": 16, "weight_symmetric": False}}})
         self.assertEqual(sim.qc_quantize_op_dict["x"].bitwidth, 8)
         self.assertEqual(sim.qc_quantize_op_dict["w"].bitwidth, 16)
         self.assertFalse(sim.qc_quantize_op_dict["w"].use_symmetric_encodings)
 
-    def test_constant_matmul_operand_is_passthrough_during_calibration(self):
-        feed = {"x": np.array([[1., 0., 0., 0.]], dtype=np.float32)}
+    def test_static_matmul_minmax_calibration_uses_configured_weight(self):
+        config = json.loads(self.fixture.config.read_text())
+        config["defaults"]["activations"].update(input_bitwidth=16, output_bitwidth=16)
+        self.fixture.config.write_text(json.dumps(config))
+        feed = {"x": np.array([[0., 1., 0., 0.]], dtype=np.float32)}
         weight = np.array([[.01337, -.02], [.00456, .00789],
                            [.01234, .01029], [-.00312, .0199]], dtype=np.float32)
-        for kind in ("QuantizedMatMul", "QuantizedLinear"):
-            with self.subTest(kind=kind):
+        float_output = feed["x"] @ weight
+        for enabled in (True, False):
+            with self.subTest(weight_enabled=enabled):
                 sim, _, _ = self.fixture.model([helper.make_node("MatMul", ["x", "w"], ["y"], name="fc")],
-                    {"x": [1, 4]}, {"y": [1, 2]}, {"w": weight})
-                for q in sim.qc_quantize_op_dict.values():
-                    q.set_quant_scheme(QuantScheme.post_training_percentile)
-                    q.set_percentile_value(99.99)
-                settings = {"input_bitwidth": 16, "output_bitwidth": 8}
-                if kind == "QuantizedLinear":
-                    settings.update(weight_bitwidth=16, per_channel_quantization=False)
-                self.fixture.apply_config(sim, {"layer_type_config": {kind: settings}})
+                    {"x": [1, 4]}, {"y": [1, 2]}, {"w": weight}, quant_scheme="min_max")
+                if not enabled:
+                    self.fixture.apply_config(sim, {"layer_name_config": {"fc": {
+                        "params": {"weight": {"is_quantized": False}},
+                    }}})
+                grids = sim.qc_quantize_op_dict
+                self.assertEqual(tuple(grids[name].bitwidth for name in ("x", "w", "y")), (16, 8, 16))
+                grid = grids["w"]
+                self.assertEqual(grid.quant_scheme, QuantScheme.min_max)
+                self.assertEqual(grid.enabled, enabled)
+                self.assertFalse(grid.is_initialized())
                 with compute_encodings(sim):
                     actual = sim.session.run(None, feed)[0]
-                if kind == "QuantizedMatMul":
-                    np.testing.assert_array_equal(actual, feed["x"] @ weight)
-                else:
-                    self.assertFalse(np.array_equal(actual, feed["x"] @ weight))
-                    quantized = sim.qc_quantize_op_dict["w"].quantize_dequantize(weight)
+                self.assertEqual(grid.is_initialized(), enabled)
+                if enabled:
+                    quantized = grid.quantize_dequantize(weight)
                     np.testing.assert_array_equal(actual, feed["x"] @ quantized)
-                self.assertTrue(sim.qc_quantize_op_dict["w"].is_initialized())
-
-    def test_shared_constant_cannot_mix_parameter_and_operand_calibration(self):
-        sim, _, _ = self.fixture.model([
-            helper.make_node("MatMul", ["x1", "w"], ["y1"], name="left"),
-            helper.make_node("MatMul", ["x2", "w"], ["y2"], name="right"),
-        ], {"x1": [1, 4], "x2": [1, 4]}, {"y1": [1, 2], "y2": [1, 2]},
-            {"w": np.ones((4, 2), dtype=np.float32)})
-        with self.assertRaisesRegex(ValueError, "Conflicting shared quantizer calibration_passthrough"):
-            self.fixture.apply_config(sim, {"layer_type_config": {"QuantizedMatMul": {"input_bitwidth": 8}},
-                             "layer_name_config": {"right": {"weight_bitwidth": 8,
-                                                              "input_bitwidth": 8}}})
+                    self.assertFalse(np.array_equal(actual, float_output))
+                else:
+                    np.testing.assert_array_equal(actual, float_output)
 
     def test_named_matmul_input_settings_override_defaults(self):
+        config = json.loads(self.fixture.config.read_text())
+        config["op_type"]["MatMul"] = {"input_bitwidth": 8, "params": {
+            "weight": {"bitwidth": 8, "per_channel_quantization": "False"}}}
+        self.fixture.config.write_text(json.dumps(config))
         sim, _ = self.fixture.sim(bias=False)
-        self.fixture.apply_config(sim, {"default_bitwidth": {"weight": 8, "output": 8},
-                         "layer_type_config": {"QuantizedMatMul": {"input_bitwidth": 8}},
-                         "layer_name_config": {"fc": {"input_bitwidth": 16}}})
-        self.assertEqual(sim.qc_quantize_op_dict["w"].bitwidth, 16)
+        self.fixture.apply_config(sim, {"layer_name_config": {"fc": {"input_bitwidth": 16}}})
+        self.assertEqual(sim.qc_quantize_op_dict["x"].bitwidth, 16)
+        self.assertEqual(sim.qc_quantize_op_dict["w"].bitwidth, 8)
         self.assertFalse(sim.qc_quantize_op_dict["w"].quant_info.usePerChannelMode)
 
     def test_explicit_matmul_weight_policy_takes_precedence(self):
+        config = json.loads(self.fixture.config.read_text())
+        config["op_type"]["MatMul"] = {"input_bitwidth": 16, "input_symmetric": "True",
+                                     "params": {"weight": {"bitwidth": 8}}}
+        self.fixture.config.write_text(json.dumps(config))
         sim, _ = self.fixture.sim(bias=False)
-        self.fixture.apply_config(sim, {"layer_type_config": {"QuantizedMatMul": {
-            "input_bitwidth": 16, "input_symmetric": True}},
-            "layer_name_config": {"fc": {"input_bitwidth": 16, "input_symmetric": True,
-                                          "weight_bitwidth": 4, "weight_symmetric": False,
-                                          "per_channel_quantization": True}}})
+        self.fixture.apply_config(sim, {"layer_name_config": {"fc": {"weight_bitwidth": 4,
+            "weight_symmetric": False, "per_channel_quantization": True}}})
         self.assertEqual(sim.qc_quantize_op_dict["x"].bitwidth, 16)
         weight = sim.qc_quantize_op_dict["w"]
         self.assertEqual(weight.bitwidth, 4)
         self.assertFalse(weight.use_symmetric_encodings)
         self.assertTrue(weight.quant_info.usePerChannelMode)
 
-    def test_linear_weight_policy_is_separate_from_inputs(self):
+    def test_matmul_default_weight_policy_is_separate_from_inputs(self):
         sim, _ = self.fixture.sim(bias=False)
-        self.fixture.apply_config(sim, {"layer_type_config": {"QuantizedLinear": {
-            "input_bitwidth": 16, "input_symmetric": False, "weight_bitwidth": 8}}})
+        self.fixture.apply_config(sim, {"layer_name_config": {"fc": {
+            "input_bitwidth": 16, "input_symmetric": False}}})
         self.assertEqual(sim.qc_quantize_op_dict["x"].bitwidth, 16)
         weight = sim.qc_quantize_op_dict["w"]
         self.assertEqual(weight.bitwidth, 8)
@@ -190,9 +199,10 @@ class OnnxOperandPrecisionTest(unittest.TestCase):
         original = {name: (q.bitwidth, q.quant_info.usePerChannelMode)
                     for name, q in sim.qc_quantize_op_dict.items()}
         with self.assertRaisesRegex(ValueError, "Conflicting shared quantizer bitwidth"):
-            self.fixture.apply_config(sim, {"layer_type_config": {"QuantizedMatMul": {"input_bitwidth": 8}},
-                             "layer_name_config": {"left": {"input_bitwidths": [8, 16]},
-                                                   "right": {"input_bitwidths": [8, 8]}}})
+            self.fixture.apply_config(sim, {"layer_name_config": {
+                "left": {"weight_bitwidth": 16},
+                "right": {"weight_bitwidth": 8},
+            }})
         self.assertEqual(original, {name: (q.bitwidth, q.quant_info.usePerChannelMode)
                                     for name, q in sim.qc_quantize_op_dict.items()})
 
@@ -250,7 +260,7 @@ class OnnxInputQuantizationTest(unittest.TestCase):
         shared = input_quantizer(sim, op, 0)
         with self.assertRaisesRegex(ValueError, "Conflicting shared quantizer bitwidth"):
             self.fixture.apply(sim, {"layer_name_config": {"join": {
-                "input_bitwidths": [8, 16], "output_bitwidth": 16}}})
+                "input_bitwidth": [8, 16], "output_bitwidth": 16}}})
         self.assertEqual(shared.bitwidth, 4)
         self.assertEqual(sim.qc_quantize_op_dict["y"].bitwidth, 8)
 

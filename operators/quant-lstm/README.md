@@ -109,8 +109,10 @@ lstm.use_quantization = True
 新建算子默认使用 affine scale。构造函数的 `quant_config` 接受配置字典、JSON 文本或文件路径；逐量化点
 调整使用 `adjust_quant_config()`。配置字段、默认值与失效规则见
 [配置说明](docs/configuration.md)。已完成 affine 校准时，可在 QAT 和参数锁定前
-调用 `lstm.enable_po2()` 转换已有网格；转换会同时重算非对称 zero point 和实数范围，
+调用 `lstm.enable_po2(method="cover_range", tolerance=0.02)` 转换已有网格；
+默认策略为 `cover_range`，容差为 2%。转换会同时重算非对称 zero point 和实数范围，
 见[Po2 转换约定](docs/aimet_integration.md#已校准参数的-po2-转换)。
+整模型使用 rx-met 的 `apply_power_of_2_workflow()` 统一控制普通层和原生循环层。
 
 QAT 在 PTQ 评估后使用 `lstm.train()` 和常规 PyTorch 训练循环。
 **scale、zero point 和位宽沿用首次 PTQ 校准结果，不按 epoch 重新校准**；浮点主权重

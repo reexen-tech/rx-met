@@ -171,7 +171,7 @@ signed/unsigned asymmetric:
               qmin, qmax)
 ```
 
-asymmetric fallback 的触发条件保证扩展后的 `adjusted_max` 仍覆盖原 `r_hi` 和实数零。不得用 `scale=0/1`、复制相邻 channel scale、跳过量化或要求外部补参等隐式替代策略。Affine 直接将 `S_calibrated` 作为 standard scale；POT2 再对该非退化范围执行固定 CoverRange 转换。
+asymmetric fallback 的触发条件保证扩展后的 `adjusted_max` 仍覆盖原 `r_hi` 和实数零。不得用 `scale=0/1`、复制相邻 channel scale、跳过量化或要求外部补参等隐式替代策略。Affine 直接将 `S_calibrated` 作为 standard scale；POT2 再对该非退化范围执行配置的 Po2 转换。
 
 校准诊断必须逐量化点/组记录 `fallback_used`、原始 min/max、调整后 min/max、`N` 和 `S_min`。这属于每次运行生成的校准报告，不进入外部量化参数或 JSON 配置。
 
@@ -255,7 +255,7 @@ Golden JSON 对 `S_std` 使用最短可往返到 IEEE-754 `float32` 的规范十
 POT2 模式先将校准 scale 转换为幂次 scale，转换后的值才是 standard scale：
 
 ```text
-tolerance = 0.02
+# method、tolerance 来自 Po2 接口，默认分别为 "cover_range"、0.02
 real_range = abs(r_max - r_min)
 range_exp = RoundToNearestEven(log2(real_range))
 nearest_range_pot = 2^range_exp
@@ -263,7 +263,7 @@ is_near_pot = abs(real_range - nearest_range_pot) /
               nearest_range_pot < tolerance
 
 n = -log2(S_calibrated)
-if is_near_pot:
+if method == "round" or is_near_pot:
     n_pot = RoundToNearestEven(n)
 else:
     n_pot = floor(n)
@@ -271,9 +271,13 @@ else:
 S_std = 2^(-n_pot)
 ```
 
-这是非 bias 量化点原生校准使用的 `CoverRange` 策略；bias 使用第 2.3.2 节的向上取整规则。`tolerance` 固定为 `0.02`，严格使用 `<`；相对误差恰好等于 `0.02` 时进入 `floor` 分支。`n_pot` 必须可表示为 `int8_t`，无效/非有限 scale、range 或越界指数均在校准 finalize 阶段失败。常量/全零 range 仍由统一 fallback 先产生合法的非退化范围，再进入本转换。
+这是非 bias 量化点使用的可配置 Po2 策略；bias 使用第 2.3.2 节的向上取整规则。
+默认 `method="cover_range"`、`tolerance=0.02` 保持原有数值。
+`cover_range` 严格使用 `<`；相对误差等于容差时进入 `floor` 分支。`round` 始终最近舍入。`n_pot` 必须可表示为 `int8_t`，无效/非有限 scale、range 或越界指数均在校准 finalize 阶段失败。常量/全零 range 仍由统一 fallback 先产生合法的非退化范围，再进入本转换。
 
-原生校准的 POT2 策略和 tolerance 不进入 JSON。JSON 只选择 `scale_mode=pot2|affine`；`pot_scale_method`、`pot_scale_tolerance` 或等价字段均作为 unknown field 拒绝。校准后调用 Python `enable_po2()` 转换已有网格时，可显式选择 `method="round"` 或调整容差；该接口不改变原生校准策略，见[Po2 转换约定](aimet_integration.md#已校准参数的-po2-转换)。
+Python `enable_po2()` 的 `method` / `tolerance` 贯穿所有校准方法及校准后转换，
+策略随原生参数文件保存。显式参数覆盖实例策略，省略参数沿用当前值；已 Po2 的实例
+切换策略必须保留原始 affine 来源，见[Po2 转换约定](aimet_integration.md#已校准参数的-po2-转换)。
 
 转换后对称量化继续使用 `Z=0`；非对称量化以转换后的 `S_std` 重新计算。这里的
 `r_lo` 是包含实数零并完成第 2.3.1 节 fallback 后的调整下界，不是原始观测
@@ -286,7 +290,7 @@ Z = Clamp(
     qmax)
 ```
 
-此后边界 quant/dequant、激活、导入导出均使用该 POT2 standard scale 和重算后的 zero point；算术 rescale ratio 通过 shift 执行。接近幂次范围时的 round 分支允许在固定 2% 容差内略微缩小覆盖范围，因此严格报告必须包含饱和率。
+此后边界 quant/dequant、激活、导入导出均使用该 POT2 standard scale 和重算后的 zero point；算术 rescale ratio 通过 shift 执行。接近幂次范围时的 round 分支允许在配置的范围容差内略微缩小覆盖范围，因此严格报告必须包含饱和率。
 
 因此 LSTM 不复制第 15 节 GRU 比较基线的混合行为：Affine 边界不能使用单个 tensor scale 经 `toFixedScale()` 后的 effective scale，同时又在 FP pointwise 中使用 continuous ratio。
 

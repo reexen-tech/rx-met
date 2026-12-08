@@ -11,6 +11,8 @@ from importlib import import_module
 from typing import Callable
 import json
 
+from aimet_common.defs import QuantizationDataType
+
 
 @dataclass(frozen=True)
 class RecurrentOperator:
@@ -71,8 +73,37 @@ def validate_native_po2_targets(model):
     return targets
 
 
+def validate_native_po2_config_support(targets, config):
+    """Reject new policy options that an older operator wheel would ignore."""
+    def has_policy(value):
+        return isinstance(value, dict) and (
+            bool({"po2_method", "po2_tolerance"} & value.keys())
+            or any(has_policy(item) for item in value.values())
+        )
+
+    for name, module, op in targets:
+        section = config.get(f"{op.onnx_type}_config", {})
+        if has_policy(section) and not callable(getattr(module, "validate_po2", None)):
+            raise RuntimeError(
+                f"{op.package} at {name!r} does not support configurable Po2; "
+                "rebuild or install the matching native operator package"
+            )
+
+
 def apply_native_po2(targets, method, tolerance):
-    """Let each operator enforce its locking rules and derive its own Po2 grids."""
+    """Preflight every native operator before applying the shared Po2 policy."""
+    targets = list(targets)
+    # 先检查全部原生层，避免后面的锁定或缺少校准来源使前面的层已被修改。
+    # 旧算子包只保留已知默认行为；自定义参数不能再被旧 enable_po2 静默忽略。
+    for name, module, op in targets:
+        validate = getattr(module, "validate_po2", None)
+        if callable(validate):
+            validate(method=method, tolerance=tolerance)
+        elif method != "cover_range" or tolerance != 0.02:
+            raise RuntimeError(
+                f"{op.package} at {name!r} does not support configurable Po2; "
+                "rebuild or install the matching native operator package"
+            )
     for _, module, _ in targets:
         enable_po2 = getattr(module, "enable_po2", None)
         if enable_po2 is None:
@@ -122,12 +153,17 @@ def verify_native_po2(targets):
 
         if not integer_records:
             raise ValueError(f"No native integer encodings were exported: {name!r}")
-        results.append({
+        result = {
             "name": name,
             "operator": op.onnx_type,
             "encoding_count": len(integer_records),
             "scale_count": sum(scale_count(record["scale"]) for record in integer_records),
-        })
+        }
+        # 记录当前策略配置；实际编码是否为 Po2 由上面的 scale 检查保证。
+        if hasattr(module, "po2_method") and hasattr(module, "po2_tolerance"):
+            result["po2_method"] = module.po2_method
+            result["po2_tolerance"] = module.po2_tolerance
+        results.append(result)
     return results
 
 
@@ -140,7 +176,13 @@ def calibrate_native_recurrent(model):
         yield
 
 
-def configure_recurrent_calibration(model, quant_scheme, percentile):
+def initialize_recurrent_simulation(model, quant_scheme, percentile, default_data_type):
+    """Initialize native layers once, after QuantSim's tracing forwards finish.
+
+    Integer simulation enables native quantization using the operator's existing
+    configuration. Later explicit overrides remain effective during calibration.
+    Floating-point simulation preserves the operator's quantization mode.
+    """
     scheme = getattr(quant_scheme, "name", str(quant_scheme)).lower()
     method = ("percentile" if "percentile" in scheme else
               "sqnr" if "enhanced" in scheme else "minmax")
@@ -149,6 +191,8 @@ def configure_recurrent_calibration(model, quant_scheme, percentile):
         module.reset_calibration()
         if method == "percentile":
             module.percentile_value = percentile
+        if default_data_type == QuantizationDataType.int:
+            module.use_quantization = True
 
 
 @contextmanager

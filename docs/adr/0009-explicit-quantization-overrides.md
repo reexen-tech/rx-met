@@ -18,11 +18,12 @@ ONNX JSON2 只修改基础配置已关闭量化器的 bitwidth，却不启用该
 普通共享图输入使用消费者端口网格，避免一个层的启停反向影响另一个分支。
 最终有效禁用以运行时对象身份跟踪，I/O 默认规则尊重它；持久化时转为稳定名字。
 
-原始 AIMET 编码可选附加 `rx_quantization_overrides`，其中包含 schema_version=1、
+旧 AIMET 兼容接口可在原始编码附加 `rx_quantization_overrides`，其中包含 schema_version=1、
 disabled_quantizers 与 excluded_layers。编译器编码沿用 schema 4 的排除层字段。
 源代码必须在加载任何 generic/native 网格前验证名字、共享对象及编码状态不矛盾，
 成功后恢复覆盖状态。旧原始编码不被强制补此字段，实际加载启用的旧点会解除
 目标模拟器残留的禁用或排除状态。
+标准制品重载则读取 ONNX 中保存的端口禁用状态，并从编译器 JSON 恢复网格。 [制品说明](../ONNX_PTQ_COMPILER.md#输出)
 
 InstanceNormalization 的维度别名按实际节点输入 rank 筛选，允许 shape inference
 确定中间输入 rank，不从外部输入或未填充的 ConnectedGraph shape 猜测。

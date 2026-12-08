@@ -39,8 +39,8 @@ class _BuildPyWithAimetNative(_build_py):
         resources = Path(self.build_lib) / "aimet_onnx" / "rx_ptq" / "config"
         resources.mkdir(parents=True, exist_ok=True)
         for name in (
-            "mrnn_quantsim_config_custom_mixed_precision_v2.json",
-            "quick_start_full_quant.json",
+            "base_config.json",
+            "node_override_config.json",
         ):
             shutil.copy2(Path(__file__).parent / "examples" / "config" / name, resources / name)
         native_dir = Path(self.build_lib) / "aimet_common"

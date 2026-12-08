@@ -12,12 +12,22 @@
 | 主权重检查点 | 保存模型权重及业务所需的网络类型、前处理状态等信息，供 PyTorch 重建模型 |
 | `<prefix>.onnx` | 不含 Q/DQ 的部署图，保存计算结构和模型参数 |
 | `<prefix>.json` | 与同次 ONNX 配套的公共编译器编码，当前为 schema 4 |
-| AIMET 原始 `.encodings` / `.aimet.encodings` | 原始量化模拟编码，用于对应框架的调试、重载和追溯 |
 | 阶段编码 JSON | `save_quantizer_encodings()` 保存的全部或部分量化网格，供分阶段校准和训练恢复 |
 
-ONNX 与最终编译器 JSON 必须配套使用。它们不代替 PyTorch 主权重检查点；编码文件
-不保存模型权重。调用方应使用导出接口返回的路径，不通过扫描前缀或替换文件后缀猜测
-最终编码。运行目录和配置快照见 [运行目录与日志](Runtime_outputs.md)。
+rx-met 的正式量化制品为同次导出的 `.onnx` 和编译器 `.json`。部署与 ONNX QuantSim
+重载使用该对文件。旧目录里如有 AIMET 遗留的 `.encodings` 或 `.aimet.encodings`，
+应忽略。主权重检查点用于 PyTorch 训练恢复。调用方使用导出接口返回的制品路径。
+运行报告和配置日志见 [运行目录与日志](Runtime_outputs.md)。
+
+### 形状算子的继承编码
+
+`Flatten`、`Reshape` 等形状算子传递已量化的数据时，编译器需要确定输出的量化类型。
+PyTorch 导出允许在编译器 JSON 中省略这类算子继承的端口编码。例如 `Conv → Flatten` 中，
+`rx-mlir` 导入时用已记录的 `Conv` 输出网格确定 `Flatten` 的量化类型。ONNX PTQ 会为可推导的
+浮点数据端口显式写入继承编码。两条路径的导出覆盖存在已知差异，统一显式导出暂缓处理。
+
+`load_onnx_ptq_artifacts()` 接受由恢复后的网格沿图推导出的继承记录缺项。显式保存的编码仍须
+与恢复结果逐项相符，独立量化点须提供自己的编码。
 
 ## 导出入口
 
@@ -74,17 +84,28 @@ artifacts = export_onnx_json(
 | --- | --- |
 | `onnx` | Clean ONNX 的 `Path` |
 | `encodings` | 最终编译器 `.json` 的 `Path` |
-| `aimet_encodings` | AIMET 原始 `.aimet.encodings` 的 `Path` |
 | `coverage` | 编译器编码覆盖率记录 |
 | `onnx_shapes` | ONNX shape 补全报告 |
+| `quantization_rules` | 供运行报告使用的配置快照 |
 
-旧 ONNX 名称 `export_onnx_compiler_artifacts()` 保留原参数和字典返回值。两框架
+加载器按 ONNX 中保存的端口归属恢复独立输入网格和浮点评估舍入，从编译器
+JSON 读取实际位宽、scale 和 zero point。例如生产者输出使用 A16 时，下游单独关闭的
+输入仍保持对应的端口配置。运行 `run_onnx_ptq()` 或 ONNX PTQ 示例时，另有
+`.meta.json` 评估报告。
+
+兼容名称 `export_onnx_compiler_artifacts()` 接受同样的参数，返回与 `export_onnx_json()`
+相同的字典。两框架
 共用编译器字段规范化与校验，框架相关的图处理分别维护。ONNX PTQ 的完整输出、
 metadata 和重载验证见 [ONNX PTQ 编译器制品](ONNX_PTQ_COMPILER.md)。
 
 ## 导出前提与校验
 
-PyTorch 导出前应完成模型准备、配置、校准及所需的 Po2/QAT，并将 `sim.model`
+标准流程在校准后先对齐普通层 bias，再评估 PTQ；若执行 Po2，转换后重新对齐并评估，
+之后才进行可选 QAT 和保存。PyTorch 使用 `align_bias_scale()`，ONNX 使用
+`align_onnx_bias_scale()`；默认以 INT32、`Sb = Sx * Sw` 对齐，不改变原生 GRU/LSTM 的独立 bias 网格。
+省略 Po2 不影响合法 affine 编码的导出与恢复。
+
+PyTorch 导出前应完成模型准备、配置、校准、bias 对齐及所需的 Po2/QAT，并将 `sim.model`
 切换到 CPU 和 eval 模式。QuantGRU 当前要求 `bias=True` 才能导出，关闭量化也不豁免；
 QuantLSTM 支持 `bias=False`。无 bias GRU 的接入选择见[循环层约束](QuantLSTM_integration.md#使用与配置)。
 导出器在图后处理和循环算子编码合并后校验最终 ONNX
@@ -116,6 +137,24 @@ QuantLSTM 支持 `bias=False`。无 bias GRU 的接入选择见[循环层约束]
 权重与偏置名称保持对应，不新增中间量化位置，也不修改训练侧 QuantSim。
 乘一、加零和单输入 Concat 的量化边界保留在最终 ONNX。
 
+### 静态 MatMul
+
+PyTorch QuantSim 在校准前规范化的静态矩阵乘法，导出为标准右常量 MatMul。
+左常量路径通常含输入和输出的 Transpose，常量转置直接折叠进 initializer；不引入
+自定义 ONNX 算子。外部输入输出形状保持，内部节点和权重存储方向可能变化。
+
+内部 Linear 权重为 `[输出通道, 输入通道]`，ONNX 右权重为
+`[输入通道, 输出通道]`。逐通道 scale 的数量和顺序不变，最终编译器参数编码
+显式记录 `axis=1`；方阵也不能依赖 scale 数量猜测轴。
+权重位于 `param_encodings`，动态输入位于算子的 `input[0]`，同一权重边不重复
+生成另一份激活量化。布局变换沿用原量化网格。
+
+恢复时，从原浮点模型重建相同的准备/QuantSim 流程，再加载保存的量化模型
+`state_dict` 与编码。规范化后的主权重和 QuantSim 状态使用内部结构的键，不能直接
+严格加载到未经转换的原模型；已有原始浮点检查点仍在准备模型之前正常加载。
+从旧双输入逐张量配方切换到新权重逐通道配方时需重新校准，不能沿用旧冻结编码
+或直接承诺旧优化器状态续训。工具执行的转换见 `config/static_matmul.json`。
+
 ### GELU
 
 `prepare_model()` 自动把 `nn.GELU` 和 `F.gelu` 替换为显式计算模块，保留
@@ -135,12 +174,12 @@ FX 展开模块的参数只由原模块 `param_quantizers` 量化一次，导出
 覆盖参数边，不再写一份不同的 activation encoding。普通主权重模型提取会移除辅助
 FX 量化调用；提取 QDQ 权重模型时则把实际执行的参数网格应用到副本。
 旧版同时保存无效父参数编码和子输入编码的阶段文件不保证兼容，应从固定 FP 权重重新校准。
-配置和梯度关系见 [FX 参数量化](Quant_config.md#fx-展开模块的参数量化)。
+配置和梯度关系见 [FX 参数量化](adr/0006-fx-parameter-quantization.md#决策)。
 
 ## 权重和编码恢复
 
-首先确认检查点保存的是主权重还是量化模型状态。恢复时必须使用相同的网络类型、模型
-准备方式、两份配置、默认位宽和量化方案，不能用 `strict=False` 隐藏模型结构差异。
+本节用于从 PyTorch 检查点继续评估或训练。首先确认检查点保存的是主权重还是量化模型状态。恢复时必须使用相同的网络类型、模型
+准备方式、基础配置及所用的可选覆盖配置、默认位宽和量化方案，不能用 `strict=False` 隐藏模型结构差异。
 
 ### 主权重检查点
 
@@ -156,7 +195,7 @@ KWS 在保存前调用 `sim.get_original_model(sim.model, qdq_weights=False)`，
 import torch
 from aimet_torch import model_preparer
 from aimet_torch.v2 import quantsim
-from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
+from aimet_torch.utils_rx import apply_node_override_config
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
 
 torch.save(
@@ -165,11 +204,14 @@ torch.save(
 )
 
 fresh_model = model_preparer.prepare_model(build_model().eval())
+template_sim = quantsim.QuantizationSimModel(fresh_model, **sim_options)
+master_model = template_sim.get_original_model(template_sim.model, qdq_weights=False)
+del template_sim
 state = torch.load("output/master_weights.pth", map_location="cpu", weights_only=True)
-fresh_model.load_state_dict(state, strict=True)
-fresh_sim = quantsim.QuantizationSimModel(fresh_model, **sim_options)
+master_model.load_state_dict(state, strict=True)
+fresh_sim = quantsim.QuantizationSimModel(master_model, **sim_options)
 fresh_sim.set_percentile_value(99.99)  # 使用 Percentile 时沿用保存侧的设置
-apply_mixed_precision_bitwidth(fresh_sim.model, config_file=bitwidth_config)
+apply_node_override_config(fresh_sim.model, node_override_config_file=node_override_config)
 load_quantizer_encodings(
     fresh_sim.model,
     load_path=encodings_path,
@@ -179,9 +221,10 @@ load_quantizer_encodings(
 fresh_sim.model.eval()
 ```
 
-模型有自定义量化开关或输入量化策略时，还需在恢复侧重新应用，例如 KWS 的 attention
-量化器设置。`get_original_model()` 提取后的参数名须与准备后的目标模型一致；如果模型
-适配改变了命名或权重布局，需要显式迁移并校验，不可跳过不匹配项。
+模板 QuantSim 使目标主模型包含同样的内部规范化，即使原模型含左常量 MatMul，也能
+严格匹配保存的权重键。它仅用于重建拓扑，不需要校准。模型有自定义量化开关或输入量化
+策略时，还需在恢复侧重新应用，例如 KWS 的 attention 量化器设置。额外的项目自定义
+图改写也必须保持一致，不可跳过不匹配项。
 
 ### QuantSim state_dict
 
@@ -198,6 +241,9 @@ fresh_sim.model.eval()
 
 比较保存前和恢复后的同批输入输出及任务指标，记录容差和设备。KWS 按
 `atol=1e-5`、`rtol=1e-4` 比较输出，并对比测试精度；这些阈值不是所有模型的精度保证。
+KWS `--ptq-only` 和 `run_onnx_ptq()` 以导出前的最终量化输出为基准做比较。
+跳过 Po2 时比较 affine PTQ，执行 Po2 时比较重新对齐 bias 后的结果。
+ONNX PTQ 示例报告重载后的推理样本数及可用的任务精度。输出归档只记录实际执行的阶段。
 名称错位通常来自模型准备、配置或默认位宽差异。固定编码后再创建训练 optimizer，
 需要继续 QAT 时按 [QAT 冻结要求](Quant_config.md#qat-和重新加载)设置量化器和 BatchNorm。
 
@@ -211,8 +257,11 @@ fresh_sim.model.eval()
 检查加载统计及对应的量化器，并比较恢复前后的输出。
 `allow_overwrite=False` 禁止后续校准覆盖已加载的量化网格。
 
-阶段文件加载以保存的 `qmin/qmax/symmetric/scale/offset` 为准，包括 Po2 后与初始
-配置不同的 bias 位宽。普通 affine 量化器通过 scale/offset 参数化精确恢复，不从
+普通激活编码按模块的输入或输出端口恢复。一个端口下的多条通道记录共同描述该端口的量化网格，
+通道数须与目标量化器的形状相容。旧文件中带额外端口包装的记录也可加载。
+
+阶段文件加载以保存的 `qmin/qmax/symmetric/scale/offset` 为准，包括独立 bias 对齐后与初始
+配置不同的位宽，以及所选的 Po2 网格。普通 affine 量化器通过 scale/offset 参数化精确恢复，不从
 实数 min/max 反推网格；目标量化器形状必须匹配，非法 scale、offset 或不一致范围
 会抛出 `ValueError`。加载后再冻结量化器参数或创建训练 optimizer。
 

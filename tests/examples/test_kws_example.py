@@ -26,6 +26,12 @@ from tests.support.encodings import (
 
 
 class KwsExampleConfigurationTest(unittest.TestCase):
+    def test_accuracy_summary_omits_skipped_po2(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            kws.print_accuracy_summary(.7, .6, None, .65, .65)
+        self.assertNotIn('Power-of-2', output.getvalue())
+        self.assertIn('60.00%', output.getvalue())
+
     def test_ptq_only_accepts_shared_checkpoint_and_cpu_feeds(self):
         args = kws.parse_args([
             '--device', 'cpu', '--ptq-only', '--fp-checkpoint', '/models/gru.pth',
@@ -124,8 +130,7 @@ class KwsConvPrecisionTest(unittest.TestCase):
             return model, block
 
         model, block = make()
-        kws.apply_mixed_precision_bitwidth(
-            model, config_file=str(kws.BITWIDTH_CONFIG_FILE), verbose=False)
+        kws.apply_node_override_config(model, kws.NODE_OVERRIDE_CONFIG_FILE, verbose=False)
         self.assertEqual(block.conv.param_quantizers['weight'].bitwidth, 8)
         self.assertEqual(block.conv.param_quantizers['bias'].bitwidth, 16)
         self.assertEqual(block.conv.output_quantizers[0].bitwidth, 16)
@@ -243,7 +248,8 @@ class KwsExampleWorkflowTest(unittest.TestCase):
                         assert_recurrent_encoding_schema(self, encodings['activation_encodings'][node.name])
                         if rnn_type == 'lstm':
                             layer = encodings['activation_encodings'][node.name]
-                            self.assertEqual(layer['internal_ops']['cell_state']['output'][0]['dtype'], 'INT16')
+                            dtype = 'INT16' if node.name == 'lstms.0' else 'INT8'
+                            self.assertEqual(layer['internal_ops']['cell_state']['output'][0]['dtype'], dtype)
                             for field in ('internal_ops', 'internal_ops_reverse'):
                                 for item in layer[field].values():
                                     scales = torch.as_tensor(item['output'][0]['scale'])

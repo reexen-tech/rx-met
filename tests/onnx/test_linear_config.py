@@ -70,32 +70,33 @@ class NormalizedLinearConfigurationTest(unittest.TestCase):
         }})
         self.assertTrue(all(not sim.qc_quantize_op_dict[name].enabled for name in ('x', 'w', 'b', 'y')))
 
-    def test_original_matrix_input_configuration_reaches_linear_weight(self):
+    def test_original_matrix_node_name_can_set_linear_weight_independently(self):
         sim = self.sim()
         self.fixture.apply_config(sim, {'layer_name_config': {'fc': {
-            'input_bitwidths': [8, 16], 'input_signeds': [True, False]}}})
+            'input_bitwidth': 8, 'input_signed': True, 'weight_bitwidth': 16, 'weight_signed': False}}})
         self.assertEqual(sim.qc_quantize_op_dict['x'].bitwidth, 8)
         self.assertEqual(sim.qc_quantize_op_dict['w'].bitwidth, 16)
         self.assertFalse(sim.qc_quantize_op_dict['w'].signed)
 
     def test_linear_type_does_not_inherit_general_matmul_configuration(self):
+        config = json.loads(self.fixture.config.read_text())
+        config['op_type'] = {
+            'MatMul': {'input_bitwidth': 4, 'output_bitwidth': 4},
+            'Add': {'output_bitwidth': 8},
+            'Gemm': {'input_bitwidth': 8, 'output_bitwidth': 16},
+        }
+        self.fixture.config.write_text(json.dumps(config))
         sim = self.sim()
-        self.fixture.apply_config(sim, {'layer_type_config': {
-            'QuantizedMatMul': {'input_bitwidth': 4, 'output_bitwidth': 4},
-            'QuantizedAdd': {'output_bitwidth': 8},
-            'QuantizedLinear': {'input_bitwidth': 8, 'output_bitwidth': 16},
-        }})
         self.assertEqual(sim.qc_quantize_op_dict['x'].bitwidth, 8)
         self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, 16)
 
-    def test_none_and_builtin_default_config_accept_split_linear(self):
-        for config in (None, 'default'):
+    def test_implicit_and_explicit_json1_accept_split_linear(self):
+        for index, config in enumerate(({}, {'config_file': None}, {'config_file': self.fixture.config})):
             with self.subTest(config=config):
                 sim = pipeline.create_onnx_ptq_sim(fixtures.make_graph(matmul_add=True), self.fixture.feed,
-                    config_file=config, quant_scheme='tf',
-                    work_dir=self.fixture.path / f'alias-{config}')
-                self.assertFalse(sim.qc_quantize_op_dict['b'].enabled)
-                self.assertFalse(sim.qc_quantize_op_dict['w'].quant_info.usePerChannelMode)
+                    quant_scheme='tf', work_dir=self.fixture.path / f'config-{index}', **config)
+                self.assertTrue(sim.qc_quantize_op_dict['b'].enabled)
+                self.assertTrue(sim.qc_quantize_op_dict['w'].quant_info.usePerChannelMode)
                 self.assertTrue(sim.qc_quantize_op_dict['y'].enabled)
 
     def test_generated_reshape_defaults_do_not_reconfigure_linear_outputs(self):
@@ -105,9 +106,11 @@ class NormalizedLinearConfigurationTest(unittest.TestCase):
         model = normalize_linear_graph(model)
         group = linear_groups(model)['fc']
         self.fixture.feed['x'] = self.fixture.feed['x'].reshape(1, 1, 4)
+        config = json.loads(self.fixture.config.read_text())
+        config['defaults']['activations']['output_bitwidth'] = 8
+        config['op_type']['Gemm'] = {'is_input_quantized': 'True', 'input_bitwidth': 16, 'output_bitwidth': 16}
+        self.fixture.config.write_text(json.dumps(config))
         sim = self.sim(model)
-        self.fixture.apply_config(sim, {'default_bitwidth': {'output': 8},
-            'layer_type_config': {'QuantizedLinear': {'input_bitwidth': 16, 'output_bitwidth': 16}}})
         self.assertEqual(sim.qc_quantize_op_dict['x'].bitwidth, 16)
         self.assertFalse(sim.qc_quantize_op_dict[group['gemm_output']].enabled)
         self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, 16)

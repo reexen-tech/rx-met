@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import dependencies
 from environment import common
+from internal import prepare_packaging
 from release import delivery, environment_archives
 
 
@@ -114,7 +115,8 @@ def inspect_wheels(directory, wheel_version, python_version):
                 raise RuntimeError(f'wheel 文件名不匹配: {path.name}，需要 {expected_filename}')
             required = {'quant-lstm': ['quant_lstm_resources/lstm_quant_default_v1.json'],
                         'quant-gru': ['lib/libgru_quant_shared.so'],
-                        'rx-met': ['aimet_onnx/rx_ptq/config/quick_start_full_quant.json']}[name]
+                        'rx-met': ['aimet_onnx/rx_ptq/config/base_config.json',
+                                   'aimet_onnx/rx_ptq/config/node_override_config.json']}[name]
             if not all(item in wheel.namelist() for item in required):
                 raise RuntimeError(f'wheel 缺少资源: {path.name}')
             unpacked_size = sum(item.file_size for item in wheel.infolist())
@@ -145,7 +147,7 @@ def assemble(args, matrix, variant, runtime, build, runtime_record, archive, whe
     packed = args.output_dir / (name + '.tar.gz')
     if packed.exists() and not args.replace:
         raise RuntimeError(f'应用产物已存在: {packed}；开发时可显式 --replace')
-    wheel_version = f'{version}+{variant}'
+    wheel_version = prepare_packaging.wheel_version(version, variant)
     wheels = inspect_wheels(wheel_dir, wheel_version, compatibility['python_version'])
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT).decode().strip()
     if subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT).strip():
@@ -232,6 +234,8 @@ def main():
             parser.error(f'{option} 目录不存在: {directory}')
     env_version = matrix['environment_version']
     version = (ROOT / 'VERSION').read_text().strip()
+    for variant in targets:
+        prepare_packaging.wheel_version(version, variant)
     destination = (args.output_dir or ROOT / '.release/export' / f'rx-met-v{version}').resolve()
     args.runtime_env_dir = (args.runtime_env_dir or ROOT / '.release/runtime-images' / env_version).resolve()
     if args.build_env_dir is not None:
@@ -260,7 +264,8 @@ def main():
             if not args.skip_build:
                 run('docker', 'buildx', 'bake', '-f', ROOT / 'docker/docker-bake.hcl', '--progress=plain',
                     '--set', f'{variant}.args.JOBS={args.jobs}', '--set', f'{variant}.args.BUILD_ENV_IMAGE={build_ref}',
-                    '--set', f'{variant}.output=type=local,dest={wheel_output}', variant, cwd=ROOT)
+                    '--set', f'{variant}.output=type=local,dest={wheel_output}', variant, cwd=ROOT,
+                    env={**os.environ, 'VERSION': version, 'ENV_VERSION': env_version})
                 if image_info(build_ref, 'build', variant, env_version)['Id'] != build['Id']:
                     raise RuntimeError('构建过程中 build-env 身份发生变化')
                 if source_digest() != fingerprint['source_sha256']:

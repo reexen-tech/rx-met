@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import math
 import struct
@@ -24,7 +25,12 @@ except ImportError as exc:
 from lstm_autograd import float_lstm, quantized_lstm
 from lstm_aimet import (
     LSTMAimetIntegration,
+    _json_source,
+    _merge_stage_overrides,
     _parse_encoding_dtype,
+    _stage_quantization_config,
+    _strict_json_loads,
+    _validate_po2_policy,
     normalize_quant_lstm_onnx,
 )
 from lstm_onnx import (
@@ -77,34 +83,6 @@ _GRANULARITY_FROM_EXTERNAL = {
 }
 
 
-def _strict_json_loads(text: str) -> dict[str, Any]:
-    def reject_duplicates(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"JSON 包含重复 key: {key}")
-            result[key] = value
-        return result
-
-    value = json.loads(text, object_pairs_hook=reject_duplicates)
-    if not isinstance(value, dict):
-        raise ValueError("JSON 根必须是 object")
-    return value
-
-
-def _json_source(value: dict[str, Any] | str | Path | None) -> str:
-    if value is None:
-        return '{"schema_version":1}'
-    if isinstance(value, dict):
-        return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-    if isinstance(value, Path):
-        return value.read_text(encoding="utf-8")
-    stripped = value.lstrip()
-    if stripped.startswith("{"):
-        return value
-    return Path(value).read_text(encoding="utf-8")
-
-
 def _resolved_override(resolved: dict[str, Any]) -> dict[str, Any]:
     operators = {}
     for name, config in resolved["operators"].items():
@@ -118,6 +96,8 @@ def _resolved_override(resolved: dict[str, Any]) -> dict[str, Any]:
     return {
         "schema_version": 1,
         "scale_mode": resolved["scale_mode"],
+        "po2_method": resolved.get("po2_method", "cover_range"),
+        "po2_tolerance": resolved.get("po2_tolerance", 0.02),
         "operators": operators,
     }
 
@@ -285,6 +265,8 @@ def _internal_bundle(
         "hidden_size": model_info["hidden_size"],
         "bias_enabled": model_info["bias"],
         "scale_mode": document["execution_metadata"]["standard_scale_mode"],
+        "po2_method": document["execution_metadata"].get("po2_method", "cover_range"),
+        "po2_tolerance": document["execution_metadata"].get("po2_tolerance", 0.02),
         "operators": {
             name: _internal_operator(name, operator)
             for name, operator in document[operators_field].items()
@@ -361,8 +343,11 @@ def _validate_external_document(
         "cublas_math_mode",
         "standard_scale_mode",
     }
-    if not isinstance(metadata, dict) or set(metadata) != metadata_fields:
+    if (not isinstance(metadata, dict) or not metadata_fields <= set(metadata)
+            or set(metadata) - metadata_fields - {"po2_method", "po2_tolerance"}):
         raise ValueError("execution_metadata 字段不完整或包含未知字段")
+    _validate_po2_policy(metadata.get("po2_method", "cover_range"),
+                         metadata.get("po2_tolerance", 0.02))
     if metadata["carrier"] != "cuda_fp32_qcarrier":
         raise ValueError("只支持 cuda_fp32_qcarrier")
     if metadata["activation_mode"] != "real_sigmoid_tanh":
@@ -400,6 +385,8 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
     use_quantization=False 使用浮点路径。校准并设置
     use_quantization=True 后使用 FP32 q-carrier。CPU 仅支持 eval 前向与校准，不支持反向传播。
     """
+
+    supports_quantization_config = True
 
     def __init__(
         self,
@@ -487,6 +474,8 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
         self._calibration_session = None
         self._quant_params_bundle_json: Optional[str] = None
         self._calibration_ranges: dict[str, dict[str, tuple[float, float]]] = {}
+        self._po2_affine_operators: dict[str, Any] = {}
+        self._po2_bias_ranges: dict[str, Any] = {}
         self._last_safety_report: Optional[dict[str, Any]] = None
         self._qat_saved_state: Optional[dict[str, Any]] = None
 
@@ -525,6 +514,8 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
         self._calibration_session = None
         self._quant_params_bundle_json = None
         self._calibration_ranges = {}
+        self._po2_bias_ranges = {}
+        self._po2_affine_operators = {}
         self._last_safety_report = None
         self._qat_saved_state = None
 
@@ -549,6 +540,19 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
         state["_qat_saved_state"] = None
         return state
 
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        # 旧 checkpoint 的 canonical JSON 没有 Po2 字段；先由 native 补默认值并
+        # 重新规范化，避免下次创建校准会话时被严格字节校验拒绝。
+        self._resolved_config_json = _quant_lstm.validate_resolved_quant_config(
+            self._resolved_config_json)
+        self._override_config = _resolved_override(
+            _strict_json_loads(self._resolved_config_json))
+        if not hasattr(self, "_po2_affine_operators"):
+            self._po2_affine_operators = {}
+        if not hasattr(self, "_po2_bias_ranges"):
+            self._po2_bias_ranges = {}
+
     @property
     def percentile_value(self) -> float:
         return self._percentile_value
@@ -561,6 +565,37 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
         if value != self._percentile_value:
             self.reset_calibration()
         self._percentile_value = value
+
+    def prepare_rx_config(self, section, name):
+        """Resolve all sparse leaves against this instance before changing state."""
+        if not isinstance(section, dict):
+            raise TypeError("LSTM prepare_rx_config expects resolved settings from a matching rx-met package")
+        enabled, settings = _stage_quantization_config(section)
+        if ({"po2_method", "po2_tolerance", "scale_mode"} & (settings or {}).keys()
+                and not callable(getattr(self, "validate_po2", None))):
+            raise RuntimeError(f"{name}: install the matching native operator package for LSTM Po2 configuration")
+        if getattr(self, "_rx_applied_section", None) == section:
+            return self.use_quantization, lambda: self.set_module_name(name)
+        initial = getattr(self, "_rx_config_baseline", None)
+        if initial is None:
+            initial = (_resolved_override(self.get_quant_config()), self.use_quantization)
+        enabled = initial[1] if enabled is None else enabled
+        config = _merge_stage_overrides(initial[0], settings or {}, reject_conflicts=False)
+        resolved = _quant_lstm.resolve_quant_config(
+            _DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"), _json_source(config))
+        changed = resolved != self._resolved_config_json
+        if (changed or enabled != self.use_quantization) and (
+                self.is_calibrated() or self.quant_params_locked()):
+            raise RuntimeError(f"{name}: reset LSTM calibration before changing its configuration")
+
+        def apply():
+            self.set_module_name(name)
+            self._rx_config_baseline = initial
+            self._rx_applied_section = section
+            if changed:
+                self._apply_override(_resolved_override(_strict_json_loads(resolved)))
+            self.use_quantization = enabled
+        return enabled, apply
 
     def load_quant_config(self, source: dict[str, Any] | str | Path) -> None:
         """Validate a native override; keep existing encodings when it is unchanged."""
@@ -664,6 +699,11 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
         )
         self._quant_params_bundle_json = result["bundle_json"]
         self._calibration_ranges = {"operators": result["activation_ranges"]}
+        self._po2_bias_ranges = {"operators": result["bias_ranges"]}
+        self._po2_affine_operators = {
+            "operators": _external_operators(_strict_json_loads(result["affine_bundle_json"]))}
+        # 该来源由 native 使用同一组选定范围计算，包含 SQNR/Percentile 的裁剪结果。
+        # 不使用已舍入的 Po2 网格反推，以免反复切换策略后无法恢复。
         self._resolved_config_json = result["resolved_config_json"]
         self._last_safety_report = result["safety"]
         if self._last_safety_report["has_precision_risk"]:
@@ -797,6 +837,8 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
                 "activation_mode": "real_sigmoid_tanh",
                 "cublas_math_mode": self.cublas_math_mode,
                 "standard_scale_mode": resolved["scale_mode"],
+                "po2_method": self.po2_method,
+                "po2_tolerance": self.po2_tolerance,
             },
             "operators": _external_operators(bundle),
         }
@@ -838,6 +880,10 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
         self._resolved_config_json = audited["resolved_config_json"]
         self._override_config = _resolved_override(resolved)
         self._calibration_ranges = {}
+        self._po2_bias_ranges = {}
+        self._po2_affine_operators = (
+            {"operators": deepcopy(document["operators"])}
+            if resolved["scale_mode"] == "affine" else {})
         self._last_safety_report = audited["safety"]
         self._calibration_session = None
         self._qat_saved_state = None
@@ -1056,6 +1102,9 @@ class QuantLSTM(_UnidirectionalQuantLSTM):
             raise RuntimeError("双向校准 batch 数不一致")
         self._reverse_quant_params_bundle_json = reverse_result["bundle_json"]
         self._calibration_ranges["operators_reverse"] = reverse_result["activation_ranges"]
+        self._po2_bias_ranges["operators_reverse"] = reverse_result["bias_ranges"]
+        self._po2_affine_operators["operators_reverse"] = _external_operators(
+            _strict_json_loads(reverse_result["affine_bundle_json"]))
         self._reverse_safety_report = reverse_result["safety"]
         forward_safety = self._last_safety_report
         self._last_safety_report = {
@@ -1218,6 +1267,8 @@ class QuantLSTM(_UnidirectionalQuantLSTM):
                 "activation_mode": "real_sigmoid_tanh",
                 "cublas_math_mode": self.cublas_math_mode,
                 "standard_scale_mode": resolved["scale_mode"],
+                "po2_method": self.po2_method,
+                "po2_tolerance": self.po2_tolerance,
             },
             "operators": _external_operators(forward_bundle),
             "operators_reverse": _external_operators(reverse_bundle),
@@ -1287,6 +1338,10 @@ class QuantLSTM(_UnidirectionalQuantLSTM):
         self._resolved_config_json = audited[0]["resolved_config_json"]
         self._override_config = _resolved_override(resolved)
         self._calibration_ranges = {}
+        self._po2_bias_ranges = {}
+        self._po2_affine_operators = (
+            {field: deepcopy(document[field]) for field in ("operators", "operators_reverse")}
+            if resolved["scale_mode"] == "affine" else {})
         self._calibration_session = None
         self._reverse_calibration_session = None
         self._reverse_safety_report = audited[1]["safety"]

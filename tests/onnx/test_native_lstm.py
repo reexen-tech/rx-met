@@ -29,14 +29,14 @@ class NativeOnnxLstmTest(unittest.TestCase):
         self.path = Path(self.temporary.name)
         self.index = 0
 
-    def sim(self, model, feed):
+    def sim(self, model, feed, *, config_file=None):
         self.index += 1
         return pipeline.create_onnx_ptq_sim(model, feed,
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"),
+            config_file=config_file,
             providers=PROVIDERS, work_dir=self.path / str(self.index))
 
     def calibrate(self, sim, feed, config=None):
-        apply_onnx_mixed_precision_bitwidth(sim, str(config or CONFIG / "quick_start_full_quant.json"),
+        apply_onnx_mixed_precision_bitwidth(sim, str(config or CONFIG / "node_override_config.json"),
                                            verbose=False)
         sim.compute_encodings([feed, {name: value * 1.5 for name, value in feed.items()}])
         apply_power_of_2_workflow(sim, verbose=False)
@@ -44,7 +44,7 @@ class NativeOnnxLstmTest(unittest.TestCase):
     def test_affine_calibration_exports_and_restores_without_po2(self):
         model, feed = graph()
         sim = self.sim(model, feed)
-        apply_onnx_mixed_precision_bitwidth(sim, str(CONFIG / "quick_start_full_quant.json"), verbose=False)
+        apply_onnx_mixed_precision_bitwidth(sim, str(CONFIG / "node_override_config.json"), verbose=False)
         sim.compute_encodings([feed, {name: value * 1.5 for name, value in feed.items()}])
         expected = sim.session.run(None, feed)
         artifacts = pipeline.export_onnx_json(sim, model, self.path / "affine", "lstm")
@@ -52,7 +52,7 @@ class NativeOnnxLstmTest(unittest.TestCase):
         scales = payload["param_encodings"]["custom_W"]["scale"]
         self.assertTrue(any(not float(np.log2(scale)).is_integer() for scale in scales))
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, expected,
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
 
     def test_float_gate_layout_and_independent_optional_states(self):
         for directions, layout, states, bias in ((1, 0, (True, True), True),
@@ -102,7 +102,7 @@ class NativeOnnxLstmTest(unittest.TestCase):
         self.assertEqual(clean.graph.node[0], model.graph.node[0])
         self.assertEqual(list(clean.graph.initializer), list(model.graph.initializer))
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, actual,
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
         session = sim.session
         del sim, adapter
         for a, b in zip(session.run(None, feed), actual):
@@ -122,7 +122,7 @@ class NativeOnnxLstmTest(unittest.TestCase):
         self.assertEqual(adapter.module.get_quant_config("weight_ih")["granularity"], "per_gate")
         artifacts = pipeline.export_onnx_json(sim, model, self.path / "precision", "lstm")
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, sim.session.run(None, feed),
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
         sim = self.sim(model, feed)
         path.write_text(json.dumps({"LSTM_config": {"use_quantization": False}}))
         apply_onnx_mixed_precision_bitwidth(sim, str(path), verbose=False)
@@ -130,7 +130,7 @@ class NativeOnnxLstmTest(unittest.TestCase):
         artifacts = pipeline.export_onnx_json(sim, model, self.path / "disabled", "lstm")
         self.assertEqual(json.loads(artifacts["encodings"].read_text())["excluded_layers"], ["user/lstm"])
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, sim.session.run(None, feed),
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
 
     def test_failure_restores_calibration_flags_and_unsupported_attributes_fail(self):
         model, feed = graph()
@@ -203,13 +203,16 @@ class NativeOnnxLstmTest(unittest.TestCase):
         self.assertEqual(set(sim._rx_native_recurrent), {"user/lstm", "user/gru"})
         artifacts = pipeline.export_onnx_json(sim, model, self.path / "mixed", "model")
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, sim.session.run(None, feed),
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
 
     def test_cell_state_output_propagates_its_own_grid(self):
         model, feed = graph(directions=1)
         model.graph.node.append(helper.make_node("Identity", ["cell"], ["cell_copy"], name="cell_copy"))
         model.graph.output.append(helper.make_tensor_value_info("cell_copy", TensorProto.FLOAT, [1, 2, 2]))
-        sim = self.sim(model, feed)
+        config = {"LSTM_config": {"quant_config": {"operators": {"cell_state": {"bitwidth": 16}}}}}
+        path = self.path / "cell-state.json"
+        path.write_text(json.dumps(config))
+        sim = self.sim(model, feed, config_file=path)
         # Test propagation through an unquantized view of the native state.
         sim.qc_quantize_op_dict["cell_copy"].enabled = False
         self.calibrate(sim, feed)

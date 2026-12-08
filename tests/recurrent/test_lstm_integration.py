@@ -25,7 +25,7 @@ from tests.support.encodings import (
 
 
 ROOT = REPO_ROOT
-CONFIG = ROOT / 'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'
+CONFIG = ROOT / 'examples/config/base_config.json'
 
 
 class Model(nn.Module):
@@ -52,7 +52,7 @@ class QuantLSTMIntegrationTest(unittest.TestCase):
     def sim(self, bidirectional=False, bias=True, scheme='tf'):
         model = prepare_model(Model(bidirectional, bias).cuda().eval())
         self.assertTrue(any(n.op == 'call_module' and n.target == 'lstm' for n in model.graph.nodes))
-        sim = QuantizationSimModel(model, self.x, quant_scheme=scheme, config_file=str(CONFIG))
+        sim = QuantizationSimModel(model, self.x, quant_scheme=scheme, config_file=None)
         self.assertIsInstance(sim.model.lstm, QuantLSTM)
         self.assertTrue(all(q is None for q in sim.model.lstm.param_quantizers.values()))
         self.assertTrue(all(q is None for q in sim.model.lstm.input_quantizers))

@@ -240,6 +240,15 @@ int main() {
                     "each non-parameter operator fields must resolve independently");
         }
 
+        const auto po2_policy = quant_lstm::resolveQuantConfig(defaults_json,
+            R"({"schema_version":1,"scale_mode":"pot2","po2_method":"round","po2_tolerance":0})");
+        require(po2_policy.po2_method == quant_lstm::quantization::Pot2ScaleMethod::Round &&
+                    po2_policy.po2_tolerance == 0.0, "explicit Po2 configuration");
+        const auto po2_restored = quant_lstm::parseResolvedQuantConfig(
+            quant_lstm::toCanonicalJson(po2_policy));
+        require(po2_restored.po2_method == po2_policy.po2_method &&
+                    po2_restored.po2_tolerance == po2_policy.po2_tolerance,
+                "Po2 policy canonical roundtrip");
         const auto reject_override = [&](const std::string& invalid) {
             requireThrows(
                 [&] { static_cast<void>(quant_lstm::resolveQuantConfig(defaults_json, invalid)); },
@@ -252,6 +261,10 @@ int main() {
         reject_override(R"({"schema_version":1,"operators":{"input":{"comment":"a","comment":"b","bitwidth":8}}})");
         reject_override(R"({"schema_version":1,"operators":{"weight_ih":{"is_unsigned":false}}})");
         reject_override(R"({"schema_version":1,"operators":{"weight_ih":{"is_symmetric":true}}})");
+        reject_override(R"({"schema_version":1,"po2_method":"floor"})");
+        reject_override(R"({"schema_version":1,"po2_tolerance":-0.1})");
+        reject_override(R"({"schema_version":1,"po2_tolerance":true})");
+        reject_override(R"({"schema_version":1,"po2_tolerance":"0.02"})");
         reject_override("");
         reject_override(R"({"schema_version":1,"schema_version":1})");
         reject_override(

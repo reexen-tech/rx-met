@@ -13,10 +13,12 @@
 from __future__ import annotations
 
 from numbers import Integral
+from pathlib import Path
 from typing import Tuple
 from contextlib import ExitStack
+import json
 import os
-import shutil
+import tempfile
 from collections import Counter
 
 import onnx
@@ -31,7 +33,9 @@ from .custom_gru_onnx import (
 from .postprocess import postprocess_all
 from .postprocess.io_utils import load_encodings, save_encodings
 from .parameter_names import restore_parameter_names
-from .linear import prepare_linear_export, restore_linear_names
+from .linear import (
+    finalize_static_matmul_encodings, prepare_linear_export, restore_linear_names,
+)
 from .validation import (
     collect_expected_encodings, observe_non_tensor_inputs, validate_exported_artifacts,
 )
@@ -73,84 +77,18 @@ def _prepare_export_inputs(dummy_input_shape):
     return tuple(tensors)
 
 
-def _is_truthy_env(name: str) -> bool:
-    v = os.getenv(name, "").strip()
-    return v not in ("", "0", "false", "False", "FALSE", "no", "No", "NO")
-
-
-def _pick_encodings_input_path(export_dir: str, filename_prefix: str) -> str:
-    """
-    选择 AIMET 导出的 encodings 输入文件路径：
-    1) 优先 *_torch.encodings*（更接近 module-name 的层级格式，利于后处理）
-    2) 其次是 {prefix}.encodings / {prefix}.json
-    3) 再不行就挑 export_dir 下最新修改的 encodings/json
-    """
-    torch_cand = [
-        os.path.join(export_dir, filename_prefix + "_torch.encodings"),
-        os.path.join(export_dir, filename_prefix + "_torch.encodings.json"),
-        os.path.join(export_dir, filename_prefix + "_torch.json"),
-    ]
-    enc_in_path = next((p for p in torch_cand if os.path.exists(p)), "")
-    if enc_in_path:
-        return enc_in_path
-
-    cand = [
-        os.path.join(export_dir, filename_prefix + ".encodings"),
-        os.path.join(export_dir, filename_prefix + ".encodings.json"),
-        os.path.join(export_dir, filename_prefix + ".json"),
-    ]
-    enc_in_path = next((p for p in cand if os.path.exists(p)), "")
-    if enc_in_path:
-        return enc_in_path
-
-    files = [os.path.join(export_dir, f) for f in os.listdir(export_dir)]
-    files = [
-        f
-        for f in files
-        if f.endswith(".encodings") or f.endswith(".encodings.json") or f.endswith(".json")
-    ]
-    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return files[0] if files else ""
-
-
-def _maybe_keep_raw_exports(*, export_dir: str, filename_prefix: str, onnx_path: str, enc_in_path: str) -> None:
-    """
-    Debug：保留 raw 导出物（用于判断后处理/constant folding 是否把某些节点折叠掉）。
-    用法：AIMET_EXPORT_KEEP_RAW=1 python your_script.py
-    """
-    if not _is_truthy_env("AIMET_EXPORT_KEEP_RAW"):
-        return
-
-    raw_onnx = os.path.join(export_dir, filename_prefix + "_raw.onnx")
-    try:
-        shutil.copyfile(onnx_path, raw_onnx)
-        print(f"🧪 已保留 raw ONNX: {raw_onnx}")
-    except Exception as e:  # noqa: BLE001
-        print(f"⚠️ 保留 raw ONNX 失败：{e}")
-
-    try:
-        base, ext = os.path.splitext(enc_in_path)
-        # 兼容 .encodings / .json / .encodings.json 之类
-        ext2 = ""
-        if base.endswith(".encodings") and ext == ".json":
-            ext2 = ".encodings.json"
-        raw_enc = os.path.join(export_dir, filename_prefix + "_raw" + (ext2 or ext or ".encodings"))
-        shutil.copyfile(enc_in_path, raw_enc)
-        print(f"🧪 已保留 raw encodings: {raw_enc}")
-    except Exception as e:  # noqa: BLE001
-        print(f"⚠️ 保留 raw encodings 失败：{e}")
-
-
 def _postprocess_with_retry(
     *,
     onnx_path: str,
-    enc_in_path: str,
+    encodings: dict,
     enc_out_path: str,
 ) -> None:
+    serialized = json.dumps(encodings)
+
     def _postprocess_and_verify(tag: str) -> None:
         postprocess_all(
             onnx_path=onnx_path,
-            encodings_path=enc_in_path,
+            encodings=json.loads(serialized),
             output_onnx_path=onnx_path,
             output_encodings_path=enc_out_path,
             verbose=True,
@@ -196,6 +134,11 @@ def export_onnx_json(
     - dummy_input_shape 可传单个 shape，或按 forward 参数顺序排列的多个 shape/数组
     - 数组输入保留实际值和 dtype；shape 输入生成浮点零张量
     """
+    for name, module in sim.model.named_modules():
+        for side in ("input", "output"):
+            for index, quantizer in enumerate(getattr(module, f"{side}_quantizers", ())):
+                if getattr(quantizer, "shape", ()):
+                    raise ValueError(f"RX compiler export does not support ordinary per-channel activation grids ({name}.{side}[{index}])")
     os.makedirs(export_dir, exist_ok=True)
     export_inputs = _prepare_export_inputs(dummy_input_shape)
     export_dummy_input = export_inputs[0] if len(export_inputs) == 1 else export_inputs
@@ -204,6 +147,8 @@ def export_onnx_json(
         raise RuntimeError("sim 没有 get_original_model()，无法走 sim.export 链路")
 
     with ExitStack() as export_stack:
+        staging_dir = export_stack.enter_context(
+            tempfile.TemporaryDirectory(prefix=".rx-met-export-", dir=export_dir))
         disabled_recurrent = {
             name: op.onnx_type for name, module, op in named_native_recurrent(sim.model)
             if not module.use_quantization
@@ -233,10 +178,10 @@ def export_onnx_json(
         if len(export_inputs) == 1:
             onnx_export_args["input_names"] = ["input"]
 
-        onnx_path = os.path.join(export_dir, filename_prefix + ".onnx")
+        onnx_path = os.path.join(staging_dir, filename_prefix + ".onnx")
         with observe_non_tensor_inputs(original_model) as scalar_inputs:
-            sim.__class__.export_onnx_model_and_encodings(  # type: ignore[attr-defined]
-                export_dir,
+            module_encodings = sim.__class__.export_onnx_model_and_encodings(  # type: ignore[attr-defined]
+                staging_dir,
                 filename_prefix,
                 original_model,
                 sim.model,
@@ -249,6 +194,7 @@ def export_onnx_json(
                 quantizer_args=getattr(sim, "quant_args", None),
                 export_model=True,
                 filename_prefix_encodings=filename_prefix,
+                _return_module_encodings=True,
             )
         restore_linear_names(onnx_path, linear_names)
         expected_encodings = collect_expected_encodings(sim.model, scalar_inputs)
@@ -257,22 +203,11 @@ def export_onnx_json(
         # -------------------------------------------------------------------------------------------------------------
         # 后处理 ONNX（去除辅助节点/If 并补齐静态 shape）
         # -------------------------------------------------------------------------------------------------------------
-        enc_in_path = _pick_encodings_input_path(export_dir, filename_prefix)
-        if not enc_in_path:
-            raise RuntimeError("未找到 AIMET 导出的 encodings 文件（.encodings/.json）")
+        enc_out_path = os.path.join(staging_dir, filename_prefix + ".json")
 
-        # 最终对外输出为 JSON 文件；AIMET 原始 .encodings 仍作为后处理输入。
-        enc_out_path = os.path.join(export_dir, filename_prefix + ".json")
-
-        _maybe_keep_raw_exports(
-            export_dir=export_dir,
-            filename_prefix=filename_prefix,
-            onnx_path=onnx_path,
-            enc_in_path=enc_in_path,
-        )
         _postprocess_with_retry(
             onnx_path=onnx_path,
-            enc_in_path=enc_in_path,
+            encodings=module_encodings,
             enc_out_path=enc_out_path,
         )
 
@@ -283,10 +218,28 @@ def export_onnx_json(
         save_encodings(encodings, enc_out_path)
         export_recurrent_encodings(sim.model, onnx_path, enc_out_path)
         restore_parameter_names(onnx_path, original_model, expected_encodings)
+        finalize_static_matmul_encodings(onnx_path, enc_out_path, sim.model, expected_encodings)
         validate_exported_artifacts(
             onnx_path, enc_out_path, expected_encodings,
             scalar_inputs=scalar_inputs, reference_graph=reference_graph,
             disabled_recurrent=disabled_recurrent,
         )
 
-        return onnx_path, enc_out_path
+        final_onnx = os.path.join(export_dir, os.path.basename(onnx_path))
+        final_encodings = os.path.join(export_dir, os.path.basename(enc_out_path))
+        stored = onnx.load(onnx_path, load_external_data=False)
+        external_data = onnx.external_data_helper
+        locations = {external_data.ExternalDataInfo(tensor).location
+                     for tensor in external_data._get_all_tensors(stored)
+                     if external_data.uses_external_data(tensor)}
+        for location in sorted(locations):
+            source = (Path(staging_dir) / location).resolve()
+            destination = (Path(export_dir) / location).resolve()
+            if (not source.is_relative_to(Path(staging_dir).resolve())
+                    or not destination.is_relative_to(Path(export_dir).resolve())):
+                raise ValueError(f"Invalid ONNX external data location: {location}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            source.replace(destination)
+        os.replace(onnx_path, final_onnx)
+        os.replace(enc_out_path, final_encodings)
+        return final_onnx, final_encodings

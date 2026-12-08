@@ -22,7 +22,7 @@ from aimet_torch.native_recurrent import named_native_recurrent
 from aimet_torch.power_of_2_quantization import named_generic_quantizers, verify_model_power_of_2
 from aimet_torch.rx_export.export_onnx_json import export_onnx_json
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
-from aimet_torch.utils_rx import apply_mixed_precision_bitwidth, apply_power_of_2_workflow
+from aimet_torch.utils_rx import align_bias_scale, apply_mixed_precision_bitwidth, apply_power_of_2_workflow
 from aimet_torch.v2.nn import compute_encodings
 from aimet_torch.v2.quantization.base import QuantizerBase
 from aimet_torch.v2.quantsim import QuantizationSimModel
@@ -31,8 +31,8 @@ from quant_lstm import QuantLSTM
 from tests.support.paths import REPO_ROOT as ROOT
 
 
-BASE_CONFIG = ROOT / 'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'
-MIXED_CONFIG = ROOT / 'examples/config/quick_start_full_quant.json'
+BASE_CONFIG = ROOT / 'examples/config/base_config.json'
+MIXED_CONFIG = ROOT / 'examples/config/node_override_config.json'
 
 
 def quantizer_record(name):
@@ -158,6 +158,112 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
                 finalize_compiler_encodings(document, require_po2=True)
                 self.assertTrue(document['activation_encodings'][name])
 
+    def policy_sim(self, device, mixed_config=MIXED_CONFIG):
+        """Use real signed half-valued weights with a known Po2 boundary."""
+        sim, _ = self.sim('pair', device, ordinary=True, calibrate=False,
+                          mixed_config=mixed_config)
+        sim.model.proj.weight.copy_(torch.eye(4, device=device))
+        sim.model.proj.bias.zero_()
+        for _, module, _ in named_native_recurrent(sim.model):
+            for name, parameter in module.named_parameters():
+                if name.startswith('weight_'):
+                    values = torch.arange(parameter.numel(), device=device).reshape(parameter.shape)
+                    parameter.copy_(values.remainder(2).to(parameter.dtype) - 0.5)
+                elif name.startswith('bias_'):
+                    parameter.zero_()
+        x = torch.linspace(-0.5, 0.5, 12, device=device).reshape(1, 3, 4)
+        with compute_encodings(sim.model):
+            sim.model(x)
+            sim.model(x * 0.6)
+        return sim, x
+
+    def test_shared_policy_changes_real_gru_lstm_and_ordinary_weight_grids(self):
+        for device in self.devices:
+            for method, tolerance, native_scale, ordinary_scale in (
+                ('cover_range', 0.02, 1 / 256, 1 / 128),
+                ('cover_range', 0.0, 1 / 128, 1 / 64),
+                ('round', 0.0, 1 / 256, 1 / 128),
+            ):
+                with self.subTest(device=device, method=method, tolerance=tolerance):
+                    # 不同全模型策略都从转换前统计开始，避免对普通层已舍入网格二次转换。
+                    sim, x = self.policy_sim(device)
+                    report = apply_power_of_2_workflow(
+                        sim.model, method=method, tolerance=tolerance, verbose=False)
+                    self.assert_report(report, generic=True, native=2)
+                    for name, document in self.native_encodings(sim.model).items():
+                        values = torch.as_tensor(document['param_encodings'][name + '.weight_ih.weight']['scale'])
+                        torch.testing.assert_close(values, torch.full_like(values, native_scale), atol=0, rtol=0)
+                    q = sim.model.proj.param_quantizers['weight']
+                    torch.testing.assert_close(q.get_scale(), torch.full_like(q.get_scale(), ordinary_scale), atol=0, rtol=0)
+                    for module_report in report['verification']['native']['modules']:
+                        self.assertEqual(module_report['po2_method'], method)
+                        self.assertEqual(module_report['po2_tolerance'], tolerance)
+                    self.assertTrue(torch.isfinite(sim.model(x)).all())
+
+    def test_workflow_overrides_initial_native_policy_before_generic_conversion(self):
+        config = {'layer_name_config': {
+            'gru': {'default_config': {'use_po2_scale': True, 'po2_method': 'round', 'po2_tolerance': 0.02}},
+            'lstm': {'quant_config': {'scale_mode': 'pot2', 'po2_method': 'round', 'po2_tolerance': 0.02}},
+        }}
+        path = self.directory / 'initial-policy.json'
+        path.write_text(json.dumps(config))
+        for device in self.devices:
+            with self.subTest(device=device):
+                sim, _ = self.policy_sim(device, path)
+                before = self.native_encodings(sim.model)
+                apply_power_of_2_workflow(sim.model, method='cover_range', tolerance=0.0, verbose=False)
+                after = self.native_encodings(sim.model)
+                for name in before:
+                    self.assertNotEqual(before[name], after[name])
+                    values = torch.as_tensor(after[name]['param_encodings'][name + '.weight_ih.weight']['scale'])
+                    torch.testing.assert_close(values, torch.full_like(values, 1 / 128), atol=0, rtol=0)
+
+    def test_all_native_policies_are_preflighted_before_any_conversion(self):
+        for device in self.devices:
+            with self.subTest(device=device):
+                sim, _ = self.policy_sim(device)
+                targets = list(named_native_recurrent(sim.model))
+                self.assertEqual([op.onnx_type for _, _, op in targets], ['GRU', 'LSTM'])
+                targets[-1][1].set_quant_params_locked(True)
+                before = self.native_encodings(sim.model)
+                ordinary = collect_quantizer_info(sim.model)
+                with self.assertRaisesRegex(RuntimeError, 'locked'):
+                    apply_power_of_2_workflow(sim.model, tolerance=0.0, verbose=False)
+                self.assertEqual(before, self.native_encodings(sim.model))
+                self.assertEqual(ordinary, collect_quantizer_info(sim.model))
+                self.assertFalse(targets[0][1].use_po2_scale)
+
+    def test_old_native_wheel_cannot_silently_ignore_custom_policy(self):
+        for device in self.devices:
+            with self.subTest(device=device):
+                sim, _ = self.policy_sim(device)
+                module = next(named_native_recurrent(sim.model))[1]
+                before = self.native_encodings(sim.model)
+                ordinary = collect_quantizer_info(sim.model)
+                with patch.object(module, 'validate_po2', None):
+                    with self.assertRaisesRegex(RuntimeError, 'matching native operator package'):
+                        apply_power_of_2_workflow(sim.model, tolerance=0.0, verbose=False)
+                self.assertEqual(before, self.native_encodings(sim.model))
+                self.assertEqual(ordinary, collect_quantizer_info(sim.model))
+
+    def test_old_native_wheel_config_fails_before_ordinary_bitwidth_changes(self):
+        config = {'layer_name_config': {
+            'proj': {'weight_bitwidth': 4},
+            'gru': {'default_config': {'po2_tolerance': 0.0}},
+        }}
+        path = self.directory / 'requires-policy-support.json'
+        path.write_text(json.dumps(config))
+        for device in self.devices:
+            with self.subTest(device=device):
+                sim, _ = self.sim('pair', device, ordinary=True, calibrate=False)
+                weight = sim.model.proj.param_quantizers['weight']
+                before = weight.bitwidth
+                module = next(named_native_recurrent(sim.model))[1]
+                with patch.object(module, 'validate_po2', None):
+                    with self.assertRaisesRegex(RuntimeError, 'matching native operator package'):
+                        apply_mixed_precision_bitwidth(sim.model, str(path), verbose=False)
+                self.assertEqual(weight.bitwidth, before)
+
     def test_native_only_and_mixed_models_match_in_both_verbosity_modes(self):
         for device in self.devices:
             for kind, ordinary in (('gru', False), ('lstm', False), ('pair', False),
@@ -265,8 +371,7 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
                         sim.model(x * 0.6)
                     name, module = next((name, module) for name, module in sim.model.named_modules()
                                         if isinstance(module, Add))
-                    self.assertIsNotNone(module.input_quantizers[0])
-                    self.assertFalse(module.input_quantizers[0].is_initialized())
+                    self.assertIsNone(module.input_quantizers[0])
                     self.assertIsNotNone(module.input_quantizers[1])
                     self.assertTrue(module.input_quantizers[1].is_initialized())
                     targets = dict(named_generic_quantizers(sim.model))
@@ -285,7 +390,7 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
             for kind in (QuantGRU, QuantLSTM):
                 with self.subTest(device=device, operator=kind.__name__):
                     module = kind(4, 4, batch_first=True).to(device).eval()
-                    module.load_bitwidth_config(str(MIXED_CONFIG), verbose=False)
+                    module.load_bitwidth_config(str(BASE_CONFIG), verbose=False)
                     x = torch.linspace(-1.3, 1.7, 12, device=device).reshape(1, 3, 4)
                     with module.calibration_context():
                         module(x)
@@ -478,7 +583,8 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
                         self.assertTrue(entry[f'is_{op.onnx_type}'])
                         self.assertEqual(entry['input']['0']['bitwidth'], 8)
                         if op.onnx_type == 'LSTM':
-                            self.assertEqual(entry['internal_ops']['cell_state']['output'][0]['bitwidth'], 16)
+                            bits = 16 if name == 'lstms.0' else 8
+                            self.assertEqual(entry['internal_ops']['cell_state']['output'][0]['bitwidth'], bits)
                     fresh, _ = self.sim(kind, device, ordinary=ordinary, calibrate=False)
                     quantizer_keys = self.quantizer_state_keys(sim.model)
                     weights = {name: value for name, value in sim.model.state_dict().items()
@@ -515,14 +621,38 @@ class BiasAlignmentRangeTest(unittest.TestCase):
         model=BiasedLayer(convolution).cuda().eval()
         expected=model(x).detach()
         sim=QuantizationSimModel(prepare_model(model),x,quant_scheme='tf',
-            config_file=str(root/'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'))
-        apply_mixed_precision_bitwidth(sim.model,str(root/'examples/config/quick_start_full_quant.json'),verbose=False)
+            config_file=str(root/'examples/config/base_config.json'))
+        apply_mixed_precision_bitwidth(sim.model,str(root/'examples/config/node_override_config.json'),verbose=False)
         with torch.no_grad(), compute_encodings(sim.model):
             sim.model(x)
             # Keep the output grid away from its own clipping boundary, so this
             # regression isolates bias alignment rather than Po2 output clipping.
             sim.model(x + 1.0)
         return sim,x,expected
+
+    def test_affine_bias_alignment_preserves_other_quantizer_grids(self):
+        for convolution in (False, True):
+            with self.subTest(convolution=convolution):
+                sim, _, _ = self.calibrated(convolution)
+                layer = sim.model.layer
+                bias = layer.param_quantizers['bias']
+                previous = {
+                    name: quantizer.get_scale().detach().clone()
+                    for name, quantizer in named_generic_quantizers(sim.model)
+                    if quantizer is not bias
+                }
+                self.assertTrue(any(
+                    torch.any(torch.frexp(scale)[0] != .5).item()
+                    for scale in previous.values()
+                ))
+                report = align_bias_scale(sim.model, bias_bitwidth=32, verbose=False)
+                self.assertEqual(report['modified_conv'], 1)
+                self.assertEqual(layer.param_quantizers['bias'].bitwidth, 32)
+                target = layer.input_quantizers[0].get_scale().reshape(()) * layer.param_quantizers['weight'].get_scale().reshape(-1)
+                torch.testing.assert_close(layer.param_quantizers['bias'].get_scale().reshape(-1), target, rtol=0, atol=0)
+                current = dict(named_generic_quantizers(sim.model))
+                for name, scale in previous.items():
+                    torch.testing.assert_close(current[name].get_scale(), scale, rtol=0, atol=0)
 
     def test_requested_bias32_preserves_representable_bias(self):
         for convolution in [False,True]:

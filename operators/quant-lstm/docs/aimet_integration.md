@@ -13,7 +13,7 @@ QuantGRU 同名的公共方法。安装 AIMET 时可选用其运行日志；独�
 | --- | --- |
 | `load_bitwidth_config(config_file, verbose=False)` | 从完整阶段 JSON 文件/字典读取 `LSTM_config`，复用原生配置校验 |
 | `calibration_context()` | 开始新一轮收集，成功退出时 finalize，异常恢复标志；跳过锁定参数和未执行分支 |
-| `enable_po2(method="cover_range", tolerance=0.02)` | 转换 scale、重算非对称 zero point 和实数范围，通过原生加载器重建执行参数并做数值审计 |
+| `enable_po2(method=None, tolerance=None)` | 转换 scale、重算非对称 zero point 和实数范围，通过原生加载器重建执行参数并做数值审计 |
 | `export_quant_params_to_aimet_format(encodings_dict, module_name=None, verbose=False, for_onnx=True)` | 仅向公共 activation_encodings / param_encodings 合并部署参数 |
 | `load_quant_params_from_aimet_format(encodings_dict, module_name=None, verbose=False)` | 从公共编码恢复量化网格；缺少当前模块时返回 False；不修改量化开关 |
 | `set_module_name(name)` | 设置编码所用模块路径 |
@@ -88,13 +88,20 @@ rx-met 的 `save_quantizer_encodings()` 和 `export_onnx_json()` 按量化开关
 ## 已校准参数的 Po2 转换
 
 `enable_po2()` 在校准前调用时选择后续校准的 PO2 模式；在校准后调用时转换
-已有网格，不重新执行校准前向。已处于 PO2 模式时重复调用不改变参数。
-已用 `set_quant_params_locked(True)` 锁定的 affine 参数不能直接转换，应在锁定前
-完成转换。
+已有网格，不重新执行校准前向。省略 `method/tolerance` 时沿用实例的
+`po2_method/po2_tolerance`；新实例默认值仍为 `cover_range` / `0.02`。
+显式方法参数覆盖实例策略，原生校准和校准后转换使用相同策略。
 
-默认 `method="cover_range"`、`tolerance=0.02`；校准后转换也支持 `method="round"`。
-这些是 Python 方法参数，不增加 JSON 配置字段。原生 Po2 校准使用固定的
-CoverRange 策略，详见[量化执行规格](quantized-execution-spec.md#62-pot2)。
+已处于 Po2 模式且策略相同时重复调用不改变参数。改变策略时，模块使用首次
+校准保留的 affine 网格重新派生，避免对已舍入网格再次舍入。单双向的三种校准
+方法均保留对应来源，深拷贝和 pickle 也保留。导入的 Po2 参数文件仅包含最终网格，
+缺少原始来源时更改策略会明确要求重新校准；同策略调用仍是幂等操作。
+
+`set_quant_params_locked(True)` 后只能重复应用原策略；模式或策略变化会在修改
+前失败。`validate_po2()` 提供无副作用预检，供 rx-met 在统一修改所有层前检查。
+`method` 支持 `"cover_range"` 和 `"round"`，`tolerance` 为有限非负数，设为 `0`
+关闭近幂次容差分支。整模型使用 `apply_power_of_2_workflow()` 统一传入这两个参数；
+取值公式见[量化执行规格](quantized-execution-spec.md#62-pot2)。
 
 转换得到新 scale 后，对称量化保持 `zero_point=0`；非对称量化重新计算：
 
@@ -106,9 +113,11 @@ real_max = (qmax - zero_point) * new_scale
 
 `lower` 优先取校准后保留在内存中的调整后下界，避免使用已取整的 affine 下界
 再次引入舍入偏差。深拷贝保留这些范围；重置校准或加载参数文件会清除旧范围。
-从原生或公共 encoding 文件恢复的模块没有原始校准统计，转换时使用已加载量化
-网格的 `real_min`。两条路径均在转换后重新派生执行参数并完成原生数值审计。
-这些诊断范围不写入任何导出 JSON。
+从原生或公共 affine encoding 文件恢复的模块没有原始校准统计，转换时使用已加载
+网格的 `real_min`。已 Po2 的导入网格不能代替原始 affine 来源。两条路径均在转换后重新派生执行参数并完成原生数值审计。
+这些诊断范围不写入任何导出 JSON。算子原生参数文档的 `execution_metadata`
+保存 `po2_method/po2_tolerance`；旧文档缺省按默认策略读取。面向编译器的公共
+encoding port 字段保持原格式。bias 转换始终向上取整，避免缩窄其安全预留范围。
 
 例如，INT8 非对称输入校准范围为 `[-1, 9]` 时，affine 的 scale 约为 `10/255`、
 zero point 为 `-103`。默认 Po2 转换后 scale 为 `0.0625`、zero point 为 `-112`，

@@ -229,7 +229,7 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
                         elif node.op_type == "Gemm" and index == 1 and len(shape) == 2:
                             axis = 0 if attrs.get("transB", 0) else 1
                         elif node.op_type == "MatMul" and index in (0, 1) and len(shape) >= 2:
-                            axis = len(shape) - 1
+                            axis = len(shape) - (2 if index == 0 else 1)
                     if axis is None:
                         raise ValueError(f"{name}: unsupported PER_CHANNEL axis for initializer shape {shape} at "
                                          f"{node.name} ({node.op_type}).input[{index}]")
@@ -238,7 +238,17 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
                     raise ValueError(f"{name}: unsupported PER_CHANNEL axis for initializer shape {shape} ({context})")
             if len(axes) != 1:
                 raise ValueError(f"{name}: incompatible channel axes {sorted(axes)} for shared initializer ({context})")
-            count = shape[next(iter(axes))]
+            channel_axis = next(iter(axes))
+            # 显式轴必须描述最终 ONNX 权重的布局。仅检查向量长度无法发现方阵
+            # 转置后的错误轴，因此在交付前校验轴声明与算子语义一致。
+            for field in ("axis", "quantized_dimension"):
+                if field in record:
+                    axis = record[field]
+                    if (type(axis) is not int or not -len(shape) <= axis < len(shape)
+                            or axis % len(shape) != channel_axis):
+                        raise ValueError(f"{name}.{field}: expected PER_CHANNEL axis {channel_axis} "
+                                         f"for initializer shape {shape} ({context}), got {axis!r}")
+            count = shape[channel_axis]
         else:
             raise ValueError(f"{name}: unsupported ordinary parameter granularity {kind!r}; "
                              f"initializer shape {shape}, consumers: {context}")

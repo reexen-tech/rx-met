@@ -197,12 +197,12 @@ Python binding 对外提供 `scale_x_`、`zp_x_` 和 `scale_W_` 等字段，
 
 ## Affine 与 Power-of-2
 
-独立 QuantGRU 默认 `use_pot2_scale=False`。affine 模式在参数结构中保存连续 scale，
+独立 QuantGRU 默认使用 affine 模式，在参数结构中保存连续 scale，
 整数路径通过 [scale_encoding.h](../include/scale_encoding.h) 将缩放比近似为
 `M * 2^-shift`。`M` 存储为 `uint16_t`，`shift` 存储为 `int8_t`。
 
-`use_pot2_scale=True` 启用 Po2。此时保存的 scale 为 `2^-n`，默认策略为
-`CoverRange`，容差为 2%。范围接近 2 的幂时对指数取最近整数，其余情况向覆盖方向
+调用 `enable_po2(method="cover_range", tolerance=0.02)` 启用 Po2。此时保存的 scale 为
+`2^-n`，默认策略为 `cover_range`，容差为 2%。范围接近 2 的幂时对指数取最近整数，其余情况向覆盖方向
 取整。策略实现在 [pot_scale_encode.h](../include/pot_scale_encode.h)。
 
 重缩放将源网格上的去零点整数转换到目标网格：

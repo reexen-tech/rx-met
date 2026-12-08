@@ -3,8 +3,8 @@
   "comment": "位宽: 1-32; is_symmetric: true(zp=0) / false(按范围计算zp，可为0); is_unsigned: true(UINT) / false(INT)",
 
   "GRU_config": {
-    "default_config": {
-      "disable_quantization": false
+    "quantization_config": {
+      "use_quantization": true
     },
     "operator_config": {
       "input": {

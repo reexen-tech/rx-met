@@ -102,10 +102,12 @@ class GruCarrierContractTest(unittest.TestCase):
             source.export_quant_params(path)
             target = QuantGRU(4, 3).cuda()
             target.load_quant_params(path)
-            target.enable_pot2()
-            with self.assertRaisesRegex(RuntimeError, '校准数据已丢失'):
-                target.set_quant_params_locked(True)
+            before = target.export_quant_params_to_aimet_format({}, module_name='gru')
+            with self.assertRaisesRegex(RuntimeError, 'recalibrate'):
+                target.enable_pot2()
+            self.assertFalse(target.use_po2_scale)
             self.assertFalse(target._quant_params_locked)
+            self.assertEqual(before, target.export_quant_params_to_aimet_format({}, module_name='gru'))
 
     def test_public_reload_recovers_affine_and_pot2_execution(self):
         for carrier in ('float32', 'int32'):

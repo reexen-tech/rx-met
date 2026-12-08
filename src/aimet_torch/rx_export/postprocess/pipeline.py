@@ -29,12 +29,17 @@ def postprocess_encodings_file(
 def postprocess_all(
     *,
     onnx_path: str,
-    encodings_path: str,
+    encodings_path: str | None = None,
     input_shape: Tuple[int, ...] | None = None,
     output_onnx_path: str | None = None,
     output_encodings_path: str | None = None,
     verbose: bool = True,
+    encodings: dict | None = None,
 ) -> Tuple[str, str]:
+    if encodings is not None and (encodings_path is not None or output_encodings_path is None):
+        raise ValueError("In-memory encodings require an output path and no input path")
+    if encodings is None and encodings_path is None:
+        raise ValueError("Supply an encodings document or path")
     with log_details(verbose):
         logger.info("=== Pipeline G1: postprocess_onnx_graph_inplace ===")
     postprocess_onnx_graph_inplace(onnx_path, input_shape)
@@ -43,10 +48,11 @@ def postprocess_all(
         logger.info("=== Pipeline G2: fix_slice_end_constants ===")
     fix_slice_end_constants(onnx_path, verbose=verbose)
 
-    with log_details(verbose):
-        logger.info("=== Pipeline E*: load_encodings ===")
-    enc = load_encodings(encodings_path)
-    enc, changed_any = postprocess_encodings_inplace(enc, verbose=verbose)
+    if encodings is None:
+        with log_details(verbose):
+            logger.info("=== Pipeline E*: load_encodings ===")
+        encodings = load_encodings(encodings_path)
+    enc, changed_any = postprocess_encodings_inplace(encodings, verbose=verbose)
 
     enc_out = output_encodings_path or encodings_path
     if changed_any or enc_out != encodings_path:

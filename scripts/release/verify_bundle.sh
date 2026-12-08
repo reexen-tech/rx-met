@@ -202,7 +202,7 @@ if os.environ["VERIFY_GPU"] == "1":
         dummy,
         config_file=(
             "/opt/rx-met/examples/config/"
-            "mrnn_quantsim_config_custom_mixed_precision_v2.json"
+            "base_config.json"
         ),
     )
     with aimet_v2.nn.compute_encodings(torch_sim.model):
@@ -236,7 +236,7 @@ if os.environ["VERIFY_GPU"] == "1":
         prepare_model(LstmSmoke().cuda()), value.detach(), quant_scheme="tf_enhanced",
         config_file=(
             "/opt/rx-met/examples/config/"
-            "mrnn_quantsim_config_custom_mixed_precision_v2.json"
+            "base_config.json"
         ),
     )
     lstm_sim.model.lstm.use_quantization = True

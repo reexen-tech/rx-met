@@ -50,7 +50,9 @@
         "carrier": {"const": "cuda_fp32_qcarrier"},
         "activation_mode": {"const": "real_sigmoid_tanh"},
         "cublas_math_mode": {"enum": ["pedantic", "tf32"]},
-        "standard_scale_mode": {"enum": ["affine", "pot2"]}
+        "standard_scale_mode": {"enum": ["affine", "pot2"]},
+        "po2_method": {"enum": ["cover_range", "round"]},
+        "po2_tolerance": {"type": "number", "minimum": 0}
       }
     },
     "number_or_array": {

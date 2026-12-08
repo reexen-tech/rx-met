@@ -5,7 +5,7 @@
 
 ## 背景
 
-AIMET 原始 encodings 用于量化模拟器调试和重载。目标编译器使用按节点输入、节点
+AIMET 原始 encodings 曾用于量化模拟器调试和重载。目标编译器使用按节点输入、节点
 输出和参数组织的格式。目标部署要求实际量化 scale 和 JSON 中的指数共同对应
 `1/2^n`。
 
@@ -17,7 +17,8 @@ Conv、Gemm 和 MatMul 的 bias 需要满足 `Sb = Sx * Sw`，才能与输入和
 最终 `.json` 使用公共编译器格式；其字段规范化和校验由
 `src/aimet_common/compiler_encodings.py` 实现，各框架负责源网格转换及图映射，
 详见 [统一编码导出接口](0003-shared-compiler-encodings.md)。
-AIMET 原始 encodings 作为独立文件保留，用于调试、重载和结果追溯。
+当前制品与重载采用配套的 ONNX 和编译器 JSON。旧 AIMET 编码文件在标准流程中忽略。
+恢复所需的模拟端口归属随 ONNX 保存。 [制品说明](../ONNX_PTQ_COMPILER.md#输出)
 
 Power-of-2 对齐修改实际量化器中的 scale，`n` 从修改后的 scale 计算。默认 ONNX
 流程使用项目 PyTorch 导出流程相同的 `cover_range` 规则。Conv、Gemm 和 MatMul
@@ -25,7 +26,7 @@ Power-of-2 对齐修改实际量化器中的 scale，`n` 从修改后的 scale �
 
 ## 理由
 
-- 编译器直接消费节点级格式，AIMET 原始格式用于调试和重载。
+- 编译器和 ONNX 模拟重载共享节点级编码。
 - 模拟、导出和部署使用相同的真实 scale，JSON 与实际推理行为保持一致。
 - bias scale 从输入和权重 scale 推导，可以明确验证定点计算关系。
 

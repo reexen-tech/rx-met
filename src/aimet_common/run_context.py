@@ -33,6 +33,7 @@ _current = contextvars.ContextVar('rx_met_execution', default=None)
 _details = contextvars.ContextVar('rx_met_log_details', default=None)
 _passthrough = contextvars.ContextVar('rx_met_console_passthrough', default=False)
 _metadata_current = contextvars.ContextVar('rx_met_metadata_execution', default=None)
+_config_snapshots_enabled = contextvars.ContextVar('rx_met_config_snapshots_enabled', default=True)
 _metadata_descriptors = {}
 _session_token = uuid.uuid4().hex
 _implicit = {}
@@ -433,7 +434,7 @@ class Execution:
                 builtins.print(message)
 
     def snapshot_config(self, value, name='quantization'):
-        if value is None:
+        if value is None or not _config_snapshots_enabled.get():
             return
         if isinstance(value, dict):
             payload = value
@@ -655,6 +656,16 @@ def get_run(owner=None, *, model_init=False):
                 _associate(owner, run)
         _implicit[_key()] = run
         return run
+
+
+@contextlib.contextmanager
+def reuse_config_snapshots():
+    """Keep the submitted configuration as the record during artifact verification."""
+    token = _config_snapshots_enabled.set(False)
+    try:
+        yield
+    finally:
+        _config_snapshots_enabled.reset(token)
 
 
 @contextlib.contextmanager

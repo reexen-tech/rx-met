@@ -109,7 +109,7 @@ class OnnxLinearPtqTest(unittest.TestCase):
         from aimet_onnx.rx_ptq.linear import linear_groups
 
         mixed = self.fixture.path / "linear-mixed.json"
-        mixed.write_text(json.dumps({"layer_type_config": {"QuantizedLinear": {
+        mixed.write_text(json.dumps({"layer_name_config": {"fc": {
             "weight_bitwidth": 8, "bias_bitwidth": 32,
             "input_bitwidth": 8, "output_bitwidth": 16}}}))
         for shape in ((32, 2), (2, 16, 2)):
@@ -154,7 +154,7 @@ class OnnxLinearPtqTest(unittest.TestCase):
     def test_normalized_linear_and_native_gru_calibrate_export_and_reload(self):
         from aimet_onnx.rx_ptq.input_quantization import input_quantizer
         from aimet_onnx.rx_ptq.linear import linear_groups
-        from aimet_onnx.rx_ptq.recurrent import restore_native_encodings
+        from aimet_onnx.rx_ptq.recurrent import load_compiler_native_encodings
         from tests.support.recurrent import gru_graph
 
         providers = ("CUDAExecutionProvider", "CPUExecutionProvider")
@@ -240,8 +240,8 @@ class OnnxLinearPtqTest(unittest.TestCase):
                     target.use_unsigned_symmetric = quantizer.use_unsigned_symmetric
                     target.enabled = True
                     target.load_encodings(quantizer.get_encodings())
-                restore_native_encodings(control,
-                    json.loads(artifacts["aimet_encodings"].read_text()), allow_overwrite=True)
+                load_compiler_native_encodings(control,
+                    json.loads(artifacts["encodings"].read_text()), allow_overwrite=True)
                 actual = pipeline.run_onnx_feed(control, feed, providers)
                 for left, right in zip(expected, actual):
                     np.testing.assert_array_equal(left, right)

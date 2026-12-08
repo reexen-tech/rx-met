@@ -14,7 +14,7 @@ from aimet_torch.v2.nn import compute_encodings
 from tests.support.paths import REPO_ROOT
 
 exporter = importlib.import_module("aimet_torch.rx_export.export_onnx_json")
-CONFIG = REPO_ROOT / "examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json"
+CONFIG = REPO_ROOT / "examples/config/base_config.json"
 
 
 class Model(nn.Module):

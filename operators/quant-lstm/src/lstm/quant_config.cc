@@ -1,5 +1,6 @@
 #include "lstm/quant_config.h"
 
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
@@ -52,6 +53,13 @@ void LstmOperatorQuantConfig::validate() const {
     if (scale_mode != quantization::ScaleMode::Affine &&
         scale_mode != quantization::ScaleMode::Pot2) {
         throw std::invalid_argument("ScaleMode 枚举值非法");
+    }
+    if (po2_method != quantization::Pot2ScaleMethod::CoverRange &&
+        po2_method != quantization::Pot2ScaleMethod::Round) {
+        throw std::invalid_argument("po2_method 必须是 cover_range 或 round");
+    }
+    if (!std::isfinite(po2_tolerance) || po2_tolerance < 0.0) {
+        throw std::invalid_argument("po2_tolerance 必须是有限非负数");
     }
     for (std::size_t index = 0; index < operators.size(); ++index) {
         const auto id = static_cast<QuantOperator>(index);
@@ -122,6 +130,20 @@ QuantGranularity parseGranularity(std::string_view name) {
         return QuantGranularity::PerChannel;
     }
     throw std::invalid_argument("unknown granularity: " + std::string(name));
+}
+
+std::string_view po2MethodName(quantization::Pot2ScaleMethod method) {
+    switch (method) {
+        case quantization::Pot2ScaleMethod::CoverRange: return "cover_range";
+        case quantization::Pot2ScaleMethod::Round: return "round";
+    }
+    throw std::invalid_argument("po2_method 枚举值非法");
+}
+
+quantization::Pot2ScaleMethod parsePo2Method(std::string_view name) {
+    if (name == "cover_range") return quantization::Pot2ScaleMethod::CoverRange;
+    if (name == "round") return quantization::Pot2ScaleMethod::Round;
+    throw std::invalid_argument("po2_method 必须是 cover_range 或 round");
 }
 
 std::string_view scaleModeName(quantization::ScaleMode mode) {

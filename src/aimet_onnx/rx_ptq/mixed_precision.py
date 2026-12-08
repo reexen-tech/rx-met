@@ -1,7 +1,7 @@
-"""Apply the Torch JSON-2 mixed-precision file to an ONNX QuantSim.
+"""Apply JSON2 node overrides to an ONNX QuantSim.
 
-``quick_start_full_quant.json`` 的 key 是 ``QuantizedConv2d`` 这类 Torch
-模块名。算子映射由本模块适配，配置解析、匹配和冲突检查由公共模块负责。
+RX QuantSim instances resolve ONNX node names against the base rules using the
+shared configuration parser. The legacy class mapping supports earlier recipes.
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ from aimet_common.quantsim_config.quantsim_config import _get_config_file
 from aimet_common.quantsim_config.compute_ops import is_compute_op
 from .input_quantization import input_quantizer
 from .linear import linear_groups
-from aimet_common.run_context import log_details, log_print as print, logged_operation
+from aimet_common.run_context import get_run, log_details, log_print as print, logged_operation
+from aimet_common.utils import deprecated
 
 # JSON 2 的 Torch 类名 → 当前图里可能出现的 ONNX op_type。
 # 没有对应节点的项在 apply 时跳过。
@@ -468,14 +469,19 @@ def _type_config_for_op(sim, op, type_configs):
 def _apply_plan(plan):
     entries = list(plan.entries())
     for quantizer, settings in entries:
+        activation_params = settings.get("activation_params")
         if settings.get("per_channel_quantization"):
-            params = quantizer.tensor_quantizer_params
+            params = activation_params or quantizer.tensor_quantizer_params
             if params is None or params.channel_axis is None:
                 raise ValueError("Weight quantizer does not support per-channel quantization")
         if "per_channel_quantization" in settings:
-            if (quantizer.quant_info.usePerChannelMode != settings["per_channel_quantization"]
-                    and quantizer.is_initialized()):
+            if quantizer.is_initialized() and (
+                quantizer.quant_info.usePerChannelMode != settings["per_channel_quantization"]
+                or activation_params is not None and quantizer.tensor_quantizer_params != activation_params
+            ):
                 raise ValueError("Configure per_channel_quantization before calibration")
+        if activation_params is not None and quantizer.is_initialized():
+            raise ValueError("Configure the activation channel axis before calibration")
         if ("calibration_passthrough" in settings and quantizer.is_initialized()
                 and bool(getattr(quantizer, "_rx_calibration_passthrough", False))
                 != settings["calibration_passthrough"]):
@@ -485,7 +491,10 @@ def _apply_plan(plan):
         if 'signed' in settings:
             quantizer.signed = settings['signed']
         _set_symmetric(quantizer, settings.get("symmetric"))
-        if "per_channel_quantization" in settings:
+        if "activation_params" in settings:
+            quantizer.tensor_quantizer_params = settings["activation_params"]
+            quantizer.enable_per_channel_quantization()
+        elif "per_channel_quantization" in settings:
             enabled = settings["per_channel_quantization"]
             if quantizer.quant_info.usePerChannelMode != enabled:
                 quantizer.enable_per_channel_quantization(enabled)
@@ -495,12 +504,16 @@ def _apply_plan(plan):
             quantizer._rx_calibration_passthrough = settings["calibration_passthrough"]
 
 
-@logged_operation
-def apply_onnx_mixed_precision_bitwidth(
-    sim: Any, config_file: str, verbose: bool = True
+@logged_operation(capture_config=False)
+def apply_node_override_config(
+    sim: Any, node_override_config_file: str | Path | dict | None, verbose: bool = True
 ) -> Dict[str, Any]:
-    """Reuse ``quick_start_full_quant.json`` on an ONNX QuantizationSimModel."""
-    config = load_mixed_precision_config(config_file)
+    """Apply JSON2 node overrides to an ONNX QuantizationSimModel."""
+    get_run().snapshot_config(node_override_config_file, "config_file")
+    if hasattr(sim, "_rx_quantization_rules"):
+        from .rules import apply_rules
+        return apply_rules(sim, sim._rx_quantization_rules.with_nodes(node_override_config_file), verbose=verbose)
+    config = load_mixed_precision_config(node_override_config_file)
     default_bitwidth = config.get("default_bitwidth", {})
     default_disable = bool(
         config.get("default_config", {}).get("disable_quantization", False)
@@ -529,8 +542,8 @@ def apply_onnx_mixed_precision_bitwidth(
                            if not (set(_TORCH_TYPE_TO_ONNX.get(name, ())) & present_types))
 
     with log_details(verbose):
-        print("\n应用混合精度位宽配置（ONNX，复用 Torch JSON 2）")
-        print(f"  配置文件: {config_file}")
+        print("\n应用节点覆盖配置（ONNX JSON2）")
+        print(f"  配置文件: {node_override_config_file}")
         if ignored_types:
             print(f"  当前图不适用的类型: {ignored_types}")
         unsupported_types = sorted(set(layer_type_config) & (_UNMAPPED_TYPES - _INT_ONLY_TYPES))
@@ -646,7 +659,7 @@ def apply_onnx_mixed_precision_bitwidth(
     sim._rx_explicit_disabled_quantizers = disabled
     sim._excluded_layer_names = sorted(excluded)
     for adapter in getattr(sim, "_rx_native_recurrent", {}).values():
-        adapter.configure(config_file)
+        adapter.configure(node_override_config_file)
     with log_details(verbose):
         print(
             f"  应用 {stats['applied_ops']} 个 op，"
@@ -654,3 +667,9 @@ def apply_onnx_mixed_precision_bitwidth(
             f"默认 {stats['default_ops']}"
         )
     return stats
+
+
+@deprecated("Use apply_node_override_config instead.")
+def apply_onnx_mixed_precision_bitwidth(sim: Any, config_file: str, verbose: bool = True) -> Dict[str, Any]:
+    """Compatibility entry point for JSON2 node overrides."""
+    return apply_node_override_config(sim, config_file, verbose=verbose)

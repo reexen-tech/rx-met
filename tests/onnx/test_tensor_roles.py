@@ -245,7 +245,7 @@ class OnnxClipControlTest(unittest.TestCase):
         sim = self.sim(model, feed)
         config = self.path / 'mixed.json'
         config.write_text(json.dumps({'layer_name_config': {
-            'clip': {'input_bitwidths': [8, 4, 4]},
+            'clip': {'input_bitwidth': [8, 4, 4]},
             'data': {'input_bitwidth': 16, 'output_bitwidth': 16}}}))
         apply_onnx_mixed_precision_bitwidth(sim, str(config), verbose=False)
         self.assertEqual(sim.qc_quantize_op_dict['lo'].bitwidth, 16)
@@ -282,10 +282,12 @@ class OnnxClipControlTest(unittest.TestCase):
         self.assertFalse(set(payload['activation_encodings'].get('clip', {}).get('input', {})) & {'1', '2'})
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, expected,
             config_file=str(self.config), quant_scheme='tf')
-        raw = json.loads(artifacts['aimet_encodings'].read_text())
+        raw_path = self.path / 'direct-aimet-api.encodings'
+        sim._export_encodings(str(raw_path))
+        raw = json.loads(raw_path.read_text())
         raw['activation_encodings'].append({'name': 'lo', 'dtype': 'INT', 'bw': 8,
             'is_sym': True, 'enc_type': 'PER_TENSOR', 'scale': [1e-7], 'offset': [-128]})
-        bad = self.path / 'corrupt.aimet.encodings'
+        bad = self.path / 'corrupt.encodings'
         bad.write_text(json.dumps(raw))
         with self.assertRaisesRegex(ValueError, 'control'):
             load_encodings_to_sim(sim, str(bad), strict=False)
@@ -355,7 +357,7 @@ class OnnxClipControlTest(unittest.TestCase):
         sim = self.sim(model, feed)
         config = self.path / 'optional-mixed.json'
         config.write_text(json.dumps({'layer_name_config': {
-            'clip': {'input_bitwidths': [8, 4, 4]},
+            'clip': {'input_bitwidth': [8, 4, 4]},
             'data': {'input_bitwidth': 16, 'output_bitwidth': 16}}}))
         apply_onnx_mixed_precision_bitwidth(sim, str(config), verbose=False)
         self.assertEqual(sim.qc_quantize_op_dict['hi'].bitwidth, 16)

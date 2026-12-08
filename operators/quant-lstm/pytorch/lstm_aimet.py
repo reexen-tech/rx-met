@@ -9,6 +9,9 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
+from typing import Any
+import warnings
 
 
 try:
@@ -35,6 +38,124 @@ except ModuleNotFoundError as error:
 
     def logged_operation(function):
         return function
+
+def _strict_json_loads(text: str) -> dict[str, Any]:
+    def reject_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"JSON 包含重复 key: {key}")
+            result[key] = value
+        return result
+
+    value = json.loads(text, object_pairs_hook=reject_duplicates)
+    if not isinstance(value, dict):
+        raise ValueError("JSON 根必须是 object")
+    return value
+
+
+def _json_source(value: dict[str, Any] | str | Path | None) -> str:
+    if value is None:
+        return '{"schema_version":1}'
+    if isinstance(value, dict):
+        return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    if isinstance(value, Path):
+        return value.read_text(encoding="utf-8")
+    stripped = value.lstrip()
+    if stripped.startswith("{"):
+        return value
+    return Path(value).read_text(encoding="utf-8")
+
+
+def _merge_stage_overrides(base, overrides, path="", *, reject_conflicts=True):
+    merged = dict(base)
+    for key, value in overrides.items():
+        location = f"{path}.{key}" if path else key
+        if key in merged:
+            previous = merged[key]
+            if isinstance(previous, dict) and isinstance(value, dict):
+                value = _merge_stage_overrides(
+                    previous, value, location, reject_conflicts=reject_conflicts
+                )
+            elif reject_conflicts and previous != value:
+                raise ValueError(f"Conflicting LSTM legacy and current settings for {location}")
+        merged[key] = value
+    return merged
+
+
+def _stage_quantization_config(section):
+    notes = {"comment", "description", "examples"}
+    if not isinstance(section, dict):
+        raise ValueError("LSTM_config must be an object")
+    allowed = {"quantization_config", "operator_config", "use_quantization", "quant_config"}
+    unknown = set(section) - allowed - notes
+    if unknown:
+        raise ValueError(f"Unknown LSTM_config fields: {sorted(unknown)}")
+    options = section.get("quantization_config", {})
+    if not isinstance(options, dict):
+        raise ValueError("LSTM quantization_config must be an object")
+    fields = {"use_quantization", "scale_mode", "po2_method", "po2_tolerance"}
+    unknown = set(options) - fields - notes
+    if unknown:
+        raise ValueError(f"Unknown LSTM quantization_config fields: {sorted(unknown)}")
+    if "use_quantization" in section:
+        warnings.warn(
+            "LSTM use_quantization has moved to quantization_config.use_quantization.",
+            FutureWarning, stacklevel=3,
+        )
+    enabled = None
+    for block in (section, options):
+        if "use_quantization" not in block:
+            continue
+        requested = block["use_quantization"]
+        if not isinstance(requested, bool):
+            raise ValueError("LSTM quantization_config.use_quantization must be boolean")
+        if enabled is not None and enabled != requested:
+            raise ValueError("Conflicting LSTM settings for use_quantization and quantization_config.use_quantization")
+        enabled = requested
+
+    settings = {key: options[key] for key in fields - {"use_quantization"} if key in options}
+    if "operator_config" in section:
+        points = section["operator_config"]
+        if not isinstance(points, dict):
+            raise ValueError("LSTM operator_config must be an object")
+        operators = {}
+        for name, point in points.items():
+            if name in notes:
+                continue
+            if not isinstance(point, dict):
+                raise ValueError(f"LSTM operator_config.{name} must be an object")
+            operators[name] = {key: value for key, value in point.items() if key not in notes}
+        if operators:
+            settings["operators"] = operators
+    if "quant_config" in section:
+        warnings.warn(
+            "LSTM quant_config is deprecated. Use quantization_config and operator_config.",
+            FutureWarning, stacklevel=3,
+        )
+        legacy = _strict_json_loads(_json_source(section["quant_config"]))
+        settings = _merge_stage_overrides(legacy, settings)
+    else:
+        settings = {"schema_version": 1, **settings} if settings else None
+    return enabled, settings
+
+
+def _validate_po2_policy(method, tolerance):
+    if not isinstance(method, str) or method not in {"round", "cover_range"}:
+        raise ValueError("method must be round or cover_range")
+    if (isinstance(tolerance, bool) or not isinstance(tolerance, (int, float))
+            or not math.isfinite(tolerance) or tolerance < 0):
+        raise ValueError("tolerance must be finite and nonnegative")
+    return method, float(tolerance)
+
+
+def _symmetric_calibration_extent(scale, qmax):
+    # C++ 先把 qmax 转为 float，再做 float 乘法。若用 Python FP64 重建，
+    # 例如 max_abs=.505/tolerance=.01 会落在容差边界另一侧，差一档 Po2。
+    def as_float32(value):
+        return struct.unpack("f", struct.pack("f", value))[0]
+    return as_float32(as_float32(qmax) * scale)
+
 
 def _pot2_scale(scale, method, rmin, rmax, tolerance):
     exponent = math.log2(scale)
@@ -186,23 +307,17 @@ class LSTMAimetIntegration:
 
     @logged_operation
     def load_bitwidth_config(self, config_file, verbose: bool = False) -> None:
-        """Read LSTM_config from a full stage config (mapping or JSON path)."""
-        config = config_file if isinstance(config_file, dict) else json.loads(
+        """Read the LSTM quantization_config and operator_config from a stage config."""
+        config = config_file if isinstance(config_file, dict) else _strict_json_loads(
             Path(config_file).read_text(encoding="utf-8"))
         section = config.get("LSTM_config")
         if section is None:
             return
-        if not isinstance(section, dict):
-            raise ValueError("LSTM_config must be an object")
-        unknown = set(section) - {"use_quantization", "quant_config", "comment"}
-        if unknown:
-            raise ValueError(f"Unknown LSTM_config fields: {sorted(unknown)}")
-        enabled = section.get("use_quantization", self.use_quantization)
-        if not isinstance(enabled, bool):
-            raise ValueError("LSTM_config.use_quantization must be boolean")
-        if "quant_config" in section:
-            self.load_quant_config(section["quant_config"])
-        self.use_quantization = enabled
+        enabled, settings = _stage_quantization_config(section)
+        if settings is not None:
+            self.load_quant_config(settings)
+        if enabled is not None:
+            self.use_quantization = enabled
         with log_details(verbose):
             print(f"[QuantLSTM] {getattr(self, '_module_name', '')}: configuration loaded")
 
@@ -224,31 +339,55 @@ class LSTMAimetIntegration:
         finally:
             self.calibrating = previous
 
-    def enable_po2(self, method="cover_range", tolerance=0.02):
-        """Convert calibrated grids and let the native loader re-audit all rescalings."""
-        if method not in {"round", "cover_range"}:
-            raise ValueError("method must be round or cover_range")
-        if not math.isfinite(tolerance) or tolerance < 0:
-            raise ValueError("tolerance must be finite and nonnegative")
+    @property
+    def po2_method(self):
+        return self.get_quant_config().get("po2_method", "cover_range")
 
-        if self.get_quant_config()["scale_mode"] == "pot2":
-            return
+    @property
+    def po2_tolerance(self):
+        return self.get_quant_config().get("po2_tolerance", 0.02)
+
+    def validate_po2(self, method=None, tolerance=None):
+        """无副作用预检；rx-met 在更改任意网格前检查所有循环层。"""
+        method, tolerance = _validate_po2_policy(
+            self.po2_method if method is None else method,
+            self.po2_tolerance if tolerance is None else tolerance)
+        unchanged = (self.get_quant_config()["scale_mode"] == "pot2"
+                     and method == self.po2_method and tolerance == self.po2_tolerance)
+        if unchanged:
+            return method, tolerance
         if self.quant_params_locked():
-            raise RuntimeError("QuantLSTM encodings are locked; cannot change scale_mode")
+            raise RuntimeError("QuantLSTM encodings are locked; cannot change Po2 policy")
+        if self.calibrating:
+            raise RuntimeError("Cannot change QuantLSTM Po2 policy during calibration")
+        if self.is_calibrated() and self.get_quant_config()["scale_mode"] == "pot2":
+            fields = {"operators", "operators_reverse"} if self.bidirectional else {"operators"}
+            if not fields <= set(getattr(self, "_po2_affine_operators", {})):
+                raise RuntimeError("QuantLSTM has no original affine calibration; recalibrate before changing Po2 policy")
+        return method, tolerance
+
+    def enable_po2(self, method=None, tolerance=None):
+        """统一原生校准和后处理策略；省略参数时沿用配置，不覆盖用户策略。"""
+        method, tolerance = self.validate_po2(method, tolerance)
+        if (self.get_quant_config()["scale_mode"] == "pot2"
+                and method == self.po2_method and tolerance == self.po2_tolerance):
+            return
         if not self.is_calibrated():
             config = self.get_quant_config()
-            # Resolved configs contain derived fields; use the public sparse format.
-            operators = {}
-            for name, item in config["operators"].items():
-                fields = {"bitwidth": item["bitwidth"]}
-                if name in {"weight_ih", "weight_hh", "bias_ih", "bias_hh"}:
-                    fields["granularity"] = item["granularity"]
-                else:
-                    fields.update(is_unsigned=item["is_unsigned"], is_symmetric=item["is_symmetric"])
-                operators[name] = fields
-            self.load_quant_config({"schema_version": 1, "scale_mode": "pot2", "operators": operators})
+            # native resolver 的 canonical 配置也接受为完整 override。
+            config.update(scale_mode="pot2", po2_method=method, po2_tolerance=tolerance)
+            self.load_quant_config(config)
             return
         document = self.export_quant_params()
+        source = deepcopy(getattr(self, "_po2_affine_operators", {}))
+        if not source:
+            # 旧模块或导入 affine 文档仍可直接使用未舍入网格。
+            source = {field: deepcopy(document[field]) for field in ("operators", "operators_reverse")
+                      if field in document}
+        for field, operators in source.items():
+            document[field] = deepcopy(operators)
+        ranges = deepcopy(getattr(self, "_calibration_ranges", {}))
+        bias_ranges = deepcopy(getattr(self, "_po2_bias_ranges", {}))
         for field in ("operators", "operators_reverse"):
             for name, encoding in document.get(field, {}).items():
                 bitwidth, unsigned = _parse_encoding_dtype(
@@ -258,18 +397,38 @@ class LSTMAimetIntegration:
                 vector = isinstance(encoding["scale"], list)
                 values = {key: value if vector else [value] for key, value in encoding.items()
                           if key in {"scale", "zero_point", "real_min", "real_max"}}
-                # CoverRange uses the symmetric calibration span. The exported
-                # integer range additionally includes the most negative code.
-                symmetric_signed = encoding["symmetric"] and not unsigned
-                scales = [_pot2_scale(scale, method,
-                                      -qmax * scale if symmetric_signed else lo,
-                                      qmax * scale if symmetric_signed else hi, tolerance)
-                    for scale, lo, hi in zip(values["scale"], values["real_min"], values["real_max"])]
-                # Prefer the calibrated lower bound over the rounded affine
-                # endpoint. Imported encodings have only a grid, so preserve its
-                # lower bound when constructing the new grid. No diagnostics are
-                # added to the public or standalone encoding files.
-                bounds = getattr(self, "_calibration_ranges", {}).get(field, {}).get(name)
+                # 对称量化使用校准时的 ±qmax 范围；导出端点额外含最小负码，
+                # 直接用导出端点会改变 cover_range 的容差边界。
+                bounds = ranges.get(field, {}).get(name)
+                if bounds is not None:
+                    # 激活复用 native 的 FP32 adjusted bounds，尤其是容差临界值。
+                    scale_bounds = [bounds]
+                elif encoding["symmetric"]:
+                    extents = [_symmetric_calibration_extent(scale, qmax)
+                               for scale in values["scale"]]
+                    scale_bounds = [(0 if unsigned else -extent, extent) for extent in extents]
+                else:
+                    scale_bounds = zip(values["real_min"], values["real_max"])
+                scales = [_pot2_scale(scale, method, lo, hi, tolerance)
+                          for scale, (lo, hi) in zip(values["scale"], scale_bounds)]
+                if name in {"bias_ih", "bias_hh"}:
+                    # native bias 有独立安全预留量；Po2 必须向上取整，
+                    # 不能因 round 或容差放宽而缩窄累加器安全范围。
+                    observed = bias_ranges.get(field, {}).get(name)
+                    if observed:
+                        # INT26/32 的 FP64 headroom 可能刚超过幂次，但 affine FP32
+                        # 已舍入回该幂次。必须复用原始观测范围，不能从浮点网格反推。
+                        # 使用校准时的范围，也避免 QAT 更新 bias 后悄悄重校准。
+                        headroom = [max(2.0 * max(abs(lo), abs(hi)), 0.01) / qmax
+                                    for lo, hi in observed]
+                        repeats = len(values["scale"]) // len(headroom)
+                        scales = [2.0 ** math.ceil(math.log2(scale))
+                                  for scale in headroom for _ in range(repeats)]
+                    else:
+                        # 导入的 affine 编码没有观测统计，仅转换其已有网格。
+                        scales = [2.0 ** math.ceil(math.log2(scale)) for scale in values["scale"]]
+                # 非对称网格保留原始校准下界；导入 affine 网格无观测统计时，
+                # 使用其编码下界。统计只保存在模块内，不加入编译器 encoding。
                 lower = [bounds[0]] if bounds is not None else values["real_min"]
                 zero_points = ([0] * len(scales) if encoding["symmetric"] else
                                [max(qmin, min(qmax, round(qmin - lo / scale)))
@@ -282,10 +441,15 @@ class LSTMAimetIntegration:
                 }.items():
                     encoding[key] = values_out if vector else values_out[0]
         document["model_info"]["use_pot2_scale"] = True
-        document["execution_metadata"]["standard_scale_mode"] = "pot2"
+        document["execution_metadata"].update(
+            standard_scale_mode="pot2", po2_method=method, po2_tolerance=tolerance)
+        # load 先完成所有方向的 native 安全检查，成功后才替换模块状态。
         self.load_quant_params(document)
+        self._po2_affine_operators = source
+        self._calibration_ranges = ranges
+        self._po2_bias_ranges = bias_ranges
 
-    def enable_pot2(self, method="cover_range", tolerance=0.02):
+    def enable_pot2(self, method=None, tolerance=None):
         """Compatibility alias for enable_po2()."""
         return self.enable_po2(method=method, tolerance=tolerance)
 
@@ -391,7 +555,11 @@ class LSTMAimetIntegration:
             "execution_metadata": {"carrier": "cuda_fp32_qcarrier",
                                    "activation_mode": "real_sigmoid_tanh",
                                    "cublas_math_mode": self.cublas_math_mode,
-                                   "standard_scale_mode": scale_mode},
+                                   "standard_scale_mode": scale_mode,
+                                   # 公共编码没有策略来源；保留接收模块的执行配置，
+                                   # 避免 round 网格导入后被默认 cover_range 覆盖。
+                                   "po2_method": self.po2_method,
+                                   "po2_tolerance": self.po2_tolerance},
             "operators": operators[0],
         }
         if self.bidirectional:

@@ -6,7 +6,8 @@ from typing import Dict, Any, Iterable, Mapping, Set, Tuple
 import json
 import math
 from pathlib import Path
-from aimet_common.run_context import log_details, log_print as print, logged_operation
+from aimet_common.run_context import get_run, log_details, log_print as print, logged_operation
+from aimet_common.utils import deprecated
 
 
 # ============================================================================
@@ -283,8 +284,21 @@ def verify_percentile_calibration(sim_model, verbose: bool = True) -> Dict[str, 
 
 
 # ============================================================================
-# Power-of-2 量化相关函数
+# 量化后处理：bias 对齐与可选 Power-of-2 转换
 # ============================================================================
+
+@logged_operation
+def align_bias_scale(sim_model, verbose: bool = True,
+                     bias_bitwidth: int = 32) -> Dict[str, Any]:
+    """Align ordinary layer biases to Sx * Sw without changing other grids."""
+    if hasattr(sim_model, "qc_quantize_op_dict"):
+        from aimet_onnx.rx_ptq.po2 import align_onnx_bias_scale
+
+        return align_onnx_bias_scale(sim_model, bias_bitwidth=bias_bitwidth)
+    return _align_conv_bias_scale(
+        sim_model, verbose=verbose, bias_bitwidth=bias_bitwidth,
+    )
+
 
 @logged_operation
 def apply_power_of_2_workflow(sim_model, method: str = "cover_range", tolerance: float = 0.02, 
@@ -367,7 +381,8 @@ def apply_power_of_2_workflow(sim_model, method: str = "cover_range", tolerance:
 
     with log_details(verbose):
         original_info = print_quantizer_info(sim_model, "校准后的原始量化参数", verbose=verbose)
-        # Operators enforce their own locks before any ordinary quantizer changes.
+        # 原生层统一预检后，再由各算子从自己的校准来源派生编码。
+        # 同一 method/tolerance 控制普通层与 GRU/LSTM；bias 保留各自安全规则。
         apply_native_po2(native_targets, method, tolerance)
         native_info = verify_native_po2(native_targets)
         stats = apply_power_of_2_quantization(
@@ -411,6 +426,33 @@ def apply_power_of_2_workflow(sim_model, method: str = "cover_range", tolerance:
 # 量化器参数冻结相关函数
 # ============================================================================
 
+def _batchnorm_modules(model):
+    """Find BatchNorm owners, including modules inlined by prepare_model."""
+    from torch import fx, nn
+    from aimet_torch.quantizable_batchnorm import QuantizableBatchNorm2d
+
+    bn_types = (nn.modules.batchnorm._BatchNorm, QuantizableBatchNorm2d)
+    owners = {module for module in model.modules() if isinstance(module, bn_types)}
+    for traced in model.modules():
+        if not isinstance(traced, fx.GraphModule):
+            continue
+        # FX replaces inlined owners with plain Modules. The node scope keeps
+        # their original type and path, even after QuantSim inserts quantizers.
+        modules = dict(traced.named_modules())
+        for node in traced.graph.nodes:
+            for path, cls in node.meta.get('nn_module_stack', {}).values():
+                owner = modules.get(path)
+                if type(owner) is nn.Module and isinstance(cls, type) and issubclass(cls, bn_types):
+                    owners.add(owner)
+    return owners
+
+
+def _bn_affine_parameters(bn_modules):
+    return {param for module in bn_modules
+            for name, param in module.named_parameters(recurse=False)
+            if name in ('weight', 'bias')}
+
+
 @logged_operation
 def freeze_quantizer_parameters(sim_model, verbose: bool = True, freeze_bn_affine: bool = True) -> Dict[str, Any]:
     """
@@ -427,52 +469,35 @@ def freeze_quantizer_parameters(sim_model, verbose: bool = True, freeze_bn_affin
     Returns:
         结果字典，包含：
         - trainable_params: 可训练参数名称列表
-        - frozen_params: 冻结参数名称列表
+        - frozen_params: 本次调用新冻结的参数名称列表
         - frozen_quantizer_params: 冻结的量化器参数列表
         - frozen_bn_params: 冻结的 BN affine 参数列表
         - trainable_count: 可训练参数数量
         - frozen_count: 冻结参数数量
     """
+    from aimet_torch.v2.quantization.base import QuantizerBase
+
+    quantizer_params = {p for module in sim_model.modules() if isinstance(module, QuantizerBase)
+                        for p in module.parameters()}
+    bn_affine_params = _bn_affine_parameters(_batchnorm_modules(sim_model)) if freeze_bn_affine else set()
+
     trainable_params = []
     frozen_params = []
     frozen_quantizer_params = []
     frozen_bn_params = []
     
-    # 常见 BN 模块名称模式
-    bn_name_patterns = ['_bn', 'bn_', 'pre_bn', 'rnn2d_bn', 'batchnorm', 'batch_norm']
-    
     for name, param in sim_model.named_parameters():
-        if param.requires_grad:
-            should_freeze = False
-            freeze_reason = None
-            
-            # 检查是否是量化器参数
-            if 'quantizer' in name and any(kw in name for kw in ['min', 'max', 'scale', 'offset', 'encoding']):
-                should_freeze = True
-                freeze_reason = 'quantizer'
-            
-            # 检查是否是 BatchNorm 的 affine 参数（weight 或 bias）
-            if freeze_bn_affine and not should_freeze:
-                # 检查参数名称是否包含 BN 模块名称模式
-                name_lower = name.lower()
-                is_bn_param = (any(pattern in name_lower for pattern in bn_name_patterns)
-                               or 'bn' in name_lower.split('.'))
-                # 检查是否是 weight 或 bias 参数
-                is_affine_param = name.endswith('.weight') or name.endswith('.bias')
-                
-                if is_bn_param and is_affine_param:
-                    should_freeze = True
-                    freeze_reason = 'bn_affine'
-            
-            if should_freeze:
-                param.requires_grad = False
-                frozen_params.append(name)
-                if freeze_reason == 'quantizer':
-                    frozen_quantizer_params.append(name)
-                elif freeze_reason == 'bn_affine':
-                    frozen_bn_params.append(name)
-            else:
-                trainable_params.append(name)
+        if not param.requires_grad:
+            continue
+        if param in quantizer_params:
+            frozen_quantizer_params.append(name)
+        elif param in bn_affine_params:
+            frozen_bn_params.append(name)
+        else:
+            trainable_params.append(name)
+            continue
+        param.requires_grad = False
+        frozen_params.append(name)
     
     with log_details(verbose):
         print(f"冻结量化器参数:         {len(frozen_quantizer_params)} 个")
@@ -504,9 +529,9 @@ def set_train_mode_freeze_bn(model, verbose: bool = False) -> int:
     避免量化后的统计信息与浮点模型差异过大
     
     支持的 BatchNorm 类型：
-    - nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d (标准 PyTorch BN)
+    - 标准 PyTorch BatchNorm 及其子类
     - QuantizableBatchNorm2d (自定义可量化 BN)
-    - prepare_model 展开后的 BN（通过模块名称识别，如 pre_bn, rnn2d_bn）
+    - prepare_model 展开后仍保留 FX 类型信息的 BN
     
     Args:
         model: PyTorch 模型或 AIMET QuantizationSimModel.model
@@ -515,50 +540,11 @@ def set_train_mode_freeze_bn(model, verbose: bool = False) -> int:
     Returns:
         冻结的 BatchNorm 层数量
     """
-    import torch.nn as nn
-    
-    # 动态导入自定义 BatchNorm（避免循环导入）
-    try:
-        from aimet_torch.quantizable_batchnorm import QuantizableBatchNorm2d
-        custom_bn_types = (QuantizableBatchNorm2d,)
-    except ImportError:
-        custom_bn_types = ()
-    
-    # 设置整个模型为训练模式
     model.train()
-    
-    # 策略 1: 通过类型识别标准 BN（适用于未展开的 BN）
-    bn_count = 0
-    bn_types = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d) + custom_bn_types
-    frozen_modules = set()  # 记录已冻结的模块，避免重复计数
-    
-    for module in model.modules():
-        if isinstance(module, bn_types) and module not in frozen_modules:
-            module.eval()
-            frozen_modules.add(module)
-            bn_count += 1
-    
-    # 策略 2: 通过名称识别展开后的 BN（适用于 prepare_model 后）
-    # 常见 BN 模块名称模式（以 _bn 或 bn_ 结尾/开头的模块）
-    bn_name_patterns = ['_bn', 'bn_', 'pre_bn', 'rnn2d_bn', 'batchnorm']
-    
-    for name, module in model.named_modules():
-        # 检查模块名称是否匹配 BN 模式
-        name_lower = name.lower()
-        is_bn_by_name = (any(pattern in name_lower for pattern in bn_name_patterns)
-                               or 'bn' in name_lower.split('.'))
-        
-        if is_bn_by_name and module not in frozen_modules:
-            # 将该模块及其所有子模块设置为 eval 模式
-            module.eval()
-            frozen_modules.add(module)
-            bn_count += 1
-            
-            # 如果有子模块，也冻结它们
-            for child in module.modules():
-                if child != module and child not in frozen_modules:
-                    child.eval()
-                    frozen_modules.add(child)
+    bn_modules = _batchnorm_modules(model)
+    for module in bn_modules:
+        module.eval()
+    bn_count = len(bn_modules)
     
     with log_details(verbose):
         print(f"✅ 模型设置为训练模式，{bn_count} 个 BatchNorm 层保持评估模式")
@@ -635,6 +621,20 @@ def classify_unused_layer_type_config_keys(
     return sorted(ignored), sorted(unknown)
 
 
+def _validate_input_config_size(name, module, settings):
+    """在修改任何量化器之前校验当前模块的输入槽，拒绝多余的端口设置。"""
+    quantizers = getattr(module, 'input_quantizers', None)
+    if quantizers is None:
+        return
+    for field in ('input_bitwidths', 'input_signeds'):
+        values = settings.get(field)
+        if values is not None and len(values) > len(quantizers):
+            raise ValueError(
+                f'{name} ({type(module).__name__}).{field}: got {len(values)} entries, '
+                f'but the current module has {len(quantizers)} input quantizer slot(s); '
+                'configure parameters with weight_bitwidth/weight_signed instead of extra input entries'
+            )
+
 
 def _set_weight_granularity(module, per_channel, name):
     import copy
@@ -672,67 +672,48 @@ def _set_weight_granularity(module, per_channel, name):
     module.param_quantizers['weight'] = replacement
 
 
-@logged_operation
-def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = True) -> Dict[str, int]:
-    """
-    根据 JSON 配置文件应用混合精度位宽设置
-    
-    支持的配置项：
-    - weight_bitwidth: 权重位宽
-    - bias_bitwidth: 偏置位宽
-    - input_bitwidth: 输入位宽
-    - input_bitwidths: 按输入下标指定输入位宽，例如 [8, 16]
-    - output_bitwidth: 输出位宽
-    - param_bitwidth: 通用参数位宽，作用于所有非 weight/bias 的 param_quantizers 键
-                      （如 Snake2d 的 alpha、LayerNorm 的 gamma/beta 等）
-    - weight_symmetric: 权重对称量化 (True/False)
-    - output_symmetric: 输出对称量化 (True/False)
-    - input_symmetric: 输入对称量化 (True/False)
-    - param_symmetric: 通用参数对称量化 (True/False)，与 param_bitwidth 配合使用
-    - per_channel_quantization: 逐通道量化 (True/False)
-    - disable_quantization: 禁用量化 (True/False)
+@logged_operation(capture_config=False)
+def apply_node_override_config(
+    sim_model, node_override_config_file: str | Path | dict | None, verbose: bool = True
+) -> Dict[str, int]:
+    """在基础量化规则上应用 JSON2 节点例外。
 
-    Torch 侧扫 ``sim.model`` 的 ``Quantized*`` 模块。JSON 2 是通用类型清单：
-    当前模型没有、但已注册的 ``Quantized*`` 直接忽略（与 ONNX 一致）；未注册
-    且模型里也没有的 key 视为拼写错误并报错。ONNX 侧传入带
-    ``qc_quantize_op_dict`` 的 sim 时复用同一份 JSON，对不上的类型和
-    ``GRU_config`` 同样忽略。
-    
-    支持模式匹配（在 layer_name_config 中）：
-    - 使用 "*" 通配符匹配层名称
-    - 例如：
-      "*.seq_t.cells.0.weight_ih": {...}  匹配所有GRU的weight_ih层
-      "enc_seqs.*.seq_t.*": {...}         匹配所有encoder的GRU内部层
-    
-    配置优先级：
-    1. layer_name_config - 精确匹配（优先级最高）
-    2. layer_type_config（按类型匹配）
-    3. layer_name_config - 模式匹配
-    4. default_bitwidth（默认值）
-    
+    ``layer_name_config`` 使用准备后的 Torch 模块名或 ONNX 节点名。精确名优先，
+    通配规则取文件中的首条有效匹配。节点例外只覆盖显式填写的字段。
+    普通节点的启停和位宽分别设置，``input_bitwidth`` 可按输入下标填写列表。
+    GRU/LSTM 节点的配置按原生算子格式解析。
+
     Args:
-        sim_model: AIMET QuantizationSimModel.model
-        config_file: JSON 配置文件路径
+        sim_model: Torch 的 QuantizationSimModel.model 或 ONNX QuantSim
+        node_override_config_file: JSON2 配置文件路径或配置对象
         verbose: 是否打印详细信息
-    
+
     Returns:
         统计字典，包含各类型层的设置数量
     """
     if hasattr(sim_model, "qc_quantize_op_dict"):
-        from aimet_onnx.rx_ptq.mixed_precision import (
-            apply_onnx_mixed_precision_bitwidth,
-        )
+        from aimet_onnx.rx_ptq import apply_node_override_config as apply_onnx_overrides
 
-        return apply_onnx_mixed_precision_bitwidth(
-            sim_model, config_file, verbose=verbose
-        )
+        return apply_onnx_overrides(sim_model, node_override_config_file, verbose=verbose)
+
+    get_run().snapshot_config(node_override_config_file, "config_file")
+    from aimet_torch.v2.nn import BaseQuantizationMixin
+    if (hasattr(sim_model, "_rx_quantization_rules") or any(
+            isinstance(module, BaseQuantizationMixin) or getattr(module, "owns_quantization", False)
+            for module in sim_model.modules())):
+        from aimet_common.rx_config import QuantizationRules
+        from aimet_torch.rx_rules import apply_rules
+        base = getattr(sim_model, "_rx_quantization_rules", None)
+        rules = (base.with_nodes(node_override_config_file) if base
+                 else QuantizationRules(None, node_override_config_file))
+        return apply_rules(sim_model, rules, verbose=verbose)
 
     from aimet_common.mixed_precision import (
         QuantizerConfigPlan, default_layer_config, is_config_comment, select_layer_config,
     )
     
     # 加载配置
-    config = load_mixed_precision_config(config_file)
+    config = load_mixed_precision_config(node_override_config_file)
     
     default_bitwidth = config.get('default_bitwidth', {})
     default_config = config.get('default_config', {})  # 读取 default_config 字段
@@ -748,9 +729,9 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
     
     with log_details(verbose):
         print("\n" + "="*70)
-        print("🔧 应用混合精度位宽配置")
+        print("🔧 应用节点覆盖配置")
         print("="*70)
-        print(f"📄 配置文件: {config_file}")
+        print(f"📄 配置文件: {node_override_config_file}")
         print(f"📝 默认位宽: weight={default_bitwidth.get('weight', 8)}-bit, output={default_bitwidth.get('output', 8)}-bit")
         if default_disable_quantization:
             print(f"📝 默认策略: 禁用所有未匹配层的量化")
@@ -788,18 +769,26 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
         'default_count': 0
     }
 
-    from aimet_torch.native_recurrent import named_native_recurrent
+    from aimet_torch.native_recurrent import (
+        named_native_recurrent, validate_native_po2_config_support,
+    )
     recurrent_modules = list(named_native_recurrent(sim_model))
+    # 在普通位宽变更前拒绝旧 wheel 无法消费的新策略字段，避免看似加载成功却未生效。
+    validate_native_po2_config_support(recurrent_modules, config)
     recurrent_names = {name for name, _, _ in recurrent_modules}
 
     domain_plan = QuantizerConfigPlan()
     for name, module in sim_model.named_modules():
         if any(name == native or name.startswith(native + '.') for native in recurrent_names):
             continue
-        settings, _, _ = select_layer_config(name, type(module).__name__, layer_type_config, layer_name_config)
+        settings, _, _ = select_layer_config(
+            name, type(module).__name__, layer_type_config, layer_name_config,
+        )
         if settings is None and default_disable_quantization:
             continue
         settings = settings or {}
+        # 先完整校验当前量化模型，再统一应用设置，避免过期配置被部分执行。
+        _validate_input_config_size(name, module, settings)
         if settings.get('disable_quantization', False):
             continue
         bindings = [(role if role in ('weight', 'bias') else 'param', None, q)
@@ -834,7 +823,7 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
         matched_pattern = None
 
         layer_config, match_type, matched_pattern = select_layer_config(
-            name, module_type, layer_type_config, layer_name_config
+            name, module_type, layer_type_config, layer_name_config,
         )
         if match_type in ('name', 'pattern'):
             stats['name_matched_count'] += 1
@@ -1057,7 +1046,7 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
     
     for name, module, op in recurrent_modules:
         module.set_module_name(name)
-        module.load_bitwidth_config(config_file, verbose=verbose)
+        module.load_bitwidth_config(node_override_config_file, verbose=verbose)
         key = op.package
         stats[f"{key}_count"] = stats.get(f"{key}_count", 0) + 1
         for state in ("enabled", "disabled"):
@@ -1086,6 +1075,13 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
         print("="*70)
 
     return stats
+
+
+@deprecated("Use apply_node_override_config instead.")
+def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = True) -> Dict[str, int]:
+    """Compatibility entry point for JSON2 node overrides."""
+    return apply_node_override_config(sim_model, config_file, verbose=verbose)
+
 
 def _infer_quant_module_device(module) -> "torch.device | None":
     """从已有 quantizer / 参数 / buffer 推断模块设备。"""
@@ -1155,56 +1151,24 @@ def check_bn_params_status(model, verbose: bool = True) -> Dict[str, Any]:
     
     Returns:
         结果字典，包含：
-        - bn_modules: BatchNorm 模块数量
+        - bn_modules: BatchNorm 模块的名称和对象列表
+        - bn_module_count: BatchNorm 模块数量
         - trainable_affine_params: 可训练的 affine 参数列表
         - frozen_affine_params: 冻结的 affine 参数列表
         - total_affine_params: affine 参数总数
     """
-    import torch.nn as nn
-    
-    # 常见 BN 模块名称模式
-    bn_name_patterns = ['_bn', 'bn_', 'pre_bn', 'rnn2d_bn', 'batchnorm', 'batch_norm']
-    
+    owners = _batchnorm_modules(model)
+    bn_modules = [(name, module) for name, module in model.named_modules() if module in owners]
+    affine_params = _bn_affine_parameters(owners)
     trainable_affine_params = []
     frozen_affine_params = []
-    bn_modules = []
-    
-    # 策略 1: 通过类型识别 BatchNorm 模块
-    try:
-        from aimet_torch.quantizable_batchnorm import QuantizableBatchNorm2d
-        custom_bn_types = (QuantizableBatchNorm2d,)
-    except ImportError:
-        custom_bn_types = ()
-    
-    bn_types = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d) + custom_bn_types
-    
-    for name, module in model.named_modules():
-        if isinstance(module, bn_types):
-            bn_modules.append((name, module))
-    
-    # 策略 2: 检查参数状态
     for name, param in model.named_parameters():
-        # 检查是否是 affine 参数
-        is_affine_param = name.endswith('.weight') or name.endswith('.bias')
-        if not is_affine_param:
+        if param not in affine_params:
             continue
-        
-        # 检查是否属于 BatchNorm
-        name_lower = name.lower()
-        is_bn_param = (any(pattern in name_lower for pattern in bn_name_patterns)
-                               or 'bn' in name_lower.split('.'))
-        
-        # 检查是否在识别的 BN 模块中
-        for bn_name, bn_module in bn_modules:
-            if name.startswith(bn_name + '.'):
-                is_bn_param = True
-                break
-        
-        if is_bn_param:
-            if param.requires_grad:
-                trainable_affine_params.append(name)
-            else:
-                frozen_affine_params.append(name)
+        if param.requires_grad:
+            trainable_affine_params.append(name)
+        else:
+            frozen_affine_params.append(name)
     
     with log_details(verbose):
         print("\n" + "="*70)

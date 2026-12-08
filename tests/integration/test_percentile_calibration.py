@@ -183,7 +183,7 @@ class OnnxPercentileIntegrationTest(unittest.TestCase):
         self.config.write_text(json.dumps({
             "defaults": {"ops": {"is_output_quantized": "True", "is_symmetric": "True"},
                          "params": {"is_quantized": "True", "is_symmetric": "True"},
-                         "per_channel_quantization": "False", "strict_symmetric": "False",
+                         "per_channel_quantization": "False",
                          "unsigned_symmetric": "False"},
             "params": {}, "op_type": {}, "supergroups": [],
             "model_input": {"is_input_quantized": "True"}, "model_output": {},

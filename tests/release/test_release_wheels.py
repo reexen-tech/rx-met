@@ -13,7 +13,7 @@ SPEC.loader.exec_module(artifacts)
 
 VERSION = '1.1.0+cpu'
 RESOURCES = {
-    'rx-met': 'aimet_onnx/rx_ptq/config/quick_start_full_quant.json',
+    'rx-met': 'aimet_onnx/rx_ptq/config/node_override_config.json',
     'quant-gru': 'lib/libgru_quant_shared.so',
     'quant-lstm': 'quant_lstm_resources/lstm_quant_default_v1.json',
 }
@@ -38,6 +38,8 @@ class ReleaseWheelsTest(unittest.TestCase):
         with zipfile.ZipFile(path, 'w') as wheel:
             wheel.writestr(f'{distribution}-{version}.dist-info/METADATA', metadata.as_bytes())
             if include_resource:
+                if name == 'rx-met':
+                    wheel.writestr('aimet_onnx/rx_ptq/config/base_config.json', b'{}')
                 wheel.writestr(RESOURCES[name], b'wheel resource fixture')
         return path
 

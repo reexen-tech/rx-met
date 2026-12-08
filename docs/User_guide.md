@@ -110,19 +110,26 @@ CPU runtime 的 CUDA 版本打印为 `None`。runtime 提供第三方依赖，�
 
 ### 4.1 完整流程总览
 
+通过 PyTorch 路径量化 GRU/LSTM 并导出 RX-MET 编译器编码时，先将循环层替换为
+`QuantGRU` / `QuantLSTM` 并复制浮点权重，再进入下面的模型准备步骤。
+内部量化和编码要求、替换方法及支持限制见[循环算子接入](QuantLSTM_integration.md#使用与配置)。
+
 ```
 已有浮点模型与权重 → prepare_model → QuantizationSimModel + 混合精度位宽
   → compute_encodings 校准 (PTQ)
-  → 可选：apply_power_of_2_workflow (按目标后端要求转换为 Po2)
+  → 普通层 INT32 bias 对齐 (Sb = Sx * Sw) → PTQ 评估
+  → 可选：apply_power_of_2_workflow → bias 重新对齐 → Po2 评估
   → 可选：freeze_quantizer_parameters + CUDA QAT 微调
   → 分别保存主权重检查点、ONNX 和 .json 编码文件
   → 重建并加载主权重 → 创建 sim → load_quantizer_encodings → 精度对比
 ```
 
 已有权重可直接进行 PTQ；浮点训练不是量化前必须重复执行的步骤。KWS 完整示例同时演示
-浮点训练与 QAT，CPU 模式使用已有检查点，只执行校准、PTQ、Po2、导出与恢复。
+浮点训练与 QAT，CPU 模式使用已有检查点，只执行校准、bias 对齐、PTQ、可选 Po2、导出与恢复。
 Po2 是按目标后端要求选用的阶段，PTQ 或 QAT 本身不要求 scale 必须为 2 的幂。
-KWS 和 ONNX 示例执行 Po2，以演示该能力及转换前后的精度比较，日志将其标为“可选”阶段。
+KWS 和 ONNX 示例默认执行 Po2 演示；可整块注释其可选调用块，保留校准后的 bias 对齐，
+继续导出和恢复。日志与归档只记录实际执行的阶段。原生 GRU/LSTM 的 bias 通过独立网格
+重缩放到累加域，不由普通层对齐步骤改为 INT32。
 按[自有模型接入教程](PyTorch_quantization.md)准备模型、数据和评估函数，
 再根据[配置参考](Quant_config.md)调整量化设置。
 
@@ -139,25 +146,23 @@ cd /workspace
 | 任务 | 输入与运行说明 |
 | --- | --- |
 | CUDA 上运行完整 KWS GRU/LSTM 流程 | [KWS 示例](../examples/README.md#kwsgru--lstm)，需要 Speech Commands v0.02 |
-| CPU/CUDA 上只做 KWS 校准与 PTQ | [固定检查点 PTQ](../examples/README.md#只校准和-ptqcpu--gpu)，需要同类型浮点检查点及数据 |
-| ONNX PTQ 演示 | [复用 KWS 的浮点 ONNX](../examples/README.md#onnx-ptq复用-kws-的浮点-onnx)，沿用同一份 Speech Commands，由 ONNX 示例自动抽样和提取 MFCC |
+| CPU/CUDA 上只做 KWS 校准与 PTQ | [固定检查点 PTQ](../examples/README.md#从浮点检查点运行-ptq)，需要同类型浮点检查点及数据 |
+| 对已有模型运行 ONNX PTQ | [量化已有 ONNX 模型](../examples/README.md#onnx-ptq量化已有模型)，准备静态 ONNX 和匹配的校准样本 |
 
 KWS 默认浮点训练和 QAT 各 1 epoch，用于学习流程，不能据此推断充分训练后的精度。
-示例验证重载输出，失败返回非零；产物位置和日志说明见[运行目录与日志](Runtime_outputs.md)。
+示例重载产物并运行验证数据。KWS 示例还比较恢复前后的输出。 [运行目录与日志](Runtime_outputs.md)
 
 ### 4.3 配置和一致性
 
-PyTorch 和 ONNX 采用两层配置。下表以 PyTorch 调用为例；完整字段、匹配优先级和校准后的
-修改限制见[PyTorch 配置参考](Quant_config.md)及 [ONNX PTQ 配置说明](ONNX_PTQ_COMPILER.md)。
+PyTorch 和 ONNX 共用两份配置。下表以 PyTorch 库调用为例。 [配置字段与匹配规则](Quant_config.md) · [ONNX PTQ 配置说明](ONNX_PTQ_COMPILER.md)
 
 | 配置 | 传入时机 | 控制内容 | 命名规则 |
 |------|----------|----------|----------|
-| **基础配置（JSON 1）** | 创建 `QuantizationSimModel` 时 | 是否量化、per-channel、对称性 | ONNX 算子名（如 `Conv`、`Gemm`、`Add`） |
-| **混合精度配置（JSON 2）** | `apply_mixed_precision_bitwidth` 时 | 普通层位宽与整数网格、循环层配置 | AIMET 量化后类名或完整模块名；循环层用 `GRU_config` / `LSTM_config` |
+| **基础配置（JSON1）** | 创建 `QuantizationSimModel` 时 | 整网默认、算子类型、原生循环层类型规则 | `op_type` 用 ONNX 算子名（如 `Conv`、`Gemm`、`Add`），原生类型用顶层 `GRU_config`、`LSTM_config` |
+| **节点例外（JSON2）** | `apply_node_override_config` 时 | 普通层和原生循环层的节点例外 | `layer_name_config` 用准备后的完整模块名或通配模式 |
 
-`QuantGRU` / `QuantLSTM` 的内部配置分别位于混合精度配置的 `GRU_config` /
-`LSTM_config` 中，普通层共用 `layer_type_config`。两种循环层配置可同时存在，
-模型中的算子读取各自配置。一次 `compute_encodings` 前向同时完成循环层和普通层校准。
+模型中的 QuantGRU 和 QuantLSTM 读取各自的类型配置及命名例外。一次
+`compute_encodings` 前向同时完成循环层和普通层校准。
 重建 QuantSim 时，`prepare_model` 参数、两份配置、默认位宽和量化方案必须与训练侧
 一致；否则量化器名称或参数会错位。
 
@@ -176,16 +181,19 @@ PyTorch 和 ONNX 采用两层配置。下表以 PyTorch 调用为例；完整字
   → QuantizationSimModel
   → set_percentile_value(99.99)
   → compute_encodings
-  → 可选：cover_range Po2 + Sb = Sx * Sw（按部署要求选用，示例执行演示）
+  → 普通层 INT32 bias 对齐 (Sb = Sx * Sw) → PTQ 评估
+  → 可选：cover_range Po2 → bias 重新对齐 → Po2 评估
   → clean ONNX + compiler encodings
 ```
 
-CPU runtime 显式传入 `--device cpu`。默认示例复用 KWS 已有的最终浮点 ONNX，使用同一份
-Speech Commands，并自行完成固定抽样和 MFCC，不需要额外准备脚本或修改 KWS 流程。
-模型选择、数据路径和运行命令见[示例说明](../examples/README.md#onnx-ptq复用-kws-的浮点-onnx)。
-使用其他模型时，显式传入 `--model` 和已经完成模型前处理的 `--calib-dir`。
-ONNX 示例和 `run_onnx_ptq()` 执行可选 Po2 阶段的转换演示。导出和恢复接口也支持非 Po2
-编码，仍严格检查网格、覆盖率和恢复输出；执行演示不表示 PTQ 必须经过 Po2。
+无参数运行时，脚本从当前工作目录 `output/quick_start_kws/gru/` 选择最近成功的 ONNX 导出，
+并从 Speech Commands 固定抽样、提取 MFCC。`--rnn-type lstm` 切换模型查找目录。
+使用自己的模型和预处理样本时，传入 `--model` 与 `--calib-dir`。CPU runtime
+显式传入 `--device cpu`。输入契约、数据路径和运行命令见
+[示例说明](../examples/README.md#onnx-ptq量化已有模型)。
+ONNX 示例默认执行可选 Po2 转换块；库接口 `run_onnx_ptq()` 可传入 `enable_po2=False`
+跳过该阶段。普通层 bias 对齐始终保留。导出和恢复接口支持非 Po2 编码，仍严格检查
+网格、覆盖率和恢复输出。
 
 当前 ONNX 流程适用于 PTQ；QAT 使用 PyTorch 流程。编译器 encodings 是 rx-met 的
 部署格式，必须与同次导出的 Clean ONNX 配套使用。

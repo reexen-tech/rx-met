@@ -52,7 +52,7 @@ class OnnxBiasTest(unittest.TestCase):
 
     def test_json1_disabled_bias_is_preserved_through_export(self):
         config = json.loads(self.config.read_text())
-        config['params']['bias'] = {'is_quantized': 'False'}
+        config['defaults']['params']['bias']['is_quantized'] = 'False'
         self.config.write_text(json.dumps(config))
         sim, model = self.fixture.sim()
         self.assertFalse(sim.qc_quantize_op_dict['b'].enabled)
@@ -105,7 +105,37 @@ class OnnxBiasTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'await scale alignment'):
             pipeline.export_onnx_json(sim, model, self.path / 'pending', 'model')
 
-    def test_percentile_ptq_keeps_configured_bias_quantization(self):
+    def test_no_po2_node_report_distinguishes_requested_and_aligned_bias(self):
+        source = self.path / "source.onnx"
+        onnx.save(make_graph(), source)
+        calibration = self.path / "bias-inputs"
+        calibration.mkdir()
+        np.savez(calibration / "batch.npz", x=np.array([[1., -.3, .2, .8]], dtype=np.float32))
+        overrides = self.path / "bias-override.json"
+        overrides.write_text(json.dumps({"layer_name_config": {"fc": {
+            "bias_bitwidth": 8, "bias_signed": False, "bias_symmetric": False,
+        }}}))
+        artifacts = pipeline.run_onnx_ptq(
+            model_path=source, calibration_dir=calibration, output_dir=self.path / "result",
+            filename_prefix="bias", base_config_file=self.config,
+            node_override_config_file=overrides, quant_scheme="min_max", enable_po2=False,
+        )
+        metadata = json.loads(artifacts["metadata"].read_text())
+        self.assertEqual(metadata["base_config_file"], str(self.config.resolve()))
+        self.assertEqual(metadata["node_override_config_file"], str(overrides))
+        self.assertEqual(metadata["config_file"], metadata["base_config_file"])
+        self.assertEqual(metadata["bitwidth_config_file"], metadata["node_override_config_file"])
+        report = metadata["quantization_report"]["fc"]["params"]["bias"]
+        actual = json.loads(artifacts["encodings"].read_text())["param_encodings"]["b"]
+        self.assertEqual(report["requested"]["bitwidth"], 8)
+        self.assertFalse(report["requested"]["signed"])
+        self.assertFalse(report["requested"]["is_symmetric"])
+        self.assertEqual((report["bitwidth"], report["signed"], report["is_symmetric"]),
+                         (32, True, True))
+        self.assertEqual((report["dtype"], report["is_symmetric"]),
+                         (actual["dtype"], actual["is_symmetric"] == "True"))
+
+    def test_percentile_ptq_aligns_bias_before_evaluation(self):
         model = make_graph()
         model.graph.initializer[-1].CopyFrom(
             numpy_helper.from_array(np.array([0., .125], dtype=np.float32), 'b'))
@@ -124,15 +154,19 @@ class OnnxBiasTest(unittest.TestCase):
             if hasattr(source, 'qc_quantize_op_dict'):
                 bias = source.qc_quantize_op_dict['b']
                 observed.append((bias.enabled, bias.bitwidth))
+                self.assertFalse(getattr(source, '_rx_calibration_bias_quantizers', ()))
                 if bias.enabled:
                     self.assertTrue(all(np.isfinite(e.delta) and e.delta > 0 for e in bias.get_encodings()))
+                    sx = source.qc_quantize_op_dict['x'].get_encodings()[0].delta
+                    for eb, ew in zip(bias.get_encodings(), source.qc_quantize_op_dict['w'].get_encodings()):
+                        self.assertEqual(eb.delta, sx * ew.delta)
             return evaluate(source, *args, **kwargs)
         with patch.object(pipeline, 'evaluate_onnx_dataset', side_effect=capture):
             pipeline.run_onnx_ptq(model_path=model_path, calibration_dir=calibration_dir,
                 output_dir=self.path / 'percentile-run', filename_prefix='model',
                 config_file=str(self.config), bitwidth_config_file=str(mixed),
                 quant_scheme='percentile')
-        self.assertEqual(observed[:2], [(True, 16), (True, 32)])
+        self.assertEqual(observed[:2], [(True, 32), (True, 32)])
 
 
 class OnnxBiasGranularityTest(unittest.TestCase):

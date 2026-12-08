@@ -152,9 +152,9 @@ class NativeRecurrentGridExportTest(unittest.TestCase):
             model.graph.output.append(output)
         config = REPO_ROOT / "examples/config"
         sim = pipeline.create_onnx_ptq_sim(model, feed,
-            config_file=str(config / "mrnn_quantsim_config_custom_mixed_precision_v2.json"),
+            config_file=str(config / "base_config.json"),
             providers=("CUDAExecutionProvider", "CPUExecutionProvider"), work_dir=self.path / kind / str(layout))
-        apply_onnx_mixed_precision_bitwidth(sim, str(config / "quick_start_full_quant.json"), verbose=False)
+        apply_onnx_mixed_precision_bitwidth(sim, str(config / "node_override_config.json"), verbose=False)
         sim.compute_encodings([feed, {name: value * 1.5 for name, value in feed.items()}])
         apply_power_of_2_workflow(sim, verbose=False)
         return model, feed, sim
@@ -173,7 +173,7 @@ class NativeRecurrentGridExportTest(unittest.TestCase):
                     self.assertEqual(set(entry["output"]), {"0"})
                     validate_compiler_encoding_graph(model, document)
                     artifacts = pipeline.export_onnx_json(sim, model, self.path / f"terminal-{kind}-{layout}", "valid")
-                    config = REPO_ROOT / "examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json"
+                    config = REPO_ROOT / "examples/config/base_config.json"
                     pipeline.verify_onnx_ptq_artifacts(artifacts, feed, sim.session.run(None, feed),
                         config_file=str(config), providers=("CUDAExecutionProvider", "CPUExecutionProvider"))
 
@@ -193,7 +193,7 @@ class NativeRecurrentGridExportTest(unittest.TestCase):
                     import json
                     document = json.loads(artifacts["encodings"].read_text())
                     self.assertNotIn("input", document["activation_encodings"].get("after", {}))
-                    config = REPO_ROOT / "examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json"
+                    config = REPO_ROOT / "examples/config/base_config.json"
                     pipeline.verify_onnx_ptq_artifacts(artifacts, feed, expected,
                         config_file=str(config), providers=("CUDAExecutionProvider", "CPUExecutionProvider"))
 

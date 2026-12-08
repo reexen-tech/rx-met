@@ -386,6 +386,12 @@ const FinalizedLstmCalibration& LstmCalibrationSession::finalize(bool require_ex
     }
     finalized_.quant_params = finalizeQuantParams(
         collector_.config(), selected_ranges, collector_.hiddenSize(), collector_.biasEnabled());
+    auto affine_config = collector_.config();
+    affine_config.scale_mode = quantization::ScaleMode::Affine;
+    finalized_.affine_quant_params = affine_config.scale_mode == collector_.config().scale_mode
+        ? finalized_.quant_params
+        : finalizeQuantParams(affine_config, selected_ranges, collector_.hiddenSize(),
+                              collector_.biasEnabled());
     finalized_.execution_params =
         deriveLstmExecutionParams(collector_.config(), finalized_.quant_params,
                                   collector_.inputSize(), require_exact_accumulation);

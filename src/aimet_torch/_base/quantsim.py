@@ -307,8 +307,17 @@ class _QuantizationSimModelBase(_QuantizationSimModelInterface):
         config_file: str = None,
         default_data_type: QuantizationDataType = QuantizationDataType.int,
     ):
+        from aimet_common.rx_config import AimetConfigPath
+
+        public_source = None
+        if isinstance(config_file, AimetConfigPath):
+            public_source = config_file.snapshot_source(
+                default_output_bw=default_output_bw,
+                default_param_bw=default_param_bw,
+                default_data_type=getattr(default_data_type, "name", str(default_data_type)),
+            )
         config_file = _get_config_file(config_file)
-        get_run().snapshot_config(config_file, 'quantsim')
+        get_run().snapshot_config(config_file if public_source is None else public_source, 'quantsim')
 
         if not isinstance(dummy_input, (tuple, list)):
             dummy_input = (dummy_input,)
@@ -1043,6 +1052,8 @@ class _QuantizationSimModelBase(_QuantizationSimModelInterface):
         quantizer_args: Dict = None,
         export_model: bool = True,
         filename_prefix_encodings: str = None,
+        *,
+        _return_module_encodings: bool = False,
     ):
         """
         This method exports a onnx model and the corresponding encodings
@@ -1091,7 +1102,7 @@ class _QuantizationSimModelBase(_QuantizationSimModelInterface):
         )
 
         # Export encodings
-        cls._export_encodings_to_files(
+        return cls._export_encodings_to_files(
             sim_model,
             path,
             filename_prefix_encodings,
@@ -1100,6 +1111,7 @@ class _QuantizationSimModelBase(_QuantizationSimModelInterface):
             excluded_layer_names,
             propagate_encodings,
             quantizer_args=quantizer_args,
+            _return_module_encodings=_return_module_encodings,
         )
 
     def export_weights_to_safetensors(self, path: str, filename_prefix: str):
@@ -1350,6 +1362,8 @@ class _QuantizationSimModelBase(_QuantizationSimModelInterface):
         excluded_layer_names,
         propagate_encodings: bool,
         quantizer_args: Dict = None,
+        *,
+        _return_module_encodings: bool = False,
     ):
         """
         Save the quantized model weight encodings
@@ -1446,41 +1460,38 @@ class _QuantizationSimModelBase(_QuantizationSimModelInterface):
                 layer_names_not_found,
             )
 
-        if quantsim.encoding_version == "0.6.1":
-            encodings_dict_onnx = {
-                "version": quantsim.encoding_version,
-                "activation_encodings": activation_encodings_onnx,
-                "param_encodings": param_encodings,
-                "excluded_layers": excluded_layer_names,
-            }
-
-            if quantizer_args:
-                encodings_dict_onnx.update({"quantizer_args": quantizer_args})
-
-            logger.info("Layers excluded from quantization: %s", excluded_layer_names)
-
-            # export weight encodings to output json file
-            encoding_file_path = os.path.join(path, filename_prefix + ".encodings")
-            save_json_yaml(encoding_file_path, encodings_dict_onnx)
-        else:
-            _export_to_1_0_0(
-                path,
-                filename_prefix,
-                activation_encodings_onnx,
-                param_encodings,
-                tensor_to_quantizer_map,
-                excluded_layer_names,
-                quantizer_args,
+        if not _return_module_encodings:
+            if quantsim.encoding_version == "0.6.1":
+                encodings_dict_onnx = {
+                    "version": quantsim.encoding_version,
+                    "activation_encodings": activation_encodings_onnx,
+                    "param_encodings": param_encodings,
+                    "excluded_layers": excluded_layer_names,
+                }
+                if quantizer_args:
+                    encodings_dict_onnx["quantizer_args"] = quantizer_args
+                logger.info("Layers excluded from quantization: %s", excluded_layer_names)
+                encoding_file_path = os.path.join(path, filename_prefix + ".encodings")
+                save_json_yaml(encoding_file_path, encodings_dict_onnx)
+            else:
+                _export_to_1_0_0(
+                    path,
+                    filename_prefix,
+                    activation_encodings_onnx,
+                    param_encodings,
+                    tensor_to_quantizer_map,
+                    excluded_layer_names,
+                    quantizer_args,
+                )
+            logger.warning(
+                _red(
+                    "Quantsim export will stop exporting encodings for saving and loading in a future AIMET "
+                    "release.\nTo export encodings for saving and loading, use QuantizationSimModel's "
+                    "save_encodings_to_json() utility instead."
+                )
             )
 
-        logger.warning(
-            _red(
-                "Quantsim export will stop exporting encodings for saving and loading in a future AIMET "
-                "release.\nTo export encodings for saving and loading, use QuantizationSimModel's "
-                "save_encodings_to_json() utility instead."
-            )
-        )
-        if not SKIP_TORCH_ENCODINGS_EXPORT:
+        if _return_module_encodings or not SKIP_TORCH_ENCODINGS_EXPORT:
             # Export torch.encodings used for saving/loading common to 0.6.1 and 1.0.0 versions (uses 0.6.1 version).
             if quantsim.encoding_version == "0.6.1":
                 param_encodings.update(missing_param_encodings)
@@ -1510,6 +1521,8 @@ class _QuantizationSimModelBase(_QuantizationSimModelInterface):
             if quantizer_args:
                 encodings_dict_pytorch.update({"quantizer_args": quantizer_args})
 
+            if _return_module_encodings:
+                return encodings_dict_pytorch
             encoding_file_path_pytorch = os.path.join(
                 path, filename_prefix + "_torch" + ".encodings"
             )

@@ -19,7 +19,7 @@ from aimet_common import run_context as runtime
 from aimet_common.compiler_encodings import validate_compiler_encodings
 from aimet_torch.rx_export.export_onnx_json import export_onnx_json
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
-from aimet_torch.utils_rx import apply_mixed_precision_bitwidth, apply_power_of_2_workflow
+from aimet_torch.utils_rx import align_bias_scale, apply_node_override_config, apply_power_of_2_workflow
 from aimet_torch.v2.nn import compute_encodings
 from aimet_torch.v2.quantization.base import QuantizerBase
 from aimet_torch.v2.quantsim import QuantizationSimModel
@@ -74,14 +74,15 @@ class KwsCompilerGraphTest(unittest.TestCase):
         model = kws.prepare_model(self.model()).to(self.device).eval()
         inputs = torch.linspace(-2., 2., 49 * 20, device=self.device).reshape(1, 49, 20)
         sim = QuantizationSimModel(model, inputs, quant_scheme='tf',
-                                   config_file=str(kws.CONFIG_FILE),
+                                   config_file=str(kws.BASE_CONFIG_FILE),
                                    default_output_bw=8, default_param_bw=8)
-        apply_mixed_precision_bitwidth(sim.model, str(kws.BITWIDTH_CONFIG_FILE), verbose=False)
+        apply_node_override_config(sim.model, kws.NODE_OVERRIDE_CONFIG_FILE, verbose=False)
         kws.configure_attention_quantizers(sim.model)
         if calibrate:
             with compute_encodings(sim.model):
                 sim.model(inputs)
                 sim.model(inputs.flip(1) * .7)
+            align_bias_scale(sim.model, bias_bitwidth=32, verbose=False)
         return sim, inputs
 
     def test_cli_keeps_original_outputs_and_accepts_legacy_checkpoint(self):
@@ -89,10 +90,16 @@ class KwsCompilerGraphTest(unittest.TestCase):
                                '--fp-checkpoint', '/models/original.pth'])
         self.assertTrue(args.ptq_only)
         self.assertEqual(args.fp_checkpoint, Path('/models/original.pth'))
-        self.assertEqual(args.quant_config, kws.BITWIDTH_CONFIG_FILE)
+        self.assertEqual(args.quant_config, kws.NODE_OVERRIDE_CONFIG_FILE)
         self.assertTrue(args.quant_config.is_file())
         self.assertEqual(args.output_dir, kws.OUTPUT_DIR)
-        self.assertEqual(kws.BITWIDTH_CONFIG_FILE.name, 'quick_start_full_quant.json')
+        self.assertEqual(kws.NODE_OVERRIDE_CONFIG_FILE.name, 'node_override_config.json')
+        for base_flag, node_flag in (('--base-config', '--node-override-config'),
+                                     ('--config-file', '--quant-config')):
+            configs = kws.parse_args(['--ptq-only', '--fp-checkpoint', '/models/original.pth',
+                                      base_flag, 'base.json', node_flag, 'nodes.json'])
+            self.assertEqual((configs.config_file, configs.quant_config),
+                             (Path('base.json'), Path('nodes.json')))
         with self.assertRaises(SystemExit):
             kws.parse_args(['--device', 'cpu'])
 
@@ -237,7 +244,8 @@ class KwsCompilerGraphTest(unittest.TestCase):
 
     def test_four_head_graph_calibrates_exports_and_restores(self):
         sim, inputs = self.sim(calibrate=True)
-        report = apply_power_of_2_workflow(sim.model, align_bias_scale=True, verbose=False)
+        report = apply_power_of_2_workflow(sim.model, align_bias_scale=False, verbose=False)
+        align_bias_scale(sim.model, bias_bitwidth=32, verbose=False)
         self.assertTrue(report['all_power_of_2'])
         self.assertEqual(report['verification']['native']['module_count'], 2)
         expected = sim.model(inputs).detach().clone()

@@ -39,6 +39,7 @@
 import copy
 from abc import abstractmethod
 from typing import Dict, List, Tuple, Set, Union
+from onnx import defs as onnx_defs
 import torch
 from torch.nn.modules import ConvTranspose2d
 
@@ -105,46 +106,30 @@ class SupergroupConfigCallback(AimetCommonSupergroupConfigCallback):
     def __init__(
         self,
         module_to_quantsim_wrapper_dict: Dict[torch.nn.Module, LazyQuantizeWrapper],
+        foldable_bns=(),
     ):
         self._module_to_quantsim_wrapper_dict = module_to_quantsim_wrapper_dict
+        self._foldable_bns = set(foldable_bns)
 
     def __call__(self, _, op_list: List[Op]):
-        # Turn off input and output quantizations for all ops (only turn off output quantization for first op, and only
-        # turn off input quantization for last op)
-        # Assumes op list is at least of length two
-        for index, op in enumerate(op_list):
-            if _is_elementwise_functional(op):
-                # if op is an elementwise op, it does not have wrappers.  Thus nothing needs to be done, since previous
-                # and subsequent ops with wrappers will be set correctly anyway.
-                continue
-            if op.get_module() is None:
-                continue
-            if index == 0:
-                # turn off only output quantization of first op in the list
-                first_quantsim_wrapper = self._module_to_quantsim_wrapper_dict[
-                    op_list[0].get_module()
-                ]
-                # pylint: disable=protected-access
-                for quantizer in first_quantsim_wrapper.output_quantizers:
-                    quantizer.enabled = False
-            elif index == len(op_list) - 1:
-                # turn off only input quantization of last op in the list
-                last_quantsim_wrapper = self._module_to_quantsim_wrapper_dict[
-                    op_list[-1].get_module()
-                ]
+        for parent, child in zip(op_list, op_list[1:]):
+            for index, product in enumerate(child.inputs):
+                # The matcher skips a folded BatchNorm on the connecting edge.
+                while product.producer in self._foldable_bns:
+                    product = product.producer.inputs[0]
+                if product.producer is parent:
+                    self._disable_port(parent, "output", parent.outputs.index(product))
+                    self._disable_port(child, "input", index)
 
-                for quantizer in last_quantsim_wrapper.input_quantizers:
-                    quantizer.enabled = False
-            else:
-                quantsim_wrapper = self._module_to_quantsim_wrapper_dict[
-                    op.get_module()
-                ]
-
-                for quantizer in (
-                    quantsim_wrapper.input_quantizers
-                    + quantsim_wrapper.output_quantizers
-                ):
-                    quantizer.enabled = False
+    def _disable_port(self, op, side, index):
+        if _is_elementwise_functional(op) or op.get_module() is None:
+            return
+        wrapper = self._module_to_quantsim_wrapper_dict[op.get_module()]
+        slots = wrapper.input_quantizers if side == "input" else wrapper.output_quantizers
+        if index < len(slots):
+            slots[index].enabled = False
+            wrapped = wrapper._module_to_wrap
+            wrapped._rx_fused_ports = getattr(wrapped, "_rx_fused_ports", set()) | {(side, index)}
 
 
 # pylint: disable=too-many-arguments
@@ -819,7 +804,7 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
 
         patterns_with_callbacks = []
         for supergroup_config in supergroups_configs:
-            callback = SupergroupConfigCallback(self._module_to_quantsim_wrapper_dict)
+            callback = SupergroupConfigCallback(self._module_to_quantsim_wrapper_dict, foldable_bns)
             op_list = supergroup_config[ConfigDictKeys.OP_LIST]
             patterns_with_callbacks.append(
                 PatternType(pattern=op_list, action=callback)
@@ -848,6 +833,15 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
             conv_wrapper = self._module_to_quantsim_wrapper_dict[conv.get_module()]
             bn_wrapper = self._module_to_quantsim_wrapper_dict[bn.get_module()]
 
+            conv_module = conv_wrapper._module_to_wrap
+            bn_module = bn_wrapper._module_to_wrap
+            fused_outputs = {("output", i) for i in range(len(conv_wrapper.output_quantizers))
+                             if ("output", i) in getattr(conv_module, "_rx_fused_ports", ())}
+            conv_module._rx_fused_ports = getattr(conv_module, "_rx_fused_ports", set()) | {
+                ("output", i) for i in range(len(conv_wrapper.output_quantizers))}
+            bn_module._rx_fused_ports = getattr(bn_module, "_rx_fused_ports", set()) | fused_outputs | {
+                ("input", i) for i in range(len(bn_wrapper.input_quantizers))} | {
+                ("param", key) for key in bn_wrapper.param_quantizers}
             for quantizer in bn_wrapper.input_quantizers:
                 quantizer.enabled = False
 
@@ -1219,25 +1213,40 @@ def _get_tensor_quantizers_to_modify(
     raise AssertionError(error_msg)
 
 
-def _report_unsupported_ops(quantsim_config: ConfigDictType):
-    """Raise on unsupported op types found in the config."""
-
+def supported_supergroup_ops():
+    """Return the operator names that the Torch graph matcher can resolve."""
     known_op_types = set()
     for op_list in map_torch_types_to_onnx.values():
         known_op_types.update(op_list)
     known_op_types.update(pytorch_functional_name_to_onnx_dict.values())
     known_op_types.update(aimet_op_to_backend_op_name_map.values())
+    return known_op_types
+
+
+def _report_unsupported_ops(quantsim_config: ConfigDictType):
+    """Validate shared op rules and Torch-specific supergroup patterns."""
+
+    known_op_types = supported_supergroup_ops()
     known_op_types_list = sorted(known_op_types)
     known_op_types_msg = "\n  - " + "\n  - ".join(known_op_types_list)
+
+    # Shared JSON1 rules may name standard ONNX operators absent from Torch's
+    # mappings (for example Mean and If). They only apply to matching modules;
+    # accepting their names does not add support for executing those operators.
+    valid_op_types = known_op_types | {
+        schema.name for schema in onnx_defs.get_all_schemas() if schema.domain == ""
+    }
+    valid_op_types_list = sorted(valid_op_types)
+    valid_op_types_msg = "\n  - " + "\n  - ".join(valid_op_types_list)
 
     # Look for unsupported ops in op_type section
     op_type_configs = quantsim_config[ConfigDictKeys.OP_TYPE]
     for op in op_type_configs.keys():
-        if op not in known_op_types:
+        if op not in valid_op_types:
             error_msg = (
                 f"Unsupported op type {op!r} in quantsim config op_type section.\n"
                 "Op type names are case-sensitive and must match AIMET backend or ONNX op names.\n"
-                f"Supported op_type keys ({len(known_op_types_list)} total):{known_op_types_msg}"
+                f"Supported op_type keys ({len(valid_op_types_list)} total):{valid_op_types_msg}"
             )
             logger.error(error_msg)
             raise AssertionError(error_msg)

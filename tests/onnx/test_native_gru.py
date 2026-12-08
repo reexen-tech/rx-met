@@ -37,18 +37,18 @@ class NativeOnnxGruTest(unittest.TestCase):
     def sim(self, model, feed):
         self.index += 1
         return pipeline.create_onnx_ptq_sim(model, feed,
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"),
+            config_file=None,
             providers=PROVIDERS, work_dir=self.path / str(self.index))
 
     def calibrate(self, sim, feed):
-        apply_onnx_mixed_precision_bitwidth(sim, str(CONFIG / "quick_start_full_quant.json"), verbose=False)
+        apply_onnx_mixed_precision_bitwidth(sim, str(CONFIG / "node_override_config.json"), verbose=False)
         sim.compute_encodings([feed, {name: value * 1.5 for name, value in feed.items()}])
         apply_power_of_2_workflow(sim, verbose=False)
 
     def test_affine_calibration_exports_and_restores_without_po2(self):
         model, feed = graph()
         sim = self.sim(model, feed)
-        apply_onnx_mixed_precision_bitwidth(sim, str(CONFIG / "quick_start_full_quant.json"), verbose=False)
+        apply_onnx_mixed_precision_bitwidth(sim, str(CONFIG / "node_override_config.json"), verbose=False)
         sim.compute_encodings([feed, {name: value * 1.5 for name, value in feed.items()}])
         expected = sim.session.run(None, feed)
         artifacts = pipeline.export_onnx_json(sim, model, self.path / "affine", "gru")
@@ -56,14 +56,14 @@ class NativeOnnxGruTest(unittest.TestCase):
         scales = payload["param_encodings"]["custom_W"]["scale"]
         self.assertTrue(any(not float(np.log2(scale)).is_integer() for scale in scales))
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, expected,
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
 
     def test_cpu_provider_requires_cpu_wheel(self):
         model, feed = graph()
         with self.assertRaisesRegex(RuntimeError, "CPU QuantGRU wheel"):
             pipeline.create_onnx_ptq_sim(
                 model, feed,
-                config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"),
+                config_file=str(CONFIG / "base_config.json"),
                 providers=("CPUExecutionProvider",), work_dir=self.path / "cpu",
             )
 
@@ -98,7 +98,7 @@ class NativeOnnxGruTest(unittest.TestCase):
         saved = onnx.load(str(artifacts["onnx"]))
         self.assertEqual(list(saved.graph.node), list(model.graph.node))
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, actual,
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
 
         def legacy_records(value):
             if isinstance(value, dict):
@@ -107,7 +107,9 @@ class NativeOnnxGruTest(unittest.TestCase):
                 return [legacy_records(child) for child in value]
             return value
 
-        raw = json.loads(artifacts["aimet_encodings"].read_text())
+        raw_path = self.path / "direct-aimet-api.encodings"
+        sim._export_encodings(str(raw_path))
+        raw = json.loads(raw_path.read_text())
         raw["native_recurrent_encodings"] = legacy_records(raw["native_recurrent_encodings"])
         for layer in raw["native_recurrent_encodings"]["activation_encodings"].values():
             for kind in ("input", "output"):
@@ -187,7 +189,7 @@ class NativeOnnxGruTest(unittest.TestCase):
             helper.make_tensor_value_info("negated", TensorProto.FLOAT, [4, 2, 2, 2]),
         ])
         sim = self.sim(model, feed)
-        apply_onnx_mixed_precision_bitwidth(sim, str(CONFIG / "quick_start_full_quant.json"), verbose=False)
+        apply_onnx_mixed_precision_bitwidth(sim, str(CONFIG / "node_override_config.json"), verbose=False)
         ops = sim.connected_graph.get_all_ops()
         selected = input_quantizer(sim, ops["fc"], 0)
         full = input_quantizer(sim, ops["full_sequence"], 0)
@@ -206,10 +208,10 @@ class NativeOnnxGruTest(unittest.TestCase):
         actual = sim.session.run(None, feed)
         artifacts = pipeline.export_onnx_json(sim, model, self.path / "selected", "gru")
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, actual,
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
         artifacts = pipeline.export_onnx_json(sim, model, self.path / "consumer", "model")
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, sim.session.run(None, feed),
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
 
     def test_batch_first_layout_and_optional_initial_state(self):
         model, feed = graph(layout=1, initial_state=False)
@@ -238,7 +240,7 @@ class NativeOnnxGruTest(unittest.TestCase):
         self.assertFalse(payload["activation_encodings"])
         self.assertFalse(payload["param_encodings"])
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, expected,
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
 
     def test_explicit_native_bitwidth_and_granularity_are_used(self):
         model, feed = graph()
@@ -260,7 +262,7 @@ class NativeOnnxGruTest(unittest.TestCase):
         self.assertTrue(all(scales[index] == scales[index + 1] for index in range(0, 12, 2)))
         artifacts = pipeline.export_onnx_json(sim, model, self.path / "precision", "gru")
         pipeline.verify_onnx_ptq_artifacts(artifacts, feed, sim.session.run(None, feed),
-            config_file=str(CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"), providers=PROVIDERS)
+            config_file=str(CONFIG / "base_config.json"), providers=PROVIDERS)
 
     def test_failure_restores_native_calibration_flags(self):
         model, feed = graph()

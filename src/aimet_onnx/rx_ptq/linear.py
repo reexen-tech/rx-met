@@ -5,12 +5,46 @@ from __future__ import annotations
 import copy
 import json
 import math
+from collections import defaultdict
 
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 
 _METADATA_KEY = 'rx_met.linear_normalization'
+
+
+def validate_shared_gemm_parameters(model: onnx.ModelProto) -> None:
+    """Reject shared constants whose Gemm coefficients need deployment handling."""
+    constants = {tensor.name for tensor in model.graph.initializer}
+    uses = defaultdict(list)
+    for node_index, node in enumerate(model.graph.node):
+        if node.op_type == 'Constant' and node.domain in ('', 'ai.onnx'):
+            constants.update(name for name in node.output if name)
+        for index, name in enumerate(node.input):
+            if name:
+                uses[name].append(f'{node.name or node.op_type}[{node_index}].input[{index}]')
+    for index, value in enumerate(model.graph.output):
+        uses[value.name].append(f'graph.output[{index}]')
+
+    for node_index, node in enumerate(model.graph.node):
+        if node.op_type != 'Gemm' or node.domain not in ('', 'ai.onnx'):
+            continue
+        attributes = {attr.name: helper.get_attribute_value(attr) for attr in node.attribute}
+        for coefficient, indices in (('alpha', (0, 1)), ('beta', (2,))):
+            value = attributes.get(coefficient, 1.)
+            if value == 1:
+                continue
+            for index in indices:
+                if index >= len(node.input):
+                    continue
+                name = node.input[index]
+                if name in constants and len(uses[name]) > 1:
+                    raise ValueError(
+                        f'Shared Gemm parameter {name!r}: {coefficient}={value:g} on '
+                        f'{node.name or node.op_type}[{node_index}] is not supported by RX ONNX PTQ '
+                        f'or compiler export; uses: {", ".join(uses[name])}. '
+                        'Automatic shared-parameter coefficient handling is not implemented.')
 
 
 def linear_groups(model: onnx.ModelProto) -> dict[str, dict]:

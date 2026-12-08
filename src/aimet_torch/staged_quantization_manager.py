@@ -7,6 +7,8 @@ import os
 from typing import Dict, List, Any, Optional
 from pathlib import Path
 
+from aimet_common.rx_config import resolve_config_alias
+from aimet_common.utils import deprecated
 
 class StagedQuantizationManager:
     """
@@ -76,16 +78,20 @@ class StagedQuantizationManager:
             raise ValueError(f"无效的阶段 ID: {stage_id}，有效范围: 1-{len(self.stages)}")
         return self.stages[stage_id - 1]
     
-    def get_stage_bitwidth_config_file(self, stage_id: int) -> Optional[str]:
-        """获取指定阶段的位宽配置文件路径"""
+    def get_stage_node_override_config_file(self, stage_id: int) -> Optional[str]:
+        """获取指定阶段的 JSON2 节点覆盖配置路径。"""
         stage_config = self.get_stage_config(stage_id)
-        bitwidth_config = stage_config.get('bitwidth_config_file')
-        if bitwidth_config:
-            # 如果是相对路径，基于配置文件目录解析
-            if not os.path.isabs(bitwidth_config):
-                config_dir = os.path.dirname(self.config_file)
-                bitwidth_config = os.path.join(config_dir, bitwidth_config)
-        return bitwidth_config
+        overrides = resolve_config_alias(
+            stage_config.get("node_override_config_file"), stage_config.get("bitwidth_config_file"),
+            "node_override_config_file", "bitwidth_config_file",
+        )
+        if overrides and not os.path.isabs(overrides):
+            overrides = os.path.join(os.path.dirname(self.config_file), overrides)
+        return overrides
+
+    @deprecated("Use get_stage_node_override_config_file instead.")
+    def get_stage_bitwidth_config_file(self, stage_id: int) -> Optional[str]:
+        return self.get_stage_node_override_config_file(stage_id)
     
     def get_stage_encodings_file(self, stage_id: int) -> str:
         """获取指定阶段的编码文件路径"""
@@ -129,25 +135,30 @@ class StagedQuantizationManager:
         self,
         sim_model,
         stage_id: int,
-        apply_bitwidth: bool = True
+        apply_node_overrides: Optional[bool] = None,
+        *,
+        apply_bitwidth: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         准备指定阶段的量化
         
-        1. 应用位宽配置（如果有）
+        1. 应用 JSON2 节点覆盖（如果有）
         2. 加载之前阶段的量化参数
         
         Args:
             sim_model: AIMET QuantizationSimModel.model
             stage_id: 阶段 ID（从 1 开始）
-            apply_bitwidth: 是否应用位宽配置
+            apply_node_overrides: 是否应用节点覆盖，省略时应用
         
         Returns:
             准备结果统计
         """
-        from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
+        from aimet_torch.utils_rx import apply_node_override_config
         from aimet_torch.staged_quantization_utils import load_quantizer_encodings
         
+        apply_node_overrides = resolve_config_alias(
+            apply_node_overrides, apply_bitwidth, "apply_node_overrides", "apply_bitwidth"
+        )
         stage_config = self.get_stage_config(stage_id)
         stage_name = stage_config.get('name', f'Stage {stage_id}')
         
@@ -164,17 +175,13 @@ class StagedQuantizationManager:
             'total_loaded': 0
         }
         
-        # 1. 应用位宽配置
-        if apply_bitwidth:
-            bitwidth_config_file = self.get_stage_bitwidth_config_file(stage_id)
-            if bitwidth_config_file:
+        # 1. 应用节点覆盖
+        if apply_node_overrides is None or apply_node_overrides:
+            node_override_config_file = self.get_stage_node_override_config_file(stage_id)
+            if node_override_config_file:
                 if self.verbose:
-                    print(f"\n📝 应用位宽配置: {bitwidth_config_file}")
-                stats = apply_mixed_precision_bitwidth(
-                    sim_model,
-                    config_file=bitwidth_config_file,
-                    verbose=self.verbose
-                )
+                    print(f"\n📝 应用节点覆盖配置: {node_override_config_file}")
+                stats = apply_node_override_config(sim_model, node_override_config_file, verbose=self.verbose)
                 results['bitwidth_applied'] = True
                 results['bitwidth_stats'] = stats
         
@@ -279,7 +286,7 @@ class StagedQuantizationManager:
         print(f"📊 阶段 {stage_id} 摘要: {stage_name}")
         print(f"{'='*80}")
         print(f"本阶段量化的层类型: {', '.join(quantize_types) if quantize_types else '所有'}")
-        print(f"位宽配置文件: {self.get_stage_bitwidth_config_file(stage_id) or '无'}")
+        print(f"节点覆盖配置: {self.get_stage_node_override_config_file(stage_id) or '无'}")
         print(f"加载之前阶段: {self.get_stages_to_load(stage_id)}")
         print(f"编码保存路径: {self.get_stage_encodings_file(stage_id)}")
         print(f"{'='*80}\n")

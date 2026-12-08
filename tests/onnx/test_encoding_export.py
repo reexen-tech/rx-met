@@ -122,7 +122,7 @@ class TorchEncodingMetadataTest(unittest.TestCase):
 class ExportEntryPointTest(unittest.TestCase):
     def test_old_onnx_entry_preserves_its_dictionary(self):
         expected = {'onnx': Path('model.onnx'), 'encodings': Path('model.json'),
-                    'aimet_encodings': Path('model.aimet.encodings'), 'coverage': {'mapped_quantizers': 3}}
+                    'coverage': {'mapped_quantizers': 3}}
         sim, model = object(), object()
         with patch.object(pipeline, 'export_onnx_json', return_value=expected) as export:
             result = pipeline.export_onnx_compiler_artifacts(sim, model, 'output', 'model')
@@ -154,7 +154,7 @@ class ExportEntryPointTest(unittest.TestCase):
             config.write_text(json.dumps({
                 'defaults': {'ops': {'is_output_quantized': 'True', 'is_symmetric': 'True'},
                              'params': {'is_quantized': 'True', 'is_symmetric': 'True'},
-                             'per_channel_quantization': 'True', 'strict_symmetric': 'False'},
+                             'per_channel_quantization': 'True'},
                 'params': {}, 'op_type': {}, 'supergroups': [], 'model_input': {}, 'model_output': {}}))
             model = graph()
             feed = {'x': np.array([[-1.0, 2.0]], dtype=np.float32)}
@@ -164,14 +164,12 @@ class ExportEntryPointTest(unittest.TestCase):
             pipeline.apply_power_of_2_workflow(sim, align_bias_scale=False)
             result = pipeline.export_onnx_json(sim, model, path / 'export', 'model')
             self.assertTrue(all(isinstance(result[key], Path) and result[key].is_file()
-                                for key in ('onnx', 'encodings', 'aimet_encodings')))
+                                for key in ('onnx', 'encodings')))
             self.assertEqual(result['encodings'], result['onnx'].with_suffix('.json'))
-            self.assertEqual(result['aimet_encodings'], result['onnx'].with_suffix('.aimet.encodings'))
+            self.assertEqual({file.name for file in result['onnx'].parent.iterdir()},
+                             {'model.onnx', 'model.json'})
             encoded = json.loads(result['encodings'].read_text())
-            raw = json.loads(result['aimet_encodings'].read_text())
             self.assertEqual(encoded['schema_version'], 4)
-            self.assertNotIn('schema_version', raw)
-            self.assertEqual(raw, json.loads(result['onnx'].with_suffix('.encodings').read_text()))
             self.assertEqual(set(encoded['param_encodings']['w']['zero_point']), {0})
             self.assertEqual(encoded['param_encodings']['w']['dtype'], 'INT8')
             self.assertEqual(encoded['param_encodings']['w']['enc_type'], 'PER_CHANNEL')
@@ -186,7 +184,7 @@ class ExportEntryPointTest(unittest.TestCase):
             config.write_text(json.dumps({
                 'defaults': {'ops': {'is_output_quantized': 'True', 'is_symmetric': 'True'},
                              'params': {'is_quantized': 'True', 'is_symmetric': 'True'},
-                             'per_channel_quantization': 'True', 'strict_symmetric': 'False'},
+                             'per_channel_quantization': 'True'},
                 'params': {}, 'op_type': {}, 'supergroups': [], 'model_input': {}, 'model_output': {}}))
             model = graph()
             feed = {'x': np.array([[-1.3, 2.1]], dtype=np.float32)}

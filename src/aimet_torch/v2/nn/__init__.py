@@ -54,15 +54,17 @@ except ImportError:
 @contextlib.contextmanager
 def compute_encodings(model: torch.nn.Module):
     """
-    Compute encodings of all quantized modules in the model
+    Compute encodings of all quantized modules with evaluation-only rounding paused.
 
     .. warning::
         Encodings of the quantizers loaded with :ref:`QuantizationSimModel.load_encodings`
         with ``allow_overwrite=False`` will be kept unchanged.
     """
     from aimet_torch.native_recurrent import calibrate_native_recurrent
+    from aimet_torch.rx_rules import calibration
 
     with (
+        calibration(),
         calibrate_native_recurrent(model),
         _register_zero3_forward_hooks(model, use_dummy_params=False),
         contextlib.ExitStack() as stack,

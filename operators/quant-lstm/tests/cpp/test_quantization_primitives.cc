@@ -334,6 +334,19 @@ int main() {
         require(inside_tolerance.range_is_near_power_of_two &&
                     !outside_tolerance.range_is_near_power_of_two,
                 "POT2 strict 2% boundary neighborhood");
+        const auto controlled = q::calibrateMinMax(-0.509F, 0.509F, signed_symmetric_8);
+        const auto strict = q::convertScaleToPot2CoverRange(controlled, signed_symmetric_8, 0.0);
+        const auto tolerant = q::convertScaleToPot2CoverRange(controlled, signed_symmetric_8, 0.02);
+        const auto po2_rounded = q::convertScaleToPot2(
+            controlled, signed_symmetric_8, q::Pot2ScaleMethod::Round, 0.0);
+        require(strict.param.scale == 1.0F / 128 && tolerant.param.scale == 1.0F / 256 &&
+                    po2_rounded.param.scale == tolerant.param.scale,
+                "explicit Po2 policy must change real scale");
+        for (double invalid : {-0.1, std::numeric_limits<double>::infinity(),
+                               std::numeric_limits<double>::quiet_NaN()}) {
+            requireThrows([&] { static_cast<void>(q::convertScaleToPot2CoverRange(
+                              controlled, signed_symmetric_8, invalid)); }, "invalid tolerance");
+        }
         auto exponent_overflow = fallback;
         exponent_overflow.param.scale = std::numeric_limits<float>::denorm_min();
         exponent_overflow.diagnostics.adjusted_min = 0.0F;

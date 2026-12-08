@@ -1,0 +1,313 @@
+{
+  "description": "标准整数 PTQ 的基础配置，包含全局默认值、算子类型规则以及 GRU 和 LSTM 的原生量化设置。",
+  "defaults": {
+    "comment": "全局默认值、算子类型规则和节点例外按字段依次覆盖。null 表示继承前一级规则。",
+    "activations": {
+      "comment": "输入和输出独立控制。未整数量化的浮点端口按指定格式舍入，再转回原数据类型参与评估。",
+      "is_input_quantized": null,
+      "is_output_quantized": true,
+      "input_bitwidth": 8,
+      "output_bitwidth": 8,
+      "input_signed": true,
+      "output_signed": true,
+      "input_symmetric": true,
+      "output_symmetric": true,
+      "input_per_channel_quantization": false,
+      "output_per_channel_quantization": false,
+      "input_channel_axis": -1,
+      "output_channel_axis": -1,
+      "unquantized_input_dtype": "float32",
+      "unquantized_output_dtype": "float32"
+    },
+    "params": {
+      "weight": {
+        "is_quantized": true,
+        "bitwidth": 8,
+        "signed": true,
+        "is_symmetric": true,
+        "per_channel_quantization": true
+      },
+      "bias": {
+        "comment": "已启用且具备输入和权重 scale 的普通 bias 在标准流程中对齐到累加器网格，默认使用 INT32。",
+        "is_quantized": true,
+        "bitwidth": 8,
+        "signed": true,
+        "is_symmetric": true,
+        "per_channel_quantization": true
+      }
+    }
+  },
+  "op_type": {
+    "Add": {
+      "comment": "输入位宽、符号、逐通道开关和通道轴可以按端口写成列表，null 保留该端口的继承值。普通激活逐通道用于模拟评估。",
+      "is_input_quantized": null,
+      "is_output_quantized": null,
+      "input_bitwidth": null,
+      "output_bitwidth": null,
+      "input_signed": null,
+      "output_signed": null,
+      "input_symmetric": null,
+      "output_symmetric": null,
+      "input_per_channel_quantization": null,
+      "output_per_channel_quantization": null,
+      "input_channel_axis": null,
+      "output_channel_axis": null,
+      "unquantized_input_dtype": null,
+      "unquantized_output_dtype": null
+    },
+    "Conv": {
+      "is_input_quantized": null,
+      "is_output_quantized": null,
+      "input_bitwidth": null,
+      "output_bitwidth": null,
+      "input_signed": null,
+      "output_signed": null,
+      "input_symmetric": null,
+      "output_symmetric": null,
+      "input_per_channel_quantization": null,
+      "output_per_channel_quantization": null,
+      "input_channel_axis": null,
+      "output_channel_axis": null,
+      "unquantized_input_dtype": null,
+      "unquantized_output_dtype": null,
+      "params": {
+        "weight": {
+          "is_quantized": null,
+          "bitwidth": null,
+          "signed": null,
+          "is_symmetric": null,
+          "per_channel_quantization": null
+        },
+        "bias": {
+          "is_quantized": null,
+          "bitwidth": null,
+          "signed": null,
+          "is_symmetric": null,
+          "per_channel_quantization": null
+        }
+      }
+    },
+    "BatchNormalization": {
+      "comment": "这两个角色用于仍保留独立统计量网格的 ONNX BatchNormalization。null 继承同角色的全局设置，缺省时由前端决定。",
+      "params": {
+        "running_mean": {
+          "is_quantized": null,
+          "bitwidth": null,
+          "signed": null,
+          "is_symmetric": null,
+          "per_channel_quantization": null
+        },
+        "running_var": {
+          "is_quantized": null,
+          "bitwidth": null,
+          "signed": null,
+          "is_symmetric": null,
+          "per_channel_quantization": null
+        }
+      }
+    }
+  },
+  "GRU_config": {
+    "comment": "应用于所有 GRU 实例。quantization_config 设置整层启停和缩放策略，operator_config 设置各量化点。",
+    "quantization_config": {
+      "use_quantization": true,
+      "scale_mode": "affine",
+      "po2_method": "cover_range",
+      "po2_tolerance": 0.02
+    },
+    "operator_config": {
+      "input": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      },
+      "output": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      },
+      "weight_ih": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false,
+        "quantization_granularity": "PER_CHANNEL"
+      },
+      "weight_hh": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false,
+        "quantization_granularity": "PER_CHANNEL"
+      },
+      "bias_ih": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false,
+        "quantization_granularity": "PER_CHANNEL"
+      },
+      "bias_hh": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false,
+        "quantization_granularity": "PER_CHANNEL"
+      },
+      "weight_ih_linear": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      },
+      "weight_hh_linear": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      },
+      "update_gate_input": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      },
+      "update_gate_output": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": true
+      },
+      "reset_gate_input": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      },
+      "reset_gate_output": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": true
+      },
+      "new_gate_input": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      },
+      "new_gate_output": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      },
+      "mul_reset_hidden": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      },
+      "mul_old_contribution": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      },
+      "mul_new_contribution": {
+        "bitwidth": 8,
+        "is_symmetric": true,
+        "is_unsigned": false
+      }
+    }
+  },
+  "LSTM_config": {
+    "comment": "应用于所有 LSTM 实例。cell_state 是原生内部状态，可在 operator_config 中单独设置位宽。",
+    "quantization_config": {
+      "use_quantization": true,
+      "scale_mode": "affine",
+      "po2_method": "cover_range",
+      "po2_tolerance": 0.02
+    },
+    "operator_config": {
+      "input": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      },
+      "output": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      },
+      "cell_state": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      },
+      "weight_ih": {
+        "bitwidth": 8,
+        "granularity": "per_channel"
+      },
+      "weight_hh": {
+        "bitwidth": 8,
+        "granularity": "per_channel"
+      },
+      "bias_ih": {
+        "bitwidth": 8,
+        "granularity": "per_channel"
+      },
+      "bias_hh": {
+        "bitwidth": 8,
+        "granularity": "per_channel"
+      },
+      "weight_ih_linear": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      },
+      "weight_hh_linear": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      },
+      "input_gate_input": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      },
+      "forget_gate_input": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      },
+      "cell_gate_input": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      },
+      "output_gate_input": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      },
+      "input_gate_output": {
+        "bitwidth": 8,
+        "is_unsigned": true,
+        "is_symmetric": true
+      },
+      "forget_gate_output": {
+        "bitwidth": 8,
+        "is_unsigned": true,
+        "is_symmetric": true
+      },
+      "cell_gate_output": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      },
+      "output_gate_output": {
+        "bitwidth": 8,
+        "is_unsigned": true,
+        "is_symmetric": true
+      },
+      "cell_tanh_output": {
+        "bitwidth": 8,
+        "is_unsigned": false,
+        "is_symmetric": true
+      }
+    }
+  },
+  "supergroups": [
+    {
+      "comment": "按图连线依次填写算子类型。命中后关闭组内相连端口的量化点，组边界按各端口规则处理。null 表示未设置模式。",
+      "op_list": null
+    }
+  ]
+}

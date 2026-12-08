@@ -12,8 +12,9 @@ GNU coreutils、GNU findutils、`flock` 和加载归档时使用的 `gzip`，宿
 下载 runtime 时还需 `curl`。远程 Docker context 不支持安装器所需的本机路径挂载。
 宿主 Python 需能导入 `packaging`，可复用 pip 内置副本；Python 3.10 的 TOML 解析还会使用
 pip 内置的 `tomli`。
-产品 `VERSION` 与公共环境版本独立；环境定义、版本及兼容镜像复用规则以
-[公共环境](Shared_environment.md#版本与复用)为准。
+只升级软件包时，更新仓库根目录的 `VERSION` 和 `CHANGELOG.md` 即可。发布脚本读取 `VERSION`
+构建软件包，继续使用 `docker/variants.json` 中 `environment_version` 指定的公共环境。
+环境定义、版本及兼容镜像复用规则见[公共环境](Shared_environment.md#版本与复用)。
 
 ## 日常发布
 
@@ -28,6 +29,9 @@ pip 内置的 `tomli`。
 环境构建、runtime 导出及 Docker bake 默认组遵循相同规则。可同时指定 CPU/CUDA，
 例如 `./scripts/release/build.sh cu126 cpu`。
 
+单独调用 Docker Bake 构建 wheel 时，从仓库根目录传入软件版本，例如
+`VERSION=$(cat VERSION) docker buildx bake -f docker/docker-bake.hcl cu126`。
+
 CPU 变体支持校准与 PTQ，不需要 NVIDIA Driver 或 Container Toolkit。
 发布 CPU 时使用以下流程替代上面的 CUDA 构建：
 
@@ -39,7 +43,8 @@ CPU 变体支持校准与 PTQ，不需要 NVIDIA Driver 或 Container Toolkit。
 
 CPU 的三个项目 wheel 使用 `+cpu` 版本后缀；构建原生库时设置
 `RX_MET_ENABLE_CUDA=0`，算子扩展不链接 CUDA。KWS CPU 验证加载现成浮点检查点并
-指定 `--ptq-only`，两个示例的固定输入及制品对照见 [示例说明](../examples/README.md)。
+指定 `--ptq-only`。检查点用法见[示例说明](../examples/README.md#从浮点检查点运行-ptq)。
+使用同一组输入比较两种设备的结果见[CPU 与 GPU 制品对照](../scripts/README.md#cpu-与-gpu-制品对照)。
 Torch 版本更新时须重新编译这三个 wheel，不能沿用旧版本环境下的原生扩展。
 
 新构建机器可在构建命令中指定已归档的环境目录，替代上面的本地环境构建命令。

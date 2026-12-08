@@ -1,0 +1,29 @@
+{
+  "description": "节点级量化配置，用于按节点设置混合精度和量化开关。省略的属性继承基础规则。",
+  "comment": "使用准备后的 Torch 模块名或 ONNX 节点名。精确名优先，通配规则按文件顺序取首条有效匹配。",
+  "layer_name_config": {
+    "convs.0.conv": {
+      "output_bitwidth": 16
+    },
+    "convs.0.act": {
+      "comment": "对应 convs.0.conv 到 ReLU 的同一连接。input_bitwidth 只设置输入位宽，启停沿用输入规则。",
+      "input_bitwidth": 16
+    },
+    "grus.0": {
+      "comment": "覆盖这个 GRU 实例的输出量化位宽。",
+      "operator_config": {
+        "output": {
+          "bitwidth": 16
+        }
+      }
+    },
+    "lstms.0": {
+      "comment": "覆盖这个 LSTM 实例的 cell_state 位宽。",
+      "operator_config": {
+        "cell_state": {
+          "bitwidth": 16
+        }
+      }
+    }
+  }
+}

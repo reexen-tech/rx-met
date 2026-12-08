@@ -95,14 +95,21 @@ class PtqEvaluationTest(unittest.TestCase):
         np.save(val / 'val_0000.npy', self.fixture.feed['x'] + .2)
         np.save(val / 'val_0001.npy', self.fixture.feed['x'] + .3)
         np.save(val / 'val_0002.npy', self.fixture.feed['x'] + .4)
+        stages = {}
         result = pipeline.run_onnx_ptq(model_path=model_path, calibration_dir=calib,
             output_dir=self.path / 'pipeline', filename_prefix='model',
             config_file=str(self.fixture.config), bitwidth_config_file='', quant_scheme='tf',
-            validation_dir=val, validation_labels=[0, 0, 0])
+            validation_dir=val, validation_labels=[0, 0, 0],
+            on_evaluation=lambda stage, batches: stages.update({stage: batches}))
+        expected, _ = evaluate_onnx_dataset(model_path,
+            [{'x': self.fixture.feed['x'] + offset} for offset in (.2, .3, .4)])
+        for actual_batch, expected_batch in zip(stages['fp32'], expected):
+            np.testing.assert_array_equal(actual_batch[0], expected_batch[0])
         metadata = json.loads(result['metadata'].read_text())
         self.assertEqual(metadata['calibration_count'], 2)
         self.assertEqual(metadata['evaluation_source'], 'validation')
         for stage in ['fp32', 'ptq', 'po2']:
+            self.assertEqual(len(stages[stage]), 3)
             self.assertEqual(metadata['evaluation'][stage]['feed_count'], 3)
             self.assertEqual(metadata['evaluation'][stage]['sample_count'], 3)
             self.assertIn('top1_accuracy', metadata['evaluation'][stage])
@@ -118,19 +125,21 @@ class PtqEvaluationTest(unittest.TestCase):
             default_output_bw=8, default_param_bw=8)
 
     def test_default_precision_matches_across_torch_and_onnx(self):
-        from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
+        baseline = json.loads(self.fixture.config.read_text())
         for defaults, weight_bits, activation_bits in [
             ({'weight': 16, 'output': 16}, 16, 16), ({'output': 16}, 8, 16),
             ({'weight': 16}, 16, 8),
         ]:
             with self.subTest(defaults=defaults):
-                config = {'default_bitwidth': defaults}
+                config = json.loads(json.dumps(baseline))
+                if 'weight' in defaults:
+                    config['defaults']['params']['weight']['bitwidth'] = defaults['weight']
+                if 'output' in defaults:
+                    bits = defaults['output']
+                    config['defaults']['activations'].update(input_bitwidth=bits, output_bitwidth=bits)
+                self.fixture.config.write_text(json.dumps(config))
                 sim, _ = self.fixture.sim()
-                self.fixture.apply_config(sim, config)
                 torch_sim = self.torch_sim()
-                config_path = self.path / 'default.json'
-                config_path.write_text(json.dumps(config))
-                apply_mixed_precision_bitwidth(torch_sim.model, str(config_path), verbose=False)
                 layer = torch_sim.model.get_submodule('0')
                 for quantizer in [sim.qc_quantize_op_dict['w'], layer.param_quantizers['weight']]:
                     self.assertEqual(quantizer.bitwidth, weight_bits)
@@ -139,13 +148,11 @@ class PtqEvaluationTest(unittest.TestCase):
                     self.assertEqual(quantizer.bitwidth, activation_bits)
 
     def test_torch_defaults_do_not_create_explicitly_disabled_inputs(self):
-        from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
+        config = json.loads(self.fixture.config.read_text())
+        config['defaults']['activations'].update(is_input_quantized='False', output_bitwidth=16)
+        self.fixture.config.write_text(json.dumps(config))
         sim = self.torch_sim()
         layer = sim.model.get_submodule('0')
-        layer.input_quantizers[0] = None
-        config = self.path / 'default.json'
-        config.write_text(json.dumps({'default_bitwidth': {'output': 16}}))
-        apply_mixed_precision_bitwidth(sim.model, str(config), verbose=False)
         self.assertIsNone(layer.input_quantizers[0])
         self.assertEqual(layer.output_quantizers[0].bitwidth, 16)
 

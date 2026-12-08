@@ -7,15 +7,25 @@ QuantGRU 和 QuantLSTM 自行完成内部量化，AIMET 管理模型其余部分
 | 当前任务 | 阅读入口 |
 | --- | --- |
 | 在已安装的 rx-met 中接入自己的模型 | [PyTorch 模型量化](PyTorch_quantization.md)，循环层要求见下文 |
-| 运行 KWS 或比较 CPU/GPU PTQ | [运行示例](../examples/README.md) |
+| 运行 KWS | [运行示例](../examples/README.md) |
+| 比较两种设备的 PTQ 结果 | [CPU 与 GPU 制品对照](../scripts/README.md#cpu-与-gpu-制品对照) |
 | 单独使用或从源码构建循环算子 | [QuantGRU](../operators/quant-gru/README.md)、[QuantLSTM](../operators/quant-lstm/README.md) |
 | 修改 rx-met 与算子的集成实现 | 本文的框架接入点、实现归属和验证章节 |
 
 ## 使用与配置
 
 通过应用包安装的用户已经具备对应的算子 wheel，无需为整模型量化再次独立编译。
-PyTorch 模型中的循环层需要显式替换：`prepare_model()` 保留已有 QuantGRU /
-QuantLSTM，不自动转换任意 `nn.GRU` / `nn.LSTM`。
+通过 PyTorch 路径量化 GRU/LSTM 并导出 RX-MET 编译器编码时，需要将模型中的
+`torch.nn.GRU` / `torch.nn.LSTM` 显式替换为 `QuantGRU` / `QuantLSTM`。
+`prepare_model()` 保留已有的原生循环层，不自动完成这项替换。
+
+AIMET 对普通 GRU/LSTM 的默认包装在整个循环算子调用前后，对输入、初始状态、参数、
+输出和最终状态执行量化与反量化（QDQ）。QuantGRU / QuantLSTM 进一步在循环计算中
+校准和量化每个时间步的门控、中间结果及状态更新，并导出相应的 `internal_ops` 编码。
+这些内部量化点默认采用算子自身配置，可通过 `GRU_config` / `LSTM_config` 覆盖，
+用于模拟循环过程中的量化误差。
+RX-MET 编译器导出校验要求已量化的标准 GRU/LSTM 节点具有原生打包编码，只有普通
+输入、输出和参数编码时会报错。因此，这条部署路径需要使用对应的原生循环算子。
 
 | 约束 | QuantGRU / QuantLSTM |
 | --- | --- |
@@ -31,8 +41,9 @@ GRU 时，可在创建 QuantSim 前改用 `bias=True` 并将两个 bias 参数�
 这仍会引入 bias 量化点，需重新校准并验证量化结果。
 
 普通 CPU 前向无需额外关闭梯度；推荐 `torch.no_grad()` 或
-`torch.inference_mode()` 减少推理开销。已有 ONNX 的原生循环层 PTQ 另有输入限制，
-见 [ONNX GRU/LSTM 适配](ONNX_PTQ_COMPILER.md#gru--lstm-原生适配)。
+`torch.inference_mode()` 减少推理开销。已有 ONNX 模型可直接进入 ONNX PTQ，
+工具会自动识别受支持的标准 GRU/LSTM 节点并调用原生适配器。支持范围及输入限制见
+[ONNX GRU/LSTM 适配](ONNX_PTQ_COMPILER.md#gru--lstm-原生适配)。
 
 以下片段将已经加载浮点权重的单个 `nn.GRU` / `nn.LSTM` 转为对应原生算子，
 保留权重、方向、bias、布局、设备、参数冻结状态和训练模式。`model.encoder.rnn` 代表模型中实际的
@@ -69,23 +80,29 @@ def replace_recurrent_layer(original):
 model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn)
 ```
 
-替换在模型准备、QuantSim 和 optimizer 创建之前完成。先在浮点模式下用固定输入
+替换在模型准备、QuantSim 和 optimizer 创建之前完成。原生算子独立构造时默认使用
+浮点，`prepare_model()` 不改变其量化开关。先在浮点模式下用固定输入
 检查输出、状态和任务指标，再开始校准；CPU 前向前需切换到 `eval()`。不同实现的浮点累加
 不保证逐位相同。
 
 整模型按以下顺序接入：
 
 1. 创建与原模型形状、方向、bias 和布局一致的 QuantGRU / QuantLSTM，严格加载浮点权重。
-2. 调用 `prepare_model()`，再创建 `QuantizationSimModel`。原生循环层保持叶节点，
-   通用量化器不会重复包裹其输入、输出和参数。
-3. 校准前应用混合精度 JSON。普通层读取 `layer_type_config` 等规则，循环层分别读取
-   `GRU_config` / `LSTM_config`；配置结构与默认值见[量化配置](Quant_config.md)和
-   [示例配置](../examples/config/README.md)。
+2. 调用 `prepare_model()`，再通过 `config_file` 把 JSON1 路径传给 `QuantizationSimModel`。
+   整类普通算子的规则写在 JSON1 的 `op_type`，原生循环层的类型规则写在顶层的
+   `GRU_config`、`LSTM_config`。原生循环层保持叶节点，由各算子管理其输入、输出和参数量化。
+   整数 QuantSim 缺省开启循环层的内部量化，浮点 QuantSim 的初始值沿用现有开关状态。
+3. 有节点例外时，在校准前应用 JSON2 的
+   `layer_name_config`。 [量化配置](Quant_config.md) · [示例配置](../examples/config/README.md)
 4. 使用同一次 `compute_encodings` 前向校准整模型。量化方案和 Percentile 值传入
    原生收集器，已锁定参数跳过收集，异常时恢复校准标志。新建原生循环层默认使用
-   affine 网格。
-5. 如需在校准后统一转换到 Po2，调用 `apply_power_of_2_workflow()`，在冻结参数和 QAT 前完成转换。
+   affine 网格。随后调用 `align_bias_scale(sim.model, bias_bitwidth=32)`，对齐普通层 bias 后评估 PTQ；
+   原生循环层内部 bias 继续使用自身网格和累加域重缩放。
+5. 如需统一转换到 Po2，调用 `apply_power_of_2_workflow(..., align_bias_scale=False)`，
+   再独立对齐普通 bias 并评估，在冻结参数和 QAT 前完成。
    该入口分别处理普通量化器与原生循环层；模型只有循环层时仍执行并验证原生 Po2。
+   `method`、`tolerance` 对两类目标统一生效，并覆盖循环层的初始 Po2 策略。
+   默认 `"cover_range"`、`0.02` 保持不变；可设 `tolerance=0.0` 关闭容差分支。
 6. CPU 路径直接评估和导出；CUDA 路径可冻结量化参数后执行 QAT，沿用已校准网格。
 7. 配套保存主权重和编码，重建模型后比较相同输入的输出及任务指标。
 
@@ -106,7 +123,10 @@ GRU 与 LSTM 的配置接口并不相同。LSTM 使用原生 sparse override，�
 开关筛选和 `allow_overwrite=False` 的锁定语义见
 [量化开关与阶段恢复](../operators/quant-lstm/docs/aimet_integration.md#量化开关与阶段恢复)。
 
-恢复时沿用相同的模型结构、准备方式和配置。只替换 JSON 而继续使用语义不同的旧版
+恢复时沿用相同的模型结构、准备方式和配置。若保存阶段的某个循环层使用浮点，需在
+创建整数 QuantSim 后、加载编码前重新应用该层的禁用配置，或显式设置其
+`use_quantization=False`，包括恢复旧版本保存的浮点阶段。
+只替换 JSON 而继续使用语义不同的旧版
 算子库不能保证等价；源码升级及旧版 LSTM 窄范围编码的迁移条件见
 [LSTM 升级说明](../operators/quant-lstm/docs/installation.md#21-升级已有安装)和
 [编码兼容性](../operators/quant-lstm/docs/aimet_integration.md#编码与-onnx)。
@@ -121,7 +141,7 @@ GRU 与 LSTM 的配置接口并不相同。LSTM 使用原生 sparse override，�
 | `v2/nn/modules/custom.py` | `QuantizedQuantGRU` 透传包装 | `QuantizedQuantLSTM`，关闭通用输入、输出及权重量化器 |
 | `aimet_common/quantsim_config/compute_ops.py` | 跳过 GRU 的通用量化默认值 | 同时跳过 LSTM，防止二次量化 |
 | `utils_rx.py` | `GRU_config`、Po2、统计 | 同一入口分发配置/Po2，算子负责处理；保留独立计数 |
-| `v2/quantsim/quantsim.py` | QuantScheme 映射及 Percentile | TF→MinMax、TF Enhanced→SQNR、Percentile 数值传入原生收集器 |
+| `v2/quantsim/quantsim.py` | 整数 QuantSim 默认启用原生量化，并配置 QuantScheme 和 Percentile | 同样默认启用；TF→MinMax、TF Enhanced→SQNR、Percentile 数值传入原生收集器 |
 | `v2/nn.compute_encodings` | 同次前向收集 GRU 与普通层数据 | 同次收集 LSTM 两个方向，跳过已锁定参数，异常时恢复校准标志 |
 | `staged_quantization_utils.py` | GRU AIMET encodings 加载 | LSTM 参数保存、加载、筛选、锁定；普通层输入编码也保存，保证阶段恢复完整 |
 | `rx_export/export_onnx_json.py` | 标准 GRU 节点、编码回填 | 统一调用原生导出接口；算子负责 h/c、门与双向参数重排 |
@@ -130,12 +150,12 @@ GRU 与 LSTM 的配置接口并不相同。LSTM 使用原生 sparse override，�
 
 ## 实现归属与统一接入
 
-LSTM 修改先在独立 `quant-lstm` 仓库实现，再将源码同步至 `operators/quant-lstm/`。
-专属逻辑集中于 `pytorch/lstm_aimet.py`，不依赖 AIMET：
+rx-met 使用 `operators/quant-lstm/` 中的源码构建 LSTM 算子包。
+框架适配的专属逻辑集中于其 `pytorch/lstm_aimet.py`，不依赖 AIMET：
 
 - `load_bitwidth_config()` 解析 `LSTM_config`，与 GRU 使用同名配置入口。
 - `calibration_context()` 管理收集、完成校准、锁定及异常恢复。
-- `enable_po2()` 负责本算子的 scale 转换与数值审计。
+- `validate_po2()` 预检策略和当前状态；`enable_po2()` 负责本算子的 scale 转换与数值审计。
 - `export_quant_params_to_aimet_format()` / `load_quant_params_from_aimet_format()`
   负责编码，工具包不解析 h/c 状态、内部算子和门顺序。
 - `normalize_quant_lstm_onnx()` 负责节点及参数命名，共享 initializer 安全复制。
@@ -149,7 +169,7 @@ GRU 提供 `calibration_context()`、`enable_po2()` 和 `owns_quantization`，
 原生算子的 `owns_quantization=True` 使通用量化配置跳过这些模块，避免二次量化。
 
 QuantLSTM 的 `load_quant_config()`、`percentile_value`、量化参数锁和安全复制行为
-也在原仓库实现；复制模型保留已生成的参数 JSON 及 Po2 转换所需的校准范围，
+均在 `operators/quant-lstm/` 实现；复制模型保留已生成的参数 JSON 及 Po2 转换所需的校准范围，
 不复制 C++ 校准收集器，正在校准时禁止复制。接口详情见
 [算子集成文档](../operators/quant-lstm/docs/aimet_integration.md)。
 
@@ -171,12 +191,11 @@ QuantLSTM 的 `load_quant_config()`、`percentile_value`、量化参数锁和安
 | bias 编码 scale | 对齐后为 `Sx * Sw` | 根据 bias 自身范围独立计算 `Sb` |
 | bias 量化位宽 | 对齐后默认有符号 32 位，可显式指定并检查范围 | 由算子配置控制的有符号 2–32 位；当前 KWS 示例两种 RNN 均配置为 8 位 |
 | 加入累加器前 | 同一 scale，可直接相加 | 先将 bias 从 `Sb` 重缩放到 `Sacc` |
-| PO2 工作流 | 启用 bias 对齐时执行乘积 scale 和 bias 位宽对齐 | 调用算子自身的 `enable_po2()`，不自动改为 INT32 或乘积 bias scale |
+| 校准后与 Po2 转换后 | 独立调用 bias 对齐，再评估；Po2 本身可省略 | bias 始终重缩放到对应分支累加域；Po2 调用算子自身的 `enable_po2()`，不改为 INT32 或乘积 bias scale |
 
-普通层在统计 PTQ 阶段仍可按配置校准 bias；上表的乘积 scale 指启用
-`align_bias_scale=True` 后的对齐结果，不能泛化为所有阶段始终使用乘积 scale。
-PyTorch 工作流的 `align_bias_scale` 默认关闭，ONNX 工作流默认开启；启用对齐后
-`bias_bitwidth` 默认值为 32，当前 KWS 示例显式开启对齐。
+标准流程在校准后独立调用 `align_bias_scale()`（Torch）或 `align_onnx_bias_scale()`（ONNX），
+默认将普通层 bias 对齐为 INT32、`Sb = Sx * Sw`，之后才评估 PTQ；执行 Po2 后再次对齐。
+低层 Po2 接口保留 `align_bias_scale=True` 的兼容方式，标准流程传入 `False`，由独立 helper 完成对齐。
 PyTorch 的该对齐覆盖 Conv/Linear，ONNX 的对应路径覆盖带 bias 的
 Conv/ConvTranspose/Gemm/MatMul，不覆盖原生 GRU/LSTM 内部 bias。
 
@@ -191,8 +210,11 @@ bias_acc_ih[c] = Rescale(q_bias_ih[c], Sb_ih[c] -> Sacc_ih[c])
 linear_ih = Rescale(acc_ih + bias_acc_ih, Sacc_ih -> Slinear_ih)
 ```
 
-循环分支同样先把 `bias_hh` 转换到 `Sacc_hh`。实际重缩放使用算子定义的
-M+shift 或 Po2 编码。bias 编码位宽、物理存储载体和累加器宽度是不同概念；
+循环分支同样先把 `bias_hh` 转换到 `Sacc_hh`。进入累加器前的重缩放按具体计算路径使用
+尺度比值乘法、M+shift 或 Po2 移位，因此独立 bias scale 不表示 bias 未与相加域对齐。
+CUDA 回归中的等值 bias 网格样例验证了：独立网格经重缩放后，输出和最终状态与乘积网格一致，
+编码导出与重载保留结果。这不表示任意两组网格的量化误差相同。
+bias 编码位宽、物理存储载体和累加器宽度是不同概念；
 用 int32/FP32 容器保存低位宽整数码不会增加其量化精度。独立低位宽 bias
 可能先丢失信息，随后重缩放到更宽的累加域不能恢复这些信息。
 

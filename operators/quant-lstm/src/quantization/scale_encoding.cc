@@ -148,8 +148,15 @@ Pot2Rescale encodePot2Rescale(float source_scale, float destination_scale) {
     return {static_cast<std::int8_t>(shift)};
 }
 
-Pot2ScaleResult convertScaleToPot2CoverRange(const CalibrationResult& calibrated,
-                                             const QuantizationType& type) {
+Pot2ScaleResult convertScaleToPot2(const CalibrationResult& calibrated,
+                                  const QuantizationType& type, Pot2ScaleMethod method,
+                                  double tolerance) {
+    if (method != Pot2ScaleMethod::CoverRange && method != Pot2ScaleMethod::Round) {
+        throw std::invalid_argument("po2_method 枚举值非法");
+    }
+    if (!std::isfinite(tolerance) || tolerance < 0.0) {
+        throw std::invalid_argument("po2_tolerance 必须是有限非负数");
+    }
     calibrated.param.validate(type);
     const double range_minimum = calibrated.diagnostics.adjusted_min;
     const double range_maximum = calibrated.diagnostics.adjusted_max;
@@ -163,11 +170,12 @@ Pot2ScaleResult convertScaleToPot2CoverRange(const CalibrationResult& calibrated
     const double nearest_range_power = std::ldexp(1.0, nearest_range_exponent);
     const double relative_distance =
         std::abs(real_range - nearest_range_power) / nearest_range_power;
-    const bool near_power = relative_distance < kPot2RelativeTolerance;
+    const bool near_power = relative_distance < tolerance;
 
     const double exponent_value = -std::log2(static_cast<double>(calibrated.param.scale));
     const double selected_exponent =
-        near_power ? roundToNearestEven(exponent_value) : std::floor(exponent_value);
+        (method == Pot2ScaleMethod::Round || near_power)
+            ? roundToNearestEven(exponent_value) : std::floor(exponent_value);
     if (!std::isfinite(selected_exponent) ||
         selected_exponent < std::numeric_limits<std::int8_t>::min() ||
         selected_exponent > std::numeric_limits<std::int8_t>::max()) {
@@ -182,6 +190,16 @@ Pot2ScaleResult convertScaleToPot2CoverRange(const CalibrationResult& calibrated
     QuantParam param{standard_scale, zero_point};
     param.validate(type);
     return {param, exponent, near_power};
+}
+
+Pot2ScaleResult convertScaleToPot2CoverRange(const CalibrationResult& calibrated,
+                                             const QuantizationType& type) {
+    return convertScaleToPot2CoverRange(calibrated, type, kPot2RelativeTolerance);
+}
+
+Pot2ScaleResult convertScaleToPot2CoverRange(const CalibrationResult& calibrated,
+                                             const QuantizationType& type, double tolerance) {
+    return convertScaleToPot2(calibrated, type, Pot2ScaleMethod::CoverRange, tolerance);
 }
 
 }  // namespace quant_lstm::quantization

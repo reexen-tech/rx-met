@@ -217,6 +217,18 @@ std::string readString(const Json& value, std::string_view field) {
     return value.get<std::string>();
 }
 
+void applyPo2Policy(const Json& root, LstmOperatorQuantConfig& config) {
+    if (root.contains("po2_method")) {
+        config.po2_method = parsePo2Method(readString(root["po2_method"], "po2_method"));
+    }
+    if (root.contains("po2_tolerance")) {
+        if (!root["po2_tolerance"].is_number()) {
+            throw std::invalid_argument("po2_tolerance 必须是有限非负数");
+        }
+        config.po2_tolerance = root["po2_tolerance"].get<double>();
+    }
+}
+
 void validateOperatorKeys(QuantOperator id, const Json& value) {
     if (isParameterOperator(id)) {
         rejectUnknownKeys(value, {"bitwidth", "granularity", "comment"}, quantOperatorName(id));
@@ -293,9 +305,10 @@ std::string readTextFile(const std::filesystem::path& path) {
 LstmOperatorQuantConfig parseResolvedQuantConfig(std::string_view json_text,
                                                  bool require_canonical) {
     const Json root = parseStrictJson(json_text);
-    rejectUnknownKeys(root, {"schema_version", "scale_mode", "operators"}, "resolved root");
+    rejectUnknownKeys(root, {"schema_version", "scale_mode", "po2_method", "po2_tolerance", "operators"}, "resolved root");
     LstmOperatorQuantConfig result;
     result.schema_version = readSchemaVersion(root);
+    applyPo2Policy(root, result);
     if (!root.contains("scale_mode") || root["scale_mode"].is_null()) {
         throw std::invalid_argument("resolved scale_mode 缺失");
     }
@@ -331,8 +344,9 @@ LstmOperatorQuantConfig resolveQuantConfig(std::string_view default_json,
                                            std::string_view override_json) {
     LstmOperatorQuantConfig result = parseResolvedQuantConfig(default_json, false);
     const Json root = parseStrictJson(override_json);
-    rejectUnknownKeys(root, {"schema_version", "scale_mode", "operators"}, "override root");
+    rejectUnknownKeys(root, {"schema_version", "scale_mode", "po2_method", "po2_tolerance", "operators"}, "override root");
     static_cast<void>(readSchemaVersion(root));
+    applyPo2Policy(root, result);
     if (root.contains("scale_mode")) {
         if (root["scale_mode"].is_null()) {
             throw std::invalid_argument("override scale_mode 不能为 null");
@@ -367,6 +381,8 @@ std::string toCanonicalJson(const LstmOperatorQuantConfig& config) {
     OrderedJson root = OrderedJson::object();
     root["schema_version"] = config.schema_version;
     root["scale_mode"] = scaleModeName(config.scale_mode);
+    root["po2_method"] = po2MethodName(config.po2_method);
+    root["po2_tolerance"] = config.po2_tolerance;
     OrderedJson operators = OrderedJson::object();
     for (std::size_t index = 0; index < kQuantOperatorCount; ++index) {
         const auto id = static_cast<QuantOperator>(index);

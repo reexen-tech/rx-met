@@ -1,33 +1,27 @@
-"""
-RX-MET ONNX PTQ 演示 — 标准用法
+"""对已有静态 ONNX 模型做训练后量化（PTQ），导出配套的 ONNX 和编译器 JSON。
 
-对应 examples/quick_start_kws.py 的 Torch QAT 入口。流程对齐，接口尽量复用：
+将 PTQ 接入自己的项目时，可参照下方示例从 aimet_onnx.rx_ptq 导入各阶段接口。
+用模型自己的前处理准备校准样本。每份 feed 是按 ONNX 输入名组织的 NumPy 数组字典，
+包含一次前向所需的全部输入。用首份 feed 创建 QuantSim，应用混合精度配置后将
+校准 feeds 交给 sim.compute_encodings。校准后对齐 bias，比较浮点和量化输出。
+示例还演示了后端要求 Power-of-2 时如何转换 scale、重新对齐 bias。
+export_onnx_json 导出产物，load_onnx_ptq_artifacts 加载后可继续推理和评估任务精度。
+已有 ONNX 和校准目录的项目也可直接调用 aimet_onnx.rx_ptq.run_onnx_ptq。
 
-    加载 ONNX + 真实校准样本
-        → create_onnx_ptq_sim（JSON 1 + IO quantizer + percentile）
-        → apply_mixed_precision_bitwidth（JSON 2，与 quick_start_kws.py 同一份）
-        → sim.compute_encodings 校准 (PTQ)
-        → 可选：apply_power_of_2_workflow（RX cover_range + Sb=Sx*Sw，算法在 aimet_common）
-        → export_onnx_json（clean ONNX + compiler encodings）
-        → 重建 QuantSim，恢复 encodings，对比保存前的量化输出
+在 KWS 示例的工作目录中自动读取最近一次成功的 GRU ONNX 导出：
 
-ONNX 没有 PyTorch 权重可训，因此没有 QAT 微调；其余步骤与 quick_start_kws.py 对应。
-main() 只编排已有模块，不复制量化规则。
-Power-of-2 按目标后端要求选用，本示例执行该步骤以演示转换和精度比较。
+    python3 examples/quick_start_onnx_ptq.py
 
-运行（先进入 examples/）：
+对指定模型和预处理样本执行量化：
 
-    python quick_start_onnx_ptq.py
+    python3 examples/quick_start_onnx_ptq.py --model /models/model.onnx --calib-dir /data/calib
 
-默认复用最近一次成功的 KWS GRU 导出 ONNX，并自行从 Speech Commands v0.02
-抽取校准、验证样本和计算固定的浮点 MFCC；无需检查点或独立准备脚本。
---rnn-type lstm 选择 LSTM 的默认产物。KWS 示例不需要为本入口改变运行方式。
-使用其他模型时，通过 --model、--calib-dir 提供静态 ONNX 和预处理 NPY/NPZ。
-
-默认模型: ./output/quick_start_kws/gru/<最近成功运行>/exports/att_mh_rnn_kws.onnx
-默认数据: /datasets/speech_commands_v0.02；--data-dir 可覆盖
-默认验证: 自动抽取独立验证样本；显式校准目录则查找同级 val/
-默认输出: 当前运行目录下的 output/onnx_ptq_quick_start
+--model 指定实际模型，--rnn-type lstm 可自动选择 LSTM 导出。
+省略 --calib-dir 时，从 /datasets/speech_commands_v0.02
+计算校准和验证用的 MFCC，适用于 input: float32 [1,49,20] 的语音模型。
+--calib-dir 指定已预处理的样本目录。单输入可用 NPY，多输入可用按输入名保存的 NPZ。
+脚本默认查找校准目录旁的 val/，也可用 --validation-dir 指定验证集。
+默认验证目录缺失时，用校准输入比较数值；提供分类验证标签时才计算 Top-1。
 """
 
 from __future__ import annotations
@@ -50,16 +44,17 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from aimet_onnx.rx_ptq import (
-    apply_mixed_precision_bitwidth,
+    align_onnx_bias_scale,
+    apply_node_override_config,
     apply_power_of_2_workflow,
     create_onnx_ptq_sim,
     disable_onnx_bias_quantizers,
     evaluate_onnx_dataset,
     export_onnx_json,
     force_model_io_quantizers,
+    load_onnx_ptq_artifacts,
     load_onnx_ptq_inputs,
     load_onnx_validation_inputs,
-    verify_onnx_ptq_artifacts,
     write_onnx_ptq_metadata,
 )
 from aimet_common.run_context import execution
@@ -73,16 +68,15 @@ PERCENTILE_VALUE = 99.99
 PARAM_TYPE = "int8"
 ACTIVATION_TYPE = "int8"
 
-# 与 Torch quick_start / train_qat 同一套 RX 契约。
+# Power-of-2 转换参数和普通层 bias 的量化位宽。
 PO2_METHOD = "cover_range"
 PO2_TOLERANCE = 0.02
-ALIGN_BIAS_SCALE = True
 BIAS_BITWIDTH = 32
 
-# 与 examples/quick_start_kws.py 同一对 JSON：QuantSim 基础配置 + 混合精度。
-CONFIG_FILE = _HERE / "config" / "mrnn_quantsim_config_custom_mixed_precision_v2.json"
-BITWIDTH_CONFIG_FILE = _HERE / "config" / "quick_start_full_quant.json"
-OUTPUT_DIR = Path.cwd() / "output" / "onnx_ptq_quick_start"
+# 基础量化规则和节点覆盖配置。
+BASE_CONFIG_FILE = _HERE / "config" / "base_config.json"
+NODE_OVERRIDE_CONFIG_FILE = _HERE / "config" / "node_override_config.json"
+OUTPUT_DIR = Path.cwd() / "output" / "quick_start_onnx_ptq"
 DEVICE = "cuda"
 CALIB_LIMIT = None
 
@@ -121,7 +115,7 @@ def require_active_cuda_session(session, device=None) -> None:
 
 @contextlib.contextmanager
 def stage(name: str, timings: dict | None = None):
-    """与 quick_start_kws.py 相同的阶段计时，不折叠业务调用。"""
+    """打印本阶段的耗时，并在提供 timings 时记录结果。"""
     print("\n" + "=" * 70)
     print(name)
     print("=" * 70)
@@ -171,13 +165,13 @@ def print_stage_timings(timings: dict) -> None:
 
 
 # ============================================================================
-# 主流程：与 quick_start_kws.py 对齐的步骤编号
+# 命令行参数与模型、样本的准备
 # ============================================================================
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="对静态 ONNX 执行 CPU/CUDA PTQ、可选 Po2、导出和恢复。")
     parser.add_argument("--model", type=Path, help="默认使用最近一次成功的 KWS 导出")
     parser.add_argument("--rnn-type", choices=("gru", "lstm"), default="gru",
-                        help="默认 KWS ONNX 的循环层类型")
+                        help="自动选择的 KWS ONNX 循环层类型，默认 gru")
     parser.add_argument("--data-dir", type=Path,
                         default=Path("/datasets/speech_commands_v0.02"),
                         help="未提供校准目录时，自行从 Speech Commands 计算 MFCC")
@@ -187,8 +181,10 @@ def parse_args(argv=None):
     parser.add_argument("--device", choices=("cpu", "cuda"), default=DEVICE)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     parser.add_argument("--prefix")
-    parser.add_argument("--config-file", type=Path, default=CONFIG_FILE)
-    parser.add_argument("--quant-config", type=Path, default=BITWIDTH_CONFIG_FILE)
+    parser.add_argument("--base-config", "--config-file", dest="config_file", type=Path,
+                        default=BASE_CONFIG_FILE, help="基础配置 JSON1")
+    parser.add_argument("--node-override-config", "--quant-config", dest="quant_config", type=Path,
+                        default=NODE_OVERRIDE_CONFIG_FILE, help="节点覆盖配置 JSON2")
     parser.add_argument("--calib-limit", type=int, default=CALIB_LIMIT)
     parser.add_argument("--validation-limit", type=int)
     args = parser.parse_args(argv)
@@ -209,25 +205,32 @@ def resolve_model_path(args) -> Path:
     candidates += list(root.glob("exports/att_mh_rnn_kws.onnx"))
     successful = []
     for model in candidates:
-        record_path = model.parent.parent / "run.json"
-        if not record_path.is_file():
+        if not model.is_file():
             continue
+        record_path = model.parent.parent / "run.json"
         try:
             record = json.loads(record_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if record.get("status") == "success":
-            successful.append((record.get("started_at", ""), model.stat().st_mtime_ns, model))
+        if not isinstance(record, dict) or record.get("status") != "success":
+            continue
+        started_at = record.get("started_at", "")
+        if not isinstance(started_at, str):
+            continue
+        outputs = record.get("outputs")
+        if isinstance(outputs, dict) and "exports/att_mh_rnn_kws.onnx" not in outputs:
+            continue
+        successful.append((started_at, model.stat().st_mtime_ns, model))
     if successful:
         return max(successful, key=lambda item: item[:2])[2]
     raise FileNotFoundError(
         f"未找到 {root} 中成功运行的 KWS ONNX；请用 --model 指定已有 ONNX，"
-        "或先独立运行 quick_start_kws.py。"
+        "或先在当前工作目录运行 KWS 示例生成模型。"
     )
 
 
 def prepare_kws_inputs(model_path, data_dir, output_dir, samples_per_class):
-    """Prepare this example's MFCC feeds without reading or changing a KWS run."""
+    """Prepare deterministic MFCC feeds from the supplied audio dataset."""
     import onnx
     from aimet_onnx.rx_ptq import inspect_model_inputs, inspect_model_input_dtypes
 
@@ -236,23 +239,22 @@ def prepare_kws_inputs(model_path, data_dir, output_dir, samples_per_class):
     dtypes = inspect_model_input_dtypes(model)
     if shapes != {"input": [1, 49, 20]} or dtypes != {"input": np.dtype("float32")}:
         raise ValueError("内置 Speech Commands 前处理只适用于 input: float32 [1,49,20]；其他模型请提供 --calib-dir")
-    # Share the fixed data protocol and frontend, without executing KWS training.
     if str(_ROOT) not in sys.path:
         sys.path.insert(0, str(_ROOT))
-    from examples import quick_start_kws as kws
+    from examples.common import kws_data
     import torch
 
-    frontend = kws.make_speech_features("cpu").eval()
+    frontend = kws_data.make_speech_features("cpu").eval()
     output_dir.mkdir(parents=True, exist_ok=False)
-    manifest = {"labels": list(kws.LABELS), "seed": kws.SEED, "batch_size": 1,
-                "augmentation": False, "input_shape": [1, *kws.FEATURE_SHAPE],
+    manifest = {"labels": list(kws_data.LABELS), "seed": kws_data.SEED, "batch_size": 1,
+                "augmentation": False, "input_shape": [1, *kws_data.FEATURE_SHAPE],
                 "preprocessing": "kws_streaming mfcc_tf; fixed floating-point frontend"}
     for split, folder in (("train", "calib"), ("val", "val")):
-        dataset = kws.SpeechCommandsKWS(str(data_dir), split=split)
+        dataset = kws_data.SpeechCommandsKWS(str(data_dir), split=split)
         dataset.train_mode = False
-        rng = random.Random(kws.SEED)
+        rng = random.Random(kws_data.SEED)
         selected = []
-        for label in kws.LABELS:
+        for label in kws_data.LABELS:
             indices = [index for index, (_, name) in enumerate(dataset.items) if name == label]
             if len(indices) < samples_per_class:
                 raise ValueError(f"{split}/{label} 样本少于 {samples_per_class}")
@@ -284,15 +286,14 @@ def main(argv=None) -> None:
         _run_onnx_ptq(run, args)
 
 
-def _run_onnx_ptq(run, args=None) -> None:
-    args = parse_args([]) if args is None else args
+def _run_onnx_ptq(run, args) -> None:
     model_path = resolve_model_path(args)
     calib_dir = args.calib_dir
     filename_prefix = args.prefix or f"{model_path.stem}_ptq"
     run.note_inputs(model=model_path)
     providers = choose_providers(args.device)
-    config_file = args.config_file
-    bitwidth_config = args.quant_config
+    base_config_file = args.config_file
+    node_override_config_file = args.quant_config
     timings: dict = {}
 
     print("=" * 70)
@@ -300,8 +301,8 @@ def _run_onnx_ptq(run, args=None) -> None:
     print("=" * 70)
     print(f"model:      {model_path}")
     print(f"calib:      {calib_dir or args.data_dir}")
-    print(f"config:     {config_file}")
-    print(f"bitwidth:   {bitwidth_config}")
+    print(f"base config:   {base_config_file}")
+    print(f"node overrides: {node_override_config_file}")
     print(f"providers:  {providers}")
     print(
         f"scheme:     {QUANT_SCHEME}={PERCENTILE_VALUE}  "
@@ -311,15 +312,15 @@ def _run_onnx_ptq(run, args=None) -> None:
 
     # ------------------------------------------------------------------
     # 步骤 1: 加载数据和模型
-    #   对应 quick_start 的 build_dataloaders + 构建模型。
+    #   每份校准或验证样本提供模型执行一次前向所需的全部输入。
     # ------------------------------------------------------------------
     with stage("步骤 1: 加载数据和模型", timings):
-        if not config_file.is_file():
-            raise FileNotFoundError(f"量化配置不存在: {config_file}")
+        if not base_config_file.is_file():
+            raise FileNotFoundError(f"基础配置不存在: {base_config_file}")
         if calib_dir is None:
             run.note_inputs(dataset=args.data_dir)
             calib_dir, _ = prepare_kws_inputs(
-                model_path, args.data_dir, run.root / "data", args.samples_per_class)
+                model_path, args.data_dir, run.root / "mfcc_feeds", args.samples_per_class)
         run.note_inputs(calibration=calib_dir)
         original_model, input_shapes, feeds = load_onnx_ptq_inputs(
             model_path, calib_dir, args.calib_limit
@@ -353,17 +354,16 @@ def _run_onnx_ptq(run, args=None) -> None:
 
     # ------------------------------------------------------------------
     # 步骤 3: 创建 QuantizationSimModel
-    #   对应 prepare_model + QuantizationSimModel + set_percentile_value
-    #   + apply_mixed_precision_bitwidth。两份 JSON 与 quick_start_kws.py 相同。
+    #   先按基础配置创建 QuantSim，再应用节点覆盖。
     # ------------------------------------------------------------------
     with stage("步骤 3: 创建 sim", timings):
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        if not bitwidth_config.is_file():
-            raise FileNotFoundError(f"混合精度配置不存在: {bitwidth_config}")
+        if not node_override_config_file.is_file():
+            raise FileNotFoundError(f"节点覆盖配置不存在: {node_override_config_file}")
         sim = create_onnx_ptq_sim(
             original_model,
             feeds[0],
-            config_file=str(config_file),
+            base_config_file=base_config_file,
             param_type=PARAM_TYPE,
             activation_type=ACTIVATION_TYPE,
             quant_scheme=QUANT_SCHEME,
@@ -372,12 +372,10 @@ def _run_onnx_ptq(run, args=None) -> None:
             work_dir=run.work / "aimet",
         )
         require_active_cuda_session(sim.session, args.device)
-        apply_mixed_precision_bitwidth(
-            sim, config_file=str(bitwidth_config), verbose=True
-        )
+        apply_node_override_config(sim, node_override_config_file, verbose=True)
         force_model_io_quantizers(sim, original_model)
         disabled_biases = disable_onnx_bias_quantizers(
-            sim, preserve_shared_percentile=True) if ALIGN_BIAS_SCALE else []
+            sim, preserve_shared_percentile=True)
         print(f"quantizer 数量: {len(sim.qc_quantize_op_dict)}")
         print(
             f"延后至校准后对齐的 bias quantizer: {len(disabled_biases)}"
@@ -385,22 +383,25 @@ def _run_onnx_ptq(run, args=None) -> None:
 
     # ------------------------------------------------------------------
     # 步骤 4: 校准 (PTQ)
-    #   对应 aimet.nn.compute_encodings。
-    #   Percentile 按配置校准 bias；旧统计路径在校准后按实际 scale 对齐。
+    #   所有普通层 bias 在评估前按实际输入、权重 scale 对齐；不依赖 Po2。
     # ------------------------------------------------------------------
     with stage("步骤 4: 校准 (PTQ)", timings):
         sim.compute_encodings(feeds)
-        ptq_batches, ptq_evaluation = evaluate_onnx_dataset(
+        bias_report = align_onnx_bias_scale(sim, bias_bitwidth=BIAS_BITWIDTH)
+        _, ptq_evaluation = evaluate_onnx_dataset(
             sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
         )
         ptq_report = ptq_evaluation["comparison"]
         print_compare_report("PTQ vs FP32", ptq_report)
         print_accuracy_report("PTQ 验证", ptq_evaluation)
 
+    po2_report = None
+    po2_metadata = {}
+    evaluations = {"fp32": fp32_evaluation, "ptq": ptq_evaluation}
+
     # ------------------------------------------------------------------
     # 步骤 5: Power-of-2 量化（可选）
-    #   算法是 aimet_common.power_of_2 里的 RX 原文；这里走 ONNX 入口，
-    #   不经过 aimet_torch。
+    #   仅在后端要求时采用该转换。跳过整块将保留步骤 4 的 PTQ 编码。
     # ------------------------------------------------------------------
     with stage("步骤 5: Power-of-2 量化（可选）", timings):
         print("按目标后端要求选用 Power-of-2；本示例执行转换演示。")
@@ -408,80 +409,49 @@ def _run_onnx_ptq(run, args=None) -> None:
             sim,
             method=PO2_METHOD,
             tolerance=PO2_TOLERANCE,
-            align_bias_scale=ALIGN_BIAS_SCALE,
+            align_bias_scale=False,
             verbose=True,
-            bias_bitwidth=BIAS_BITWIDTH,
         )
-        quantized_batches, po2_evaluation = evaluate_onnx_dataset(
+        po2_bias_report = align_onnx_bias_scale(sim, bias_bitwidth=BIAS_BITWIDTH)
+        _, po2_evaluation = evaluate_onnx_dataset(
             sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
         )
         po2_eval = po2_evaluation["comparison"]
         print_compare_report("Po2 vs FP32", po2_eval)
         print_accuracy_report("Po2 验证", po2_evaluation)
+        evaluations["po2"] = po2_evaluation
+        po2_metadata = {
+            "po2_method": PO2_METHOD,
+            "po2_tolerance": PO2_TOLERANCE,
+            "po2_vs_fp32": po2_eval,
+            "po2_bias_align": po2_bias_report,
+            "po2_changes": po2_report["po2_changes"],
+            "all_power_of_2": po2_report["all_power_of_2"],
+        }
 
     # ------------------------------------------------------------------
-    # 步骤 6: QAT 微调
-    #   直量化 ONNX 没有可训练的 PyTorch 权重，这一步跳过。
-    #   若后续要微调，应走 quick_start_kws.py 的 Torch QAT 路径。
+    # 步骤 6: 保存量化产物
+    #   导出配套的 clean ONNX 和编译器 JSON。
     # ------------------------------------------------------------------
-    with stage("步骤 6: QAT 微调", timings):
-        print("ONNX 直量化路径没有 QAT，跳过 freeze_quantizer_parameters / finetune")
-
-    # ------------------------------------------------------------------
-    # 步骤 7: 保存量化产物
-    #   与 Torch 共用导出入口名：clean ONNX + compiler encodings + RX-MET raw。
-    # ------------------------------------------------------------------
-    with stage("步骤 7: 保存量化产物", timings):
+    with stage("步骤 6: 保存量化产物", timings):
         artifacts = export_onnx_json(
             sim, original_model, run.exports, filename_prefix
         )
         print("最终产物请配套使用 .onnx 模型和 .json 量化参数：")
         print(f"ONNX 模型 (.onnx): {artifacts['onnx']}")
         print(f"量化参数 (.json):  {artifacts['encodings']}")
-        print(f"原始 AIMET 编码 (调试参考): {artifacts['aimet_encodings']}")
-        print(
-            "coverage: "
-            f"{artifacts['coverage']['mapped_quantizers']}/"
-            f"{artifacts['coverage']['enabled_quantizers']}"
-        )
 
     # ------------------------------------------------------------------
-    # 步骤 8: 重新加载并验证
-    #   同时检查浮点图、恢复后的量化输出和 compiler encodings。
+    # 步骤 7: 重新加载并评估
+    #   使用导出接口返回的产物加载模型，再用相同验证集评估任务精度。
     # ------------------------------------------------------------------
-    with stage("步骤 8: 重新加载并验证", timings):
-        _, clean_evaluation = evaluate_onnx_dataset(
-            artifacts["onnx"], evaluation_feeds, reference=fp32_batches, providers=providers
-        )
-        clean_report = clean_evaluation["comparison"]
-        print_compare_report("clean ONNX vs FP32", clean_report)
-        if any(item["max_abs"] > 0 for item in clean_report):
-            raise RuntimeError("clean ONNX 与 FP32 不一致，请检查 export 是否改图")
-        reload_report = verify_onnx_ptq_artifacts(
-            artifacts, evaluation_feeds[0], quantized_batches[0], config_file=str(config_file),
-            param_type=PARAM_TYPE, activation_type=ACTIVATION_TYPE,
-            quant_scheme=QUANT_SCHEME, percentile_value=PERCENTILE_VALUE,
-            providers=providers,
-            validation_feeds=evaluation_feeds, expected_validation_outputs=quantized_batches,
-            validation_labels=validation_labels,
-        )
-        print_compare_report("恢复后的量化输出 vs 保存前", reload_report)
-        print_accuracy_report("恢复验证", reload_report[0])
-        print("✅ ONNX 维度、量化输出和 compiler encodings 恢复验证通过")
-
-    archived_outputs = {}
-    for stage_name, batches in (("fp32", fp32_batches), ("ptq", ptq_batches), ("po2", quantized_batches)):
-        count = len(batches[0])
-        if any(len(batch) != count for batch in batches):
-            raise ValueError(f"{stage_name}: output count changed between batches")
-        for index in range(count):
-            values = [np.asarray(batch[index]) for batch in batches]
-            rank, nonbatch_shape = values[0].ndim, values[0].shape[1:]
-            if any(value.ndim != rank or value.shape[1:] != nonbatch_shape for value in values):
-                raise ValueError(f"{stage_name}: output {index} rank or nonbatch shape changed between batches")
-            archived_outputs[f"{stage_name}_output{index}"] = (
-                np.stack(values) if rank == 0 else np.concatenate(values, axis=0))
-    np.savez(run.exports / "outputs.npz", **archived_outputs)
+    with stage("步骤 7: 重新加载并评估", timings):
+        restored = load_onnx_ptq_artifacts(artifacts, evaluation_feeds[0], providers=providers)
+        _, reload_evaluation = evaluate_onnx_dataset(
+            restored, evaluation_feeds, labels=validation_labels, providers=providers)
+        evaluations['reloaded'] = reload_evaluation
+        print(f"重新加载后完成 {reload_evaluation['feed_count']} 份样本推理")
+        print_accuracy_report("重新加载后的模型", reload_evaluation)
 
     metadata_path = write_onnx_ptq_metadata(
         run.exports,
@@ -490,6 +460,10 @@ def _run_onnx_ptq(run, args=None) -> None:
             "device": args.device,
             "model": str(model_path),
             "input_shapes": input_shapes,
+            "quantization_rules": artifacts["quantization_rules"],
+            "quantization_report": sim._rx_quantization_report,
+            "config_warnings": sim._rx_quantization_rules.diagnostics.messages,
+            "coverage": artifacts["coverage"],
             "calibration_dir": str(calib_dir.resolve()),
             "calibration_count": len(feeds),
             "calibration_sha256": hashlib.sha256(b"".join(
@@ -498,23 +472,16 @@ def _run_onnx_ptq(run, args=None) -> None:
                 feed[name].tobytes() for feed in evaluation_feeds for name in sorted(feed))).hexdigest(),
             "evaluation_source": "validation" if validation_dir is not None else "calibration",
             "validation_dir": str(validation_dir.resolve()) if validation_dir is not None else None,
-            "evaluation": {"fp32": fp32_evaluation, "ptq": ptq_evaluation, "po2": po2_evaluation},
+            "evaluation": evaluations,
             "quant_scheme": QUANT_SCHEME,
             "percentile_value": PERCENTILE_VALUE,
-            "po2_method": PO2_METHOD,
-            "align_bias_scale": ALIGN_BIAS_SCALE,
+            "align_bias_scale": True,
             "bias_bitwidth": BIAS_BITWIDTH,
-            "coverage": artifacts["coverage"],
-            "onnx_shapes": artifacts["onnx_shapes"],
             "ptq_vs_fp32": ptq_report,
-            "po2_vs_fp32": po2_eval,
-            "bias_align": po2_report["bias_align"],
-            "all_power_of_2": po2_report.get("all_power_of_2"),
-            "clean_onnx_vs_fp32": clean_report,
-            "restored_quantized_vs_pre_export": reload_report,
+            "bias_align": bias_report,
+            **po2_metadata,
             "onnx": str(artifacts["onnx"]),
             "compiler_encodings": str(artifacts["encodings"]),
-            "aimet_encodings": str(artifacts["aimet_encodings"]),
         },
     )
     print_stage_timings(timings)
