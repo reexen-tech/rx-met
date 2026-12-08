@@ -78,6 +78,12 @@ artifacts = export_onnx_json(
 | `coverage` | 编译器编码覆盖率记录 |
 | `onnx_shapes` | ONNX shape 补全报告 |
 
+ONNX 的原始 `.aimet.encodings` 用可选字段 `rx_port_exclusions` 保存逻辑端口的禁用状态。
+其中 `input` 和 `output` 分别列出 `[节点名, 端口序号]`。例如生产者输出保持 A16 时，
+下游单独关闭的输入仍能在重载后保持浮点。加载缺少该字段的旧版完整制品时，工具从随附
+的配置快照恢复端口规则。单独加载旧原始编码时，已恢复启用的量化点会清除目标模型上
+对应的旧禁用标记和浮点评估舍入。
+
 旧 ONNX 名称 `export_onnx_compiler_artifacts()` 保留原参数和字典返回值。两框架
 共用编译器字段规范化与校验，框架相关的图处理分别维护。ONNX PTQ 的完整输出、
 metadata 和重载验证见 [ONNX PTQ 编译器制品](ONNX_PTQ_COMPILER.md)。
@@ -158,7 +164,7 @@ FX 展开模块的参数只由原模块 `param_quantizers` 量化一次，导出
 覆盖参数边，不再写一份不同的 activation encoding。普通主权重模型提取会移除辅助
 FX 量化调用；提取 QDQ 权重模型时则把实际执行的参数网格应用到副本。
 旧版同时保存无效父参数编码和子输入编码的阶段文件不保证兼容，应从固定 FP 权重重新校准。
-配置和梯度关系见 [FX 参数量化](Quant_config.md#fx-展开模块的参数量化)。
+配置和梯度关系见 [FX 参数量化](adr/0006-fx-parameter-quantization.md#决策)。
 
 ## 权重和编码恢复
 

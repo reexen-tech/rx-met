@@ -115,7 +115,8 @@ def inspect_wheels(directory, wheel_version, python_version):
                 raise RuntimeError(f'wheel 文件名不匹配: {path.name}，需要 {expected_filename}')
             required = {'quant-lstm': ['quant_lstm_resources/lstm_quant_default_v1.json'],
                         'quant-gru': ['lib/libgru_quant_shared.so'],
-                        'rx-met': ['aimet_onnx/rx_ptq/config/quick_start_full_quant.json']}[name]
+                        'rx-met': ['aimet_onnx/rx_ptq/config/base_config.json',
+                                   'aimet_onnx/rx_ptq/config/node_override_config.json']}[name]
             if not all(item in wheel.namelist() for item in required):
                 raise RuntimeError(f'wheel 缺少资源: {path.name}')
             unpacked_size = sum(item.file_size for item in wheel.infolist())

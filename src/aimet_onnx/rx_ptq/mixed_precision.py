@@ -1,7 +1,7 @@
-"""Apply the Torch JSON-2 mixed-precision file to an ONNX QuantSim.
+"""Apply JSON2 node overrides to an ONNX QuantSim.
 
-``quick_start_full_quant.json`` 的 key 是 ``QuantizedConv2d`` 这类 Torch
-模块名。算子映射由本模块适配，配置解析、匹配和冲突检查由公共模块负责。
+RX QuantSim instances resolve ONNX node names against the base rules using the
+shared configuration parser. The legacy class mapping supports earlier recipes.
 """
 
 from __future__ import annotations
@@ -468,14 +468,19 @@ def _type_config_for_op(sim, op, type_configs):
 def _apply_plan(plan):
     entries = list(plan.entries())
     for quantizer, settings in entries:
+        activation_params = settings.get("activation_params")
         if settings.get("per_channel_quantization"):
-            params = quantizer.tensor_quantizer_params
+            params = activation_params or quantizer.tensor_quantizer_params
             if params is None or params.channel_axis is None:
                 raise ValueError("Weight quantizer does not support per-channel quantization")
         if "per_channel_quantization" in settings:
-            if (quantizer.quant_info.usePerChannelMode != settings["per_channel_quantization"]
-                    and quantizer.is_initialized()):
+            if quantizer.is_initialized() and (
+                quantizer.quant_info.usePerChannelMode != settings["per_channel_quantization"]
+                or activation_params is not None and quantizer.tensor_quantizer_params != activation_params
+            ):
                 raise ValueError("Configure per_channel_quantization before calibration")
+        if activation_params is not None and quantizer.is_initialized():
+            raise ValueError("Configure the activation channel axis before calibration")
         if ("calibration_passthrough" in settings and quantizer.is_initialized()
                 and bool(getattr(quantizer, "_rx_calibration_passthrough", False))
                 != settings["calibration_passthrough"]):
@@ -485,7 +490,10 @@ def _apply_plan(plan):
         if 'signed' in settings:
             quantizer.signed = settings['signed']
         _set_symmetric(quantizer, settings.get("symmetric"))
-        if "per_channel_quantization" in settings:
+        if "activation_params" in settings:
+            quantizer.tensor_quantizer_params = settings["activation_params"]
+            quantizer.enable_per_channel_quantization()
+        elif "per_channel_quantization" in settings:
             enabled = settings["per_channel_quantization"]
             if quantizer.quant_info.usePerChannelMode != enabled:
                 quantizer.enable_per_channel_quantization(enabled)
@@ -499,7 +507,10 @@ def _apply_plan(plan):
 def apply_onnx_mixed_precision_bitwidth(
     sim: Any, config_file: str, verbose: bool = True
 ) -> Dict[str, Any]:
-    """Reuse ``quick_start_full_quant.json`` on an ONNX QuantizationSimModel."""
+    """Reuse ``node_override_config.json`` on an ONNX QuantizationSimModel."""
+    if hasattr(sim, "_rx_quantization_rules"):
+        from .rules import apply_rules
+        return apply_rules(sim, sim._rx_quantization_rules.with_nodes(config_file), verbose=verbose)
     config = load_mixed_precision_config(config_file)
     default_bitwidth = config.get("default_bitwidth", {})
     default_disable = bool(

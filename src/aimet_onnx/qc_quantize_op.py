@@ -40,6 +40,7 @@
 from __future__ import (
     annotations,
 )  # Needed to typehint private class _EncodingMismatchInfo
+import copy
 from dataclasses import dataclass
 from typing import Union, List, Optional, Dict, Tuple
 import numpy as np
@@ -443,6 +444,36 @@ class QcQuantizeOp:
                 self.use_unsigned_symmetric = is_unsigned_symmetric
 
             self.load_encodings(encoding)
+
+    def _encoding_state(self):
+        fields = ("opMode", "enabled", "isIntDataType", "useSymmetricEncoding",
+                  "usePerChannelMode", "channelAxis", "blockAxis", "blockSize",
+                  "tensorQuantizerRef")
+        return self.__dict__.copy(), {key: getattr(self.quant_info, key) for key in fields}
+
+    def _restore_encoding_state(self, state):
+        attributes, native = state
+        info = self.quant_info
+        self.__dict__.clear()
+        self.__dict__.update(attributes, quant_info=info)
+        for key, value in native.items():
+            setattr(info, key, value)
+
+    def _prepare_encoding_load(self, encoding, allow_overwrite, *, activation_params=None):
+        state = self._encoding_state()
+        staged = copy.copy(self)
+        staged.quant_info = libquant_info.QcQuantizeInfo()
+        staged._restore_encoding_state(state)
+        # ORT retains the live QcQuantizeInfo pointer. Stage writes with a
+        # separate native grid so failure also preserves any collected stats.
+        staged._tensor_quantizer = staged._build_tensor_quantizer()
+        encodings = self.get_encodings()
+        if encodings is not None:
+            staged._tensor_quantizer.setEncodings(encodings)
+        if activation_params is not None:
+            staged.tensor_quantizer_params = activation_params
+        staged._load_encodings_dict(encoding, allow_overwrite=allow_overwrite)
+        return state, staged._encoding_state()
 
     def _load_encodings_dict(self, encoding_dict: dict, allow_overwrite: bool = True):
         self.bitwidth = encoding_dict["bw"]
@@ -1339,6 +1370,7 @@ class _EncodingMismatchInfo:
     is_strict_symmetric_mismatch: Optional[Tuple] = None
     is_unsigned_symmetric_mismatch: Optional[Tuple] = None
     enc_type_mismatch: Optional[Tuple] = None
+    channel_axis_mismatch: Optional[Tuple[int, int]] = None
 
     def has_mismatch(self) -> bool:
         """
@@ -1355,6 +1387,7 @@ class _EncodingMismatchInfo:
             or self.is_strict_symmetric_mismatch is not None
             or self.is_unsigned_symmetric_mismatch is not None
             or self.enc_type_mismatch is not None
+            or self.channel_axis_mismatch is not None
         )
 
 

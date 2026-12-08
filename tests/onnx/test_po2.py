@@ -86,12 +86,13 @@ class OnnxPowerOfTwoTest(unittest.TestCase):
         self.assertEqual(low, -127.5)
 
     def test_strict_symmetric_encodings_survive_native_reload(self):
-        config = json.loads(self.fixture.config.read_text())
-        config['defaults']['strict_symmetric'] = 'True'
-        self.fixture.config.write_text(json.dumps(config))
         sim, model = self.fixture.sim(bias=False)
+        for quantizer in sim.qc_quantize_op_dict.values():
+            if quantizer.enabled:
+                quantizer.use_strict_symmetric = True
         self.fixture.calibrate(sim, bias=False)
         apply_power_of_2_workflow(sim, align_bias_scale=False, verbose=False)
+        self.assertEqual(sim.qc_quantize_op_dict['w'].get_encodings()[0].offset, -127)
         expected = pipeline.run_onnx_feed(sim, self.fixture.feed)
         artifacts = pipeline.export_onnx_json(sim, model, self.path / 'strict-export', 'model')
         report = self.fixture.verify(artifacts, expected)

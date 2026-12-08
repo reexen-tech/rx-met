@@ -29,8 +29,8 @@ v0.02 使用 12 类（10 个关键词、_silence_、_unknown_），按文件名 
     cd /workspace
     python3 examples/quick_start_kws.py --rnn-type gru --data-dir /datasets/speech_commands_v0.02
 
-将 --rnn-type 改为 lstm 即可运行 LSTM 示例。两种模式从 examples/config/quick_start_full_quant.json
-分别读取 GRU_config / LSTM_config，默认浮点训练与 QAT 各 1 epoch。输出写入当前目录下的
+将 --rnn-type 改为 lstm 即可运行 LSTM 示例。两种模式从 examples/config/base_config.json
+读取 GRU_config / LSTM_config，node_override_config.json 设置具体节点的例外。默认浮点训练与 QAT 各 1 epoch。输出写入当前目录下的
 output/quick_start_kws/gru/ 或 lstm/。运行条件与产物说明见 examples/README.md。
 """
 
@@ -118,8 +118,8 @@ PERCENTILE_VALUE = 99.99
 DEFAULT_BW = 8
 MAX_CALIB_BATCHES = 100
 
-CONFIG_FILE = _HERE / "config" / "mrnn_quantsim_config_custom_mixed_precision_v2.json"
-BITWIDTH_CONFIG_FILE = _HERE / "config" / "quick_start_full_quant.json"
+CONFIG_FILE = _HERE / "config" / "base_config.json"
+BITWIDTH_CONFIG_FILE = _HERE / "config" / "node_override_config.json"
 OUTPUT_DIR = Path.cwd() / "output" / "quick_start_kws"
 
 
@@ -338,8 +338,10 @@ def parse_args(argv=None):
                         help="Speech Commands v0.02 目录（默认 /datasets/speech_commands_v0.02）")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR,
                         help="输出根目录；默认当前目录下的 output/quick_start_kws，自动追加 gru/ 或 lstm/")
+    parser.add_argument("--config-file", type=Path, default=CONFIG_FILE,
+                        help="全模型通用规则 JSON1")
     parser.add_argument("--quant-config", type=Path, default=BITWIDTH_CONFIG_FILE,
-                        help="完整的量化配置 JSON；编辑其中的 GRU_config 或 LSTM_config")
+                        help="按节点名覆盖的 JSON2 配置")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--ptq-only", action="store_true",
                         help="加载浮点检查点，执行校准、可选 Po2、导出和恢复；不训练")
@@ -434,7 +436,7 @@ def _run_kws_ptq(args, run):
     prepared = prepare_model(model.cpu()).to(DEVICE).eval()
     dummy = torch.from_numpy(feeds[0]["input"]).to(DEVICE)
     sim_options = dict(dummy_input=dummy, quant_scheme=QUANT_SCHEME,
-                       config_file=str(CONFIG_FILE), default_output_bw=DEFAULT_BW,
+                       config_file=str(args.config_file), default_output_bw=DEFAULT_BW,
                        default_param_bw=DEFAULT_BW)
     sim = quantsim.QuantizationSimModel(prepared, **sim_options)
     sim.set_percentile_value(PERCENTILE_VALUE)
@@ -468,6 +470,9 @@ def _run_kws_ptq(args, run):
                              allow_overwrite=False, verbose=True)
     stage_outputs["restored"] = outputs(restored.model)
     metadata = {
+        "quantization_rules": sim.model._rx_quantization_rules.recurrent.snapshot(),
+        "quantization_report": sim.model._rx_quantization_report,
+        "config_warnings": sim.model._rx_quantization_rules.diagnostics.messages,
         "mode": "ptq-only", "device": str(DEVICE), "rnn_type": args.rnn_type,
         "fp_checkpoint": str(args.fp_checkpoint.resolve()),
         "fp_checkpoint_sha256": hashlib.sha256(args.fp_checkpoint.read_bytes()).hexdigest(),
@@ -521,7 +526,7 @@ def _run_kws(args, run):
     print("=" * 70)
     print(f"使用设备: {DEVICE}")
     print(f"数据目录: {args.data_dir}")
-    print(f"量化配置: {args.quant_config}（循环层查看 {args.rnn_type.upper()}_config）")
+    print(f"通用配置: {args.config_file}，节点例外: {args.quant_config}")
     print(f"输出目录: {output_dir}")
     print("默认浮点训练和 QAT 各 1 epoch，用于学习完整流程；精度需充分训练后评估。")
     print(f"特征: 外置完整 MFCC，分类网络输入 {FEATURE_SHAPE}")
@@ -555,7 +560,7 @@ def _run_kws(args, run):
             prepared_model,
             dummy_input=dummy_input,
             quant_scheme=QUANT_SCHEME,
-            config_file=str(CONFIG_FILE),
+            config_file=str(args.config_file),
             default_output_bw=DEFAULT_BW,
             default_param_bw=DEFAULT_BW,
         )
@@ -623,7 +628,7 @@ def _run_kws(args, run):
             fresh_prepared,
             dummy_input=dummy_input,
             quant_scheme=QUANT_SCHEME,
-            config_file=str(CONFIG_FILE),
+            config_file=str(args.config_file),
             default_output_bw=DEFAULT_BW,
             default_param_bw=DEFAULT_BW,
         )

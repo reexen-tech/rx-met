@@ -98,18 +98,25 @@ class OpToQuantizers:
 class SupergroupConfigCallback(AimetCommonSupergroupConfigCallback):
     """Class acting as a callback for when supergroups are found"""
 
-    def __init__(self, model: ModelProto, op_to_quantizers: Dict):
+    def __init__(self, quantizers: Dict, fused_ports, input_roles):
         super().__init__()
-        self._model = model
-        self._op_to_quantizers = op_to_quantizers
+        self._quantizers = quantizers
+        self._fused_ports = fused_ports
+        self._input_roles = input_roles
 
-    def __call__(self, _, op_list: List[str]):
-        # Turn off output quantizaters for all ops except for the last op
-        # Assumes op list is at least of length two
-        for op in op_list[:-1]:
-            output_quantizers = self._op_to_quantizers[op.dotted_name].output_quantizers
-            for output_quantizer in output_quantizers:
-                output_quantizer.enabled = False
+    def __call__(self, _, op_list):
+        for op, child in zip(op_list, op_list[1:]):
+            outputs = {name: i for i, name in enumerate(op.get_module().output) if name}
+            inputs = (self._input_roles.input_names(child.dotted_name)
+                      if self._input_roles is not None else None)
+            for index, name in enumerate(inputs or [p.name for p in child.inputs]):
+                if name in outputs:
+                    self._fused_ports.add((child.dotted_name, "input", index))
+                    self._fused_ports.add((op.dotted_name, "output", outputs[name]))
+                    grid = self._quantizers.get(name)
+                    if grid is not None:
+                        grid.enabled = False
+                        grid._rx_fused_boundary = True
 
 
 class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
@@ -167,6 +174,7 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
         self._activation_names = activation_names
         self._input_quantizers = input_activations
         self._input_roles = input_roles
+        self.fused_ports = set()
 
         self._op_to_quantizers = self._map_quantizers_to_ops()
 
@@ -183,12 +191,16 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
 
         # Run supergroup passes if specified in config
         supergroup_pass_list = self._get_supergroup_pass_list()
+        active_before_passes = [q for q in self._quant_ops_dict.values() if q.enabled] if supergroup_pass_list else ()
         apply_graph_passes(
             self._model.model,
             self._conn_graph,
             self._quant_ops_dict,
             supergroup_pass_list,
         )
+        for q in active_before_passes:
+            if not q.enabled:
+                q._rx_fused_boundary = True
 
     def _map_quantizers_to_ops(self) -> Dict[str, OpToQuantizers]:
         """
@@ -344,7 +356,7 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
         """
         patterns_with_callbacks = []
         for supergroup_config in supergroups_configs:
-            callback = SupergroupConfigCallback(self._model, self._op_to_quantizers)
+            callback = SupergroupConfigCallback(self._quant_ops_dict, self.fused_ports, self._input_roles)
             op_list = supergroup_config[ConfigDictKeys.OP_LIST]
 
             # Op list consists of patterns to be searched for, we pass a list of op_list to be compatible with build_list

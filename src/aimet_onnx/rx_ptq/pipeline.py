@@ -14,11 +14,14 @@ import onnx
 
 from aimet_common.compiler_artifacts import load_compiler_encodings
 from aimet_common.compiler_graph_validation import validate_compiler_encoding_graph
+from aimet_common.defs import QuantizationDataType
 from aimet_common.evaluation import classification_accuracy, compare_output_batches, compare_outputs
 from aimet_common.run_context import (
     get_run, logged_export, logged_operation, logged_workflow, metadata_output, note_output,
+    reuse_config_snapshots,
 )
 from aimet_common.onnx_shapes import save_onnx_with_shapes, validate_onnx_shapes
+from aimet_common.rx_config import QuantizationRules, resolve_json1_path
 from .calibration import inspect_model_input_dtypes, inspect_model_inputs, iter_calibration_feeds
 from .compiler_encodings import CompilerEncodingConverter
 from .conv_bn import apply_conv_bn_boundaries
@@ -36,9 +39,9 @@ _EXAMPLES_CONFIG = Path(__file__).resolve().parent / "config"
 if not _EXAMPLES_CONFIG.is_dir():
     _EXAMPLES_CONFIG = Path(__file__).resolve().parents[3] / "examples" / "config"
 DEFAULT_QUANTSIM_CONFIG = (
-    _EXAMPLES_CONFIG / "mrnn_quantsim_config_custom_mixed_precision_v2.json"
+    _EXAMPLES_CONFIG / "base_config.json"
 )
-DEFAULT_BITWIDTH_CONFIG = _EXAMPLES_CONFIG / "quick_start_full_quant.json"
+DEFAULT_BITWIDTH_CONFIG = _EXAMPLES_CONFIG / "node_override_config.json"
 
 
 def _sha256(path: Path) -> str:
@@ -202,7 +205,8 @@ def create_onnx_ptq_sim(
     original_model: onnx.ModelProto,
     dummy_input: Dict[str, np.ndarray],
     *,
-    config_file: str | None,
+    config_file: str | Path | None = None,
+    bitwidth_config_file: str | None = None,
     param_type: str = "int8",
     activation_type: str = "int8",
     quant_scheme: str = "percentile",
@@ -210,7 +214,31 @@ def create_onnx_ptq_sim(
     providers: Sequence[str] = ("CPUExecutionProvider",),
     work_dir: str | Path | None = None,
 ) -> Any:
-    """Create QuantSim, force IO quantizers, then set RX percentile."""
+    """Create a QuantSim with a JSON1 file or the RX default rules and optional JSON2."""
+    rules = QuantizationRules(resolve_json1_path(config_file), bitwidth_config_file)
+    get_run().snapshot_config(bitwidth_config_file, "config_file")
+    return _create_onnx_ptq_sim_from_rules(
+        original_model, dummy_input, rules=rules, param_type=param_type,
+        activation_type=activation_type, quant_scheme=quant_scheme,
+        percentile_value=percentile_value, providers=providers, work_dir=work_dir,
+    )
+
+
+def _create_onnx_ptq_sim_from_rules(original_model, dummy_input, *, rules, param_type, activation_type,
+                                   quant_scheme, percentile_value, providers, work_dir):
+    from .rules import apply_rules
+
+    with rules.aimet_config_file("onnx") as graph_file:
+        sim = _create_graph_sim(original_model, dummy_input, config_file=graph_file,
+                                param_type=param_type, activation_type=activation_type,
+                                quant_scheme=quant_scheme, percentile_value=percentile_value,
+                                providers=providers, work_dir=work_dir)
+    apply_rules(sim, rules)
+    return sim
+
+
+def _create_graph_sim(original_model, dummy_input, *, config_file, param_type, activation_type,
+                      quant_scheme, percentile_value, providers, work_dir):
     from .input_quantization import InputQuantizationSim
 
     linear_groups(original_model)  # Validate persisted aliases before changing any Gemm attributes.
@@ -311,6 +339,9 @@ def export_onnx_json(
         "encodings": compiler_encodings_path,
         "aimet_encodings": raw_encodings_path,
         "coverage": coverage,
+        "quantization_rules": {**sim._rx_quantization_rules.recurrent.snapshot(),
+                               "float_ports": sim._rx_float_ports}
+                              if hasattr(sim, "_rx_quantization_rules") else None,
         "onnx_shapes": shape_report,
     }
 
@@ -320,7 +351,7 @@ def load_onnx_ptq_artifacts(
     artifacts: Dict[str, Any],
     dummy_input: Dict[str, np.ndarray],
     *,
-    config_file: str | None,
+    config_file: str | Path | None = None,
     param_type: str = "int8",
     activation_type: str = "int8",
     quant_scheme: str = "percentile",
@@ -333,8 +364,10 @@ def load_onnx_ptq_artifacts(
     ``artifacts`` is the dictionary returned by :func:`export_onnx_json` or
     :func:`run_onnx_ptq`. No calibration or reference outputs are required.
     When ``work_dir`` is omitted, the returned session owns its temporary files.
+    ``config_file`` supplies a JSON1 path for artifacts without a rules snapshot.
     """
     from aimet_onnx.quantsim import load_encodings_to_sim
+    from aimet_onnx.quantization_overrides import export_port_exclusions
 
     model = onnx.load(str(artifacts["onnx"]))
     validate_gemm_coefficients(model)
@@ -350,8 +383,16 @@ def load_onnx_ptq_artifacts(
         if "metadata" not in artifacts:
             raise ValueError("Artifact coverage is required; provide export artifacts or workflow metadata")
         coverage = json.loads(Path(artifacts["metadata"]).read_text(encoding="utf-8"))["coverage"]
-    restored = create_onnx_ptq_sim(
-        model, dummy_input, config_file=config_file, param_type=param_type,
+    snapshot = artifacts.get("quantization_rules")
+    if snapshot is None and artifacts.get("metadata"):
+        snapshot = json.loads(Path(artifacts["metadata"]).read_text(encoding="utf-8")).get("quantization_rules")
+    if snapshot is None:
+        rules = QuantizationRules(resolve_json1_path(config_file))
+    else:
+        rules = QuantizationRules(snapshot["base"], snapshot["nodes"])
+        get_run().snapshot_config(rules.nodes, "config_file")
+    restored = _create_onnx_ptq_sim_from_rules(
+        model, dummy_input, rules=rules, param_type=param_type,
         activation_type=activation_type, quant_scheme=quant_scheme,
         percentile_value=percentile_value, providers=providers, work_dir=work_dir,
     )
@@ -364,7 +405,10 @@ def load_onnx_ptq_artifacts(
     load_encodings_to_sim(
         restored, str(artifacts["aimet_encodings"]), strict=False,
         allow_overwrite=False, disable_missing_quantizers=True,
+        _legacy_port_exclusions=export_port_exclusions(restored) if snapshot is not None else None,
     )
+    if snapshot is not None and restored._rx_float_ports != snapshot["float_ports"]:
+        raise ValueError("Restored evaluation port dtypes differ from metadata")
     validate_quantizer_state(restored)
     loaded_payload, _ = CompilerEncodingConverter(restored, model).convert()
     if loaded_payload != saved_payload:
@@ -378,7 +422,7 @@ def verify_onnx_ptq_artifacts(
     feed: Dict[str, np.ndarray],
     expected_outputs: Sequence[np.ndarray],
     *,
-    config_file: str | None,
+    config_file: str | Path | None = None,
     param_type: str = "int8",
     activation_type: str = "int8",
     quant_scheme: str = "percentile",
@@ -454,6 +498,22 @@ def write_onnx_ptq_metadata(
     return metadata_path
 
 
+def _final_quantization_report(sim):
+    report = sim._rx_quantization_report
+    for name, op in sim.connected_graph.get_all_ops().items():
+        bias = report.get(name, {}).get("params", {}).get("bias")
+        if bias is None:
+            continue
+        _, parameter = sim._get_weight_and_bias(op)
+        q = sim.qc_quantize_op_dict.get(parameter.name) if parameter is not None else None
+        if q is not None and q.data_type == QuantizationDataType.int:
+            bias.update(requested=bias.copy(), is_quantized=q.enabled, bitwidth=q.bitwidth,
+                        signed=q.signed, is_symmetric=q.use_symmetric_encodings,
+                        per_channel_quantization=q.quant_info.usePerChannelMode,
+                        dtype=("INT" if q.signed else "UINT") + str(q.bitwidth))
+    return report
+
+
 # Backward-compatible aliases used by earlier call sites.
 _force_model_io_quantizers = force_model_io_quantizers
 _compare_outputs = compare_outputs
@@ -466,7 +526,7 @@ def run_onnx_ptq(
     calibration_dir: str | Path,
     output_dir: str | Path,
     filename_prefix: str,
-    config_file: str | None = None,
+    config_file: str | Path | None = None,
     bitwidth_config_file: str | None = None,
     param_type: str = "int8",
     activation_type: str = "int8",
@@ -495,6 +555,7 @@ def run_onnx_ptq(
     """
     if not align_bias_scale:
         raise ValueError("run_onnx_ptq requires align_bias_scale=True for accumulator bias alignment")
+    config_file = resolve_json1_path(config_file)
     providers = ptq_execution_providers(providers)
     model_path = Path(model_path).resolve()
     output_dir = Path(output_dir).resolve()
@@ -513,12 +574,11 @@ def run_onnx_ptq(
     )
     if on_evaluation is not None:
         on_evaluation("fp32", reference_batches)
-    if config_file is None:
-        config_file = str(DEFAULT_QUANTSIM_CONFIG)
     sim = create_onnx_ptq_sim(
         original_model,
         feeds[0],
         config_file=config_file,
+        bitwidth_config_file=bitwidth_config_file,
         param_type=param_type,
         activation_type=activation_type,
         quant_scheme=quant_scheme,
@@ -544,13 +604,6 @@ def run_onnx_ptq(
             normalized_reference_batches, normalization['evaluation'] = verify_onnx_normalization(
                 sim, original_model, evaluation_feeds, reference_batches=reference_batches,
                 providers=providers)
-    if bitwidth_config_file is None:
-        bitwidth_config_file = str(DEFAULT_BITWIDTH_CONFIG)
-    if bitwidth_config_file:
-        apply_onnx_mixed_precision_bitwidth(
-            sim, bitwidth_config_file, verbose=False
-        )
-        force_model_io_quantizers(sim, normalized_model)
     first_provider = providers[0] if providers else None
     if isinstance(first_provider, tuple):
         first_provider = first_provider[0]
@@ -612,13 +665,14 @@ def run_onnx_ptq(
         clean_normalized_report = clean_normalized_evaluation['comparison']
     if any(item["max_abs"] > 0 for item in clean_normalized_report):
         raise RuntimeError("Exported clean ONNX differs from the normalized floating-point model")
-    reload_report = verify_onnx_ptq_artifacts(
-        artifacts, evaluation_feeds[0], quantized_batches[0], config_file=config_file,
-        param_type=param_type, activation_type=activation_type, quant_scheme=quant_scheme,
-        percentile_value=percentile_value, providers=providers,
-        validation_feeds=evaluation_feeds, expected_validation_outputs=quantized_batches,
-        validation_labels=validation_labels,
-    )
+    with reuse_config_snapshots():
+        reload_report = verify_onnx_ptq_artifacts(
+            artifacts, evaluation_feeds[0], quantized_batches[0], config_file=config_file,
+            param_type=param_type, activation_type=activation_type, quant_scheme=quant_scheme,
+            percentile_value=percentile_value, providers=providers,
+            validation_feeds=evaluation_feeds, expected_validation_outputs=quantized_batches,
+            validation_labels=validation_labels,
+        )
     metadata_path = write_onnx_ptq_metadata(
         output_dir,
         filename_prefix,
@@ -631,7 +685,10 @@ def run_onnx_ptq(
             "evaluation_source": "validation" if validation_dir is not None else "calibration",
             "validation_dir": str(Path(validation_dir).resolve()) if validation_dir is not None else None,
             "evaluation": evaluations,
-            "config_file": str(config_file),
+            "config_file": str(config_file) if config_file else None,
+            "quantization_rules": artifacts["quantization_rules"],
+            "quantization_report": _final_quantization_report(sim),
+            "config_warnings": sim._rx_quantization_rules.diagnostics.messages,
             "bitwidth_config_file": str(bitwidth_config_file) if bitwidth_config_file else None,
             "param_type": param_type,
             "activation_type": activation_type,

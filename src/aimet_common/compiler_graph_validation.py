@@ -229,7 +229,7 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
                         elif node.op_type == "Gemm" and index == 1 and len(shape) == 2:
                             axis = 0 if attrs.get("transB", 0) else 1
                         elif node.op_type == "MatMul" and index in (0, 1) and len(shape) >= 2:
-                            axis = len(shape) - 1
+                            axis = len(shape) - (2 if index == 0 else 1)
                     if axis is None:
                         raise ValueError(f"{name}: unsupported PER_CHANNEL axis for initializer shape {shape} at "
                                          f"{node.name} ({node.op_type}).input[{index}]")

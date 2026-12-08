@@ -245,7 +245,7 @@ class OnnxClipControlTest(unittest.TestCase):
         sim = self.sim(model, feed)
         config = self.path / 'mixed.json'
         config.write_text(json.dumps({'layer_name_config': {
-            'clip': {'input_bitwidths': [8, 4, 4]},
+            'clip': {'input_bitwidth': [8, 4, 4]},
             'data': {'input_bitwidth': 16, 'output_bitwidth': 16}}}))
         apply_onnx_mixed_precision_bitwidth(sim, str(config), verbose=False)
         self.assertEqual(sim.qc_quantize_op_dict['lo'].bitwidth, 16)
@@ -355,7 +355,7 @@ class OnnxClipControlTest(unittest.TestCase):
         sim = self.sim(model, feed)
         config = self.path / 'optional-mixed.json'
         config.write_text(json.dumps({'layer_name_config': {
-            'clip': {'input_bitwidths': [8, 4, 4]},
+            'clip': {'input_bitwidth': [8, 4, 4]},
             'data': {'input_bitwidth': 16, 'output_bitwidth': 16}}}))
         apply_onnx_mixed_precision_bitwidth(sim, str(config), verbose=False)
         self.assertEqual(sim.qc_quantize_op_dict['hi'].bitwidth, 16)

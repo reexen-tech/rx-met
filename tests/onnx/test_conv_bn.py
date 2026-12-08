@@ -64,7 +64,8 @@ class ConvBnBoundaryTest(unittest.TestCase):
     def setUp(self):
         self.fixture = fixtures.OnnxFixture(self)
         config = json.loads(self.fixture.config.read_text())
-        config['defaults']['per_channel_quantization'] = 'False'
+        for role in ('weight', 'bias'):
+            config['defaults']['params'][role]['per_channel_quantization'] = 'False'
         config['model_input'] = {'is_input_quantized': 'True'}
         config['model_output'] = {'is_output_quantized': 'True'}
         self.fixture.config.write_text(json.dumps(config))
@@ -278,27 +279,22 @@ class ConvBnBoundaryTest(unittest.TestCase):
         self.assertTrue(all(item['max_abs'] == 0 for item in report))
 
     def test_global_conv_output_setting_is_rejected_even_at_same_bitwidth(self):
-        from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
-        config = {'layer_type_config': {'QuantizedConv2d': {'output_bitwidth': 8}}}
-        mixed = self.fixture.path / 'conv-output.json'
-        mixed.write_text(json.dumps(config))
-        control = QuantizationSimModel(prepare_model(copy.deepcopy(self.module)),
-            torch.from_numpy(self.feed['x']), config_file=str(self.fixture.config), quant_scheme='tf')
-        self.assertIsNone(control.model.conv.output_quantizers[0])
-        apply_mixed_precision_bitwidth(control.model, str(mixed), verbose=False)
-        self.assertEqual(control.model.conv.output_quantizers[0].bitwidth, 8)
-        sim = pipeline.create_onnx_ptq_sim(conv_bn_graph(self.module), self.feed,
-            config_file=str(self.fixture.config), quant_scheme='tf',
-            work_dir=self.fixture.path / 'global-output')
-        before = {name: (q.enabled, q.bitwidth, q.signed) for name, q in sim.qc_quantize_op_dict.items()}
-        with self.assertRaisesRegex(ValueError, 'Conv/BatchNormalization.*internal|internal.*Conv/BatchNormalization'):
-            apply_onnx_mixed_precision_bitwidth(sim, str(mixed), verbose=False)
-        self.assertEqual({name: (q.enabled, q.bitwidth, q.signed)
-                          for name, q in sim.qc_quantize_op_dict.items()}, before)
+        config = json.loads(self.fixture.config.read_text())
+        config['op_type']['Conv'] = {'output_bitwidth': 8}
+        self.fixture.config.write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, r'conv\.output\[0\].*internal.*output_bitwidth'):
+            QuantizationSimModel(prepare_model(copy.deepcopy(self.module)),
+                torch.from_numpy(self.feed['x']), config_file=str(self.fixture.config), quant_scheme='tf')
+        with self.assertRaisesRegex(ValueError, r'conv\.output\[0\].*internal.*output_bitwidth'):
+            pipeline.create_onnx_ptq_sim(conv_bn_graph(self.module), self.feed,
+                config_file=str(self.fixture.config), quant_scheme='tf',
+                work_dir=self.fixture.path / 'global-output')
 
     def test_named_conv_output_and_bn_input_settings_are_rejected_before_mutation(self):
-        for name, settings in (('conv', {'output_bitwidth': 16}), ('bn', {'input_bitwidth': 16})):
-            with self.subTest(name=name):
+        for name, settings in (('conv', {'output_bitwidth': 16}), ('bn', {'input_bitwidth': 16}),
+                               ('conv', {'is_output_quantized': True}), ('bn', {'is_input_quantized': True}),
+                               ('conv', {'output_signed': False}), ('bn', {'input_symmetric': False})):
+            with self.subTest(name=name, field=next(iter(settings))):
                 sim = pipeline.create_onnx_ptq_sim(conv_bn_graph(self.module), self.feed,
                     config_file=str(self.fixture.config), quant_scheme='tf',
                     work_dir=self.fixture.path / f'internal-{name}')
@@ -346,9 +342,11 @@ class ConvBnBoundaryTest(unittest.TestCase):
                 numpy_helper.from_array(folded.bias.detach().numpy(), 'b'),
             ])
         source = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 17)], ir_version=8)
+        config = json.loads(self.fixture.config.read_text())
+        config['op_type']['Conv'] = {'output_bitwidth': 16}
+        self.fixture.config.write_text(json.dumps(config))
         sim = pipeline.create_onnx_ptq_sim(source, self.feed, config_file=str(self.fixture.config),
             quant_scheme='tf', work_dir=self.fixture.path / 'folded-config')
-        self.fixture.apply_config(sim, {'layer_type_config': {'QuantizedConv2d': {'output_bitwidth': 16}}})
         self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, 16)
         self.assertTrue(sim.qc_quantize_op_dict['y'].enabled)
 

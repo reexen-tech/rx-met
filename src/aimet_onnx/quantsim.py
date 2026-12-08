@@ -39,6 +39,7 @@
 # pylint: disable=wrong-import-order
 from collections import defaultdict
 import contextlib
+import copy
 import tempfile
 from pathlib import Path
 import os
@@ -83,6 +84,7 @@ from aimet_common.defs import (
     EncodingType,
     _quant_scheme_aliases,
 )
+from aimet_common.rx_config import activation_channel_axis
 from aimet_common.onnx._utils import (
     _add_onnx_qdq_nodes,
     _remove_onnx_qdq_nodes,
@@ -97,13 +99,12 @@ from aimet_common.quantsim import (
 )
 from aimet_common.utils import save_json_yaml, AimetLogger, _red, deprecated
 from aimet_common.quant_utils import _convert_encoding_format_0_6_1_to_1_0_0
-from aimet_common.quantsim_config.quantsim_config import _config_file_aliases, _get_config_file
 from aimet_common.connected_graph.product import Product
 from aimet_common.onnx._utils import _convert_version
 from aimet_onnx import utils
 from aimet_onnx.quantization_overrides import (
     OVERRIDES_KEY, export_quantization_overrides, restore_quantization_overrides,
-    validate_quantization_overrides,
+    validate_quantization_overrides, PORTS_KEY, export_port_exclusions, validate_port_exclusions,
 )
 from aimet_onnx.meta.operations import Op
 from aimet_onnx.meta.utils import (
@@ -323,6 +324,10 @@ def compute_encodings(sim: "QuantizationSimModel"):
         ...         _ = sim.session.run(None, {"input": input})
     """
     with contextlib.ExitStack() as stack:
+        if getattr(sim, "_rx_rounding_active", False):
+            from .rx_ptq.rules import set_float_rounding
+            set_float_rounding(sim, False)
+            stack.callback(set_float_rounding, sim, True)
         for adapter in getattr(sim, "_rx_native_recurrent", {}).values():
             if adapter.module.use_quantization:
                 stack.enter_context(adapter.module.calibration_context())
@@ -367,8 +372,7 @@ class QuantizationSimModel:
             Can be {{ {", ".join(QTYPE_ALIASES.keys())} }} or :class:`aimet_onnx.qtype`
         quant_scheme (QuantScheme | str): Quantization scheme to use for calibration.
             Can be {{ {", ".join(_quant_scheme_aliases.keys() - {"tf", "percentile"})} }} or :class:`QuantScheme`
-        config_file (str, optional): File path or alias of the configuration file.
-            Alias can be one of {{ {", ".join(_config_file_aliases.keys())} }} (Default: `"default"`)
+        config_file (str or Path, optional): Path to the JSON1 rules file. `None` uses the RX defaults.
         dummy_input (Dict[str, np.ndarray], optional): Sample input to the model. Only needed for non shape-inferable models with parameterized shapes
         user_onnx_libs (List[str], optional): List of paths to all compiled ONNX custom ops libraries
         providers (List, optional): Onnxruntime execution providers to use when building InferenceSession.
@@ -385,14 +389,16 @@ class QuantizationSimModel:
         param_type: Union[str, qtype] = int8,
         activation_type: Union[str, qtype] = int8,
         quant_scheme: Union[str, QuantScheme] = QuantScheme.min_max,
-        config_file: Optional[str] = None,
+        config_file: Optional[Union[str, os.PathLike[str]]] = None,
         dummy_input: Optional[Dict[str, np.ndarray]] = None,
         user_onnx_libs: Optional[List[str]] = None,
         providers: Optional[Sequence[str | Tuple[str, Dict[Any, Any]]]] = None,
         path: Optional[str] = None,
     ):
-        config_file = _get_config_file(config_file)
-        get_run().snapshot_config(config_file, 'quantsim')
+        from aimet_common.rx_config import AimetConfigPath, QuantizationRules, resolve_json1_path
+
+        rules = (None if isinstance(config_file, AimetConfigPath)
+                 else QuantizationRules(resolve_json1_path(config_file)))
         if isinstance(quant_scheme, str):
             quant_scheme = QuantScheme.from_str(quant_scheme)
 
@@ -434,6 +440,13 @@ class QuantizationSimModel:
             )
 
         self.model = model
+        if rules is not None:
+            import copy
+            self._rx_original_onnx = copy.deepcopy(model.model)
+            self._rx_normalized_model = self._rx_original_onnx
+            self._rx_linear_groups = {}
+            self._rx_input_quantizers = {}
+            self._rx_input_owned_io = set()
         self._op_domain = op_domain
         self.providers = providers
 
@@ -451,6 +464,7 @@ class QuantizationSimModel:
         self.input_quantizers_name = []
         self.activation_names = []
         self.activation_dtypes = {}
+        self._rx_activation_shapes = {}
         self._path = path
         if self._path:
             os.makedirs(self._path, exist_ok=True)
@@ -471,8 +485,13 @@ class QuantizationSimModel:
         }
 
         # Apply configurations based on provided config file.
-        quantsim_configurator = self._add_configuration_(config_file)
+        graph_config = rules.aimet_config_file("onnx") if rules is not None else contextlib.nullcontext(config_file)
+        with graph_config as graph_file:
+            source = graph_file.snapshot_source(activation_type=str(activation_type), param_type=str(param_type))
+            get_run().snapshot_config(source, "quantsim")
+            quantsim_configurator = self._add_configuration_(graph_file)
         self._hw_version = quantsim_configurator._get_hw_version()
+        self._rx_fused_ports = quantsim_configurator.fused_ports
         self._supported_kernels = quantsim_configurator.get_supported_kernels()
         self._op_to_supported_kernel = (
             quantsim_configurator.get_op_to_supported_kernels()
@@ -492,6 +511,9 @@ class QuantizationSimModel:
             session_options=self._ort_session_options,
             path=self._path,
         )
+        if rules is not None:
+            from .rx_ptq.rules import apply_rules
+            apply_rules(self, rules)
 
     def _prepare_runtime_model(self):
         """Allow operator-owned simulation nodes to be installed before ORT loads the graph."""
@@ -769,6 +791,11 @@ class QuantizationSimModel:
                 val_info.type.tensor_type.elem_type
             )
             activation_dtypes[act_name] = dtype
+            shape = val_info.type.tensor_type
+            if shape.HasField("shape"):
+                self._rx_activation_shapes[act_name] = tuple(
+                    dim.dim_value if dim.HasField("dim_value") else None for dim in shape.shape.dim
+                )
 
         for val_info in inferred_model.graph.initializer:
             act_name = val_info.name
@@ -873,6 +900,9 @@ class QuantizationSimModel:
                 return 0, 1
             return 1, 0
         if op.type in ["MatMul"]:
+            if (op.inputs[0].name != op.inputs[1].name
+                    and op.parameters.get(op.inputs[0].name, (None, None))[1] == "weight"):
+                return -2, -1
             return -1, -2
 
         return None, None
@@ -1013,7 +1043,7 @@ class QuantizationSimModel:
 
             op_weights = op.inputs[WEIGHT_INDEX]
             # Check if weights are constant
-            if op_weights.name in self.param_names:
+            if any(role == "weight" for _, role in op.parameters.values()):
                 continue
 
             # If `op_type` overrides symmetry, use that. Otherwise, use default symmetry from config
@@ -1060,7 +1090,7 @@ class QuantizationSimModel:
 
             elif op.type == "MatMul":
                 # Apply exception rule only to dynamic matmuls
-                if op.inputs[1].name in self.param_names:
+                if any(role == "weight" for _, role in op.parameters.values()):
                     continue
                 target_quantizer_for_first_input = self._get_enabled_quantizer(
                     op.inputs[0].name
@@ -1277,9 +1307,14 @@ class QuantizationSimModel:
     def _get_encodings(self, quantizer_names, enc_version):
         encoding_dict = {}
         for name in quantizer_names:
-            encoding = self.qc_quantize_op_dict[name].export_encodings(enc_version)
+            q = self.qc_quantize_op_dict[name]
+            encoding = q.export_encodings(enc_version)
             if encoding is None:
                 continue
+            if name not in self.param_names and q.quant_info.usePerChannelMode:
+                if enc_version == "0.6.1":
+                    raise ValueError("Per-channel activation encodings require raw encoding version 1.0.0 or later")
+                encoding["axis"] = q.quant_info.channelAxis
             encoding_dict[name] = encoding
 
         if version.parse(enc_version) < version.parse("1.0.0"):
@@ -1332,6 +1367,10 @@ class QuantizationSimModel:
         if overrides is not None:
             encodings_dict[OVERRIDES_KEY] = overrides
             validate_quantization_overrides(self, encodings_dict)
+        ports = export_port_exclusions(self)
+        if ports is not None:
+            encodings_dict[PORTS_KEY] = ports
+            validate_port_exclusions(self, encodings_dict)
         save_json_yaml(encoding_file_path, encodings_dict)
 
     @contextlib.contextmanager
@@ -1725,6 +1764,17 @@ class QuantizationSimModel:
             )
             warnings.warn(msg, DeprecationWarning, stacklevel=2)
         self._export_encodings(os.path.join(path, filename_prefix) + ".encodings")
+
+        if export_model and hasattr(self, "_rx_quantization_rules"):
+            import copy
+            original = copy.deepcopy(self._rx_original_onnx)
+            output = os.path.join(path, filename_prefix) + ".onnx"
+            if original.ByteSize() >= onnx.checker.MAXIMUM_PROTOBUF:
+                save_model_with_external_weights(original, output, location=filename_prefix + ".data",
+                                                 all_tensors_to_one_file=True)
+            else:
+                onnx.save_model(original, output)
+            return
 
         if export_model:
             with self._remove_quantization_nodes():
@@ -2551,6 +2601,7 @@ def load_encodings_to_sim(
     *,
     allow_overwrite=True,
     disable_missing_quantizers=True,
+    _legacy_port_exclusions=None,
 ) -> List[_EncodingMismatchInfo]:
     """
     Loads the saved encodings to quant sim model. The encoding filename to load should end in .encodings,
@@ -2573,6 +2624,7 @@ def load_encodings_to_sim(
     with open(onnx_encoding_path) as json_file:
         encodings = json.load(json_file)
     overrides = validate_quantization_overrides(quant_sim_model, encodings)
+    ports = validate_port_exclusions(quant_sim_model, encodings, _legacy_port_exclusions)
 
     encoding_version = encodings.get("version", None)
     if encoding_version not in VALID_ENCODING_VERSIONS:
@@ -2604,6 +2656,25 @@ def load_encodings_to_sim(
     activation_encodings = {
         encoding["name"]: encoding for encoding in encodings["activation_encodings"]
     }
+    sim = quant_sim_model
+    activation_sources = {
+        alias: sim._input_roles.input_names(node)[i]
+        for (node, i), alias in getattr(sim, "_rx_input_quantizers", {}).items()
+    }
+    activation_params = {}
+    for name, record in activation_encodings.items():
+        if "axis" not in record:
+            continue
+        axis = record["axis"]
+        if type(axis) is not int or record["enc_type"] != "PER_CHANNEL":
+            raise ValueError(f"{name}: axis requires a per-channel activation encoding")
+        shape = sim._rx_activation_shapes.get(activation_sources.get(name, name))
+        axis = activation_channel_axis(shape, axis, name)
+        if len(record["scale"]) != shape[axis]:
+            raise ValueError(f"{name}: encoding scale count does not match channel axis {axis}")
+        activation_params[name] = TensorQuantizerParams(
+            tuple(size if i == axis else 1 for i, size in enumerate(shape)), axis
+        )
 
     # If quantizer not in qc_quantize_op_dict, that is equivalent to being disabled
     missing_quantizers = (
@@ -2634,36 +2705,74 @@ def load_encodings_to_sim(
         mismatched_info = get_encoding_mismatch_info(
             quantizer_name, quantizer, encodings_to_load
         )
+        if (quantizer.enabled and quantizer_name in activation_params
+                and quantizer._encoding_type() == EncodingType.PER_CHANNEL):
+            current_axis = quantizer.quant_info.channelAxis
+            loaded_axis = activation_params[quantizer_name].channel_axis
+            if current_axis != loaded_axis:
+                mismatched_info.channel_axis_mismatch = (current_axis, loaded_axis)
         if mismatched_info.has_mismatch():
             mismatched_encodings.append(mismatched_info)
 
     log_and_catch_mismatched_encodings(mismatched_encodings, strict)
-    if missing_quantizers and not strict:
-        _add_missing_quantizers(encodings, quant_sim_model)
+    from aimet_onnx.rx_ptq.recurrent import prepare_native_encoding_load
 
-    # Second pass through quantizers to set quantizer settings
-    for quantizer_name, quantizer in quant_sim_model.qc_quantize_op_dict.items():
-        if (
-            quantizer_name not in activation_encodings
-            and quantizer_name not in param_encodings
-        ):
-            if disable_missing_quantizers:
-                quantizer.enabled = False
-            continue
+    native = prepare_native_encoding_load(sim, encodings, allow_overwrite=allow_overwrite)
+    records = {**param_encodings, **activation_encodings}
+    prepared = {}
+    enabled_before = {q: q.enabled for q in sim.qc_quantize_op_dict.values()}
+    previous = vars(sim).copy()
+    graph = sim.model.model.graph
+    graph_state = None
+    if missing_quantizers or getattr(sim, "_rx_rounding_active", False):
+        graph_state = copy.deepcopy(graph.node), [value.name for value in graph.output]
+    if missing_quantizers:
+        for field in ("qc_quantize_op_dict", "activation_names", "param_names"):
+            previous[field] = previous[field].copy()
+    native_before = []
+    try:
+        if missing_quantizers:
+            _add_missing_quantizers(encodings, sim)
+        for name, record in records.items():
+            q = sim.qc_quantize_op_dict[name]
+            if q not in prepared:
+                prepared[q] = q._prepare_encoding_load(
+                    record, allow_overwrite, activation_params=activation_params.get(name)
+                )
+        for q, (_, state) in prepared.items():
+            q._restore_encoding_state(state)
+        if disable_missing_quantizers:
+            for q in enabled_before.keys() - prepared.keys():
+                q.enabled = False
+        for module, state in native:
+            native_before.append((module, vars(module).copy()))
+            vars(module).update(state)
+        restore_quantization_overrides(sim, overrides, ports, loaded_names=records,
+                                       partial=not disable_missing_quantizers)
+        if hasattr(sim, "_rx_quantization_rules"):
+            from .rx_ptq.rules import reconcile_loaded_ports
 
-        if quantizer_name in activation_encodings:
-            encodings_to_load = activation_encodings[quantizer_name]
-        else:
-            encodings_to_load = param_encodings[quantizer_name]
-
-        # pylint: disable=protected-access
-        quant_sim_model.qc_quantize_op_dict[quantizer_name]._load_encodings_dict(
-            encodings_to_load, allow_overwrite=allow_overwrite
-        )
-    if getattr(quant_sim_model, "_rx_native_recurrent", None) or encodings.get("native_recurrent_encodings"):
-        from aimet_onnx.rx_ptq.recurrent import restore_native_encodings
-        restore_native_encodings(quant_sim_model, encodings, allow_overwrite=allow_overwrite)
-    restore_quantization_overrides(quant_sim_model, overrides)
+            sim._rx_quantization_report = copy.deepcopy(sim._rx_quantization_report)
+            reconcile_loaded_ports(sim)
+    except Exception:
+        for module, state in native_before:
+            vars(module).clear()
+            vars(module).update(state)
+        for q, (state, _) in prepared.items():
+            q._restore_encoding_state(state)
+        for q, enabled in enabled_before.items():
+            q.enabled = enabled
+        vars(sim).clear()
+        vars(sim).update(previous)
+        if graph_state is not None:
+            nodes, output_names = graph_state
+            del graph.node[:]
+            graph.node.extend(nodes)
+            for value, name in zip(graph.output, output_names):
+                value.name = name
+            if hasattr(sim, "_producers"):
+                sim._producers = {name: node for node in graph.node for name in node.output if name}
+        raise
     return mismatched_encodings
 
 
@@ -2844,6 +2953,9 @@ def log_and_catch_mismatched_encodings(
                     f"loaded encoding encoding type: "
                     f"{mismatched_encoding_info.enc_type_mismatch[1]}"
                 )
+            if mismatched_encoding_info.channel_axis_mismatch:
+                current, loaded = mismatched_encoding_info.channel_axis_mismatch
+                logging_strings.append(f"\tchannel axis: {current}, loaded encoding channel axis: {loaded}")
         log_message = "\n".join(logging_strings)
         if strict:
             logger.error(log_message)

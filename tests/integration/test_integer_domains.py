@@ -172,7 +172,7 @@ class IntegerDomainWorkflowTest(unittest.TestCase):
     def setUp(self):
         self.fixture = fixtures.OnnxFixture(self)
 
-    def test_torch_shared_quantizer_conflict_is_rejected_before_mutation(self):
+    def test_torch_shared_edge_can_use_independent_input_and_output_domains(self):
         from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
         model = torch.nn.Sequential(*[QuantizationMixin.from_module(torch.nn.Linear(2, 2))
                                       for _ in range(2)])
@@ -182,14 +182,19 @@ class IntegerDomainWorkflowTest(unittest.TestCase):
         path = self.fixture.path / 'conflict.json'
         path.write_text(json.dumps({'layer_name_config': {
             '0': {'output_signed': False}, '1': {'input_signed': True}}}))
-        with self.assertRaisesRegex(ValueError, 'Conflicting shared quantizer signed'):
-            apply_mixed_precision_bitwidth(model, str(path), verbose=False)
+        apply_mixed_precision_bitwidth(model, str(path), verbose=False)
+        output = model[0].output_quantizers[0]
+        next_input = model[1].input_quantizers[0]
+        self.assertIsNot(output, next_input)
+        self.assertFalse(output.signed)
+        self.assertTrue(next_input.signed)
         self.assertTrue(shared.signed)
 
     def test_onnx_strict_raw_reload_rejects_signedness_mismatch(self):
         from aimet_onnx.quantsim import load_encodings_to_sim
         sim, _ = self.fixture.sim(bias=False)
-        self.fixture.apply_config(sim, {'default_config': {'signed': False}})
+        self.fixture.apply_config(sim, {'layer_name_config': {'fc': {
+            'weight_signed': False, 'input_signed': False, 'output_signed': False}}})
         sim.compute_encodings([self.fixture.feed])
         sim.export(str(self.fixture.path), 'unsigned')
         fresh, _ = self.fixture.sim(bias=False)
@@ -205,16 +210,17 @@ class IntegerDomainWorkflowTest(unittest.TestCase):
                 with self.subTest(signed=signed, symmetric=symmetric):
                     settings = {f'{role}_{field}': value for role in ('weight', 'bias', 'input', 'output')
                         for field, value in (('bitwidth', 8), ('signed', signed), ('symmetric', symmetric))}
-                    config = {'layer_type_config': {'QuantizedLinear': settings}}
                     native, _ = self.fixture.sim()
-                    self.fixture.apply_config(native, config)
+                    self.fixture.apply_config(native, {'layer_name_config': {'fc': settings}})
                     layer = QuantizationMixin.from_module(torch.nn.Linear(4, 2))
+                    model = torch.nn.Sequential(layer)
                     for name in layer.param_quantizers:
                         layer.param_quantizers[name] = QuantizeDequantize((), 16, True)
                     layer.input_quantizers[0] = QuantizeDequantize((), 16, True)
                     layer.output_quantizers[0] = QuantizeDequantize((), 16, True)
-                    path = self.fixture.path / 'mixed.json'
-                    apply_mixed_precision_bitwidth(torch.nn.Sequential(layer), str(path), verbose=False)
+                    path = self.fixture.path / 'torch-mixed.json'
+                    path.write_text(json.dumps({'layer_name_config': {'0': settings}}))
+                    apply_mixed_precision_bitwidth(model, str(path), verbose=False)
                     for q in list(layer.param_quantizers.values()) + list(layer.input_quantizers) + list(layer.output_quantizers):
                         self.assertEqual(q.signed, signed)
                         self.assertEqual(q.symmetric, symmetric)
@@ -224,12 +230,13 @@ class IntegerDomainWorkflowTest(unittest.TestCase):
                             self.assertEqual(q.signed, signed)
                             self.assertEqual(q.use_symmetric_encodings, symmetric)
                     changed = {role + '_symmetric': not symmetric for role in ('weight', 'bias', 'input', 'output')}
-                    path.write_text(json.dumps({'layer_type_config': {'QuantizedLinear': changed}}))
-                    apply_mixed_precision_bitwidth(torch.nn.Sequential(layer), str(path), verbose=False)
-                    from aimet_onnx.rx_ptq.mixed_precision import apply_onnx_mixed_precision_bitwidth
-                    apply_onnx_mixed_precision_bitwidth(native, str(path), verbose=False)
-                    self.assertEqual(layer.input_quantizers[0].signed, signed)
-                    self.assertEqual(native.qc_quantize_op_dict['x'].signed, signed)
+                    path.write_text(json.dumps({'layer_name_config': {'0': changed}}))
+                    apply_mixed_precision_bitwidth(model, str(path), verbose=False)
+                    self.fixture.apply_config(native, {'layer_name_config': {'fc': changed}})
+                    self.assertTrue(layer.input_quantizers[0].signed)
+                    self.assertEqual(layer.input_quantizers[0].symmetric, not symmetric)
+                    self.assertTrue(native.qc_quantize_op_dict['x'].signed)
+                    self.assertEqual(native.qc_quantize_op_dict['x'].use_symmetric_encodings, not symmetric)
 
     def test_real_onnx_sessions_export_and_reload_all_domains(self):
         from aimet_onnx.rx_ptq import pipeline
@@ -248,7 +255,7 @@ class IntegerDomainWorkflowTest(unittest.TestCase):
                             quant_scheme='percentile', providers=[provider], work_dir=root / 'sim')
                         settings = {f'{role}_{field}': value for role in ('weight', 'input', 'output')
                             for field, value in (('signed', signed), ('symmetric', symmetric))}
-                        config = {'layer_type_config': {'QuantizedLinear': settings}}
+                        config = {'layer_name_config': {'fc': settings}}
                         self.fixture.apply_config(sim, config)
                         sim.compute_encodings([feed])
                         pipeline.apply_power_of_2_workflow(sim, align_bias_scale=False)

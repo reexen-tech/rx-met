@@ -118,7 +118,7 @@ class BatchNormFreezeTest(unittest.TestCase):
         model = nn.Sequential(QuantizableBatchNorm2d(2))
         model.add_module('rnn2d_bn', QuantizableBatchNorm2d(2))
         model.add_module('post_bn', nn.Conv2d(2, 2, 1))
-        config = REPO_ROOT / 'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'
+        config = REPO_ROOT / 'examples/config/base_config.json'
         sim = QuantizationSimModel(prepare_model(model.eval()), torch.ones(1, 2, 3, 3),
                                    quant_scheme='tf', config_file=str(config))
         first, second = sim.model.get_submodule('0'), sim.model.rnn2d_bn

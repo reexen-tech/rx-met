@@ -47,11 +47,17 @@ class ConfigurationPrecedenceTest(unittest.TestCase):
         apply_onnx_mixed_precision_bitwidth(sim, str(path), verbose=False)
         return path
 
-    def test_explicit_output_bitwidth_restores_the_torch_quantization_point(self):
+    def test_explicit_output_enable_and_width_restore_an_unfused_port(self):
+        config = json.loads(self.fixture.config.read_text())
+        config['supergroups'] = []
+        config['op_type'] = {'Relu': {'is_output_quantized': 'False'},
+                             'Sigmoid': {'is_input_quantized': 'False'}}
+        self.fixture.config.write_text(json.dumps(config))
         sim = self.sim()
         self.assertFalse(sim.qc_quantize_op_dict['mid'].enabled)
         path = self.fixture.path / 'explicit.json'
-        path.write_text(json.dumps({'layer_name_config': {'op': {'output_bitwidth': 16}}}))
+        path.write_text(json.dumps({'layer_name_config': {'op': {
+            'is_output_quantized': True, 'output_bitwidth': 16}}}))
         control = QuantizationSimModel(prepare_model(nn.Sequential(OrderedDict([
             ('op', nn.ReLU()), ('tail', nn.Sigmoid())])).eval()),
             torch.from_numpy(self.feed['x']), config_file=str(self.fixture.config), quant_scheme='tf')
@@ -84,7 +90,8 @@ class ConfigurationPrecedenceTest(unittest.TestCase):
 
     def test_parameter_bitwidth_does_not_revive_explicitly_disabled_parameters(self):
         config = json.loads(self.fixture.config.read_text())
-        config['params'] = {'weight': {'is_quantized': 'False'}, 'bias': {'is_quantized': 'False'}}
+        for role in ('weight', 'bias'):
+            config['defaults']['params'][role]['is_quantized'] = 'False'
         self.fixture.config.write_text(json.dumps(config))
         sim = pipeline.create_onnx_ptq_sim(fixtures.make_graph(), self.feed,
             config_file=str(self.fixture.config), quant_scheme='tf',
@@ -97,24 +104,24 @@ class ConfigurationPrecedenceTest(unittest.TestCase):
         self.assertFalse(sim.qc_quantize_op_dict['b'].enabled)
         self.assertTrue(sim.qc_quantize_op_dict['y'].enabled)
 
-    def test_fallback_none_and_domain_only_settings_do_not_restore_disabled_points(self):
+    def test_empty_or_inherited_port_settings_preserve_fusion(self):
         for settings in (
-                {'default_bitwidth': {'output': 16}},
-                {'layer_name_config': {'op': {'output_symmetric': False, 'output_signed': False}}},
-                {'layer_name_config': {'tail': {'input_bitwidths': [None]}}}):
+                {},
+                {'layer_name_config': {'op': {'is_output_quantized': False}}},
+                {'layer_name_config': {'tail': {'input_bitwidth': [None]}}}):
             with self.subTest(settings=settings):
                 sim = self.sim()
                 self.apply(sim, settings)
                 self.assertFalse(sim.qc_quantize_op_dict['mid'].enabled)
 
-    def test_shared_grid_conflict_keeps_flags_domains_and_exclusions_unchanged(self):
+    def test_fused_grid_conflict_keeps_flags_domains_and_exclusions_unchanged(self):
         sim = self.sim()
         self.apply(sim, {'layer_name_config': {'op': {'disable_quantization': True}}})
         before = {name: (q.enabled, q.bitwidth, q.signed) for name, q in sim.qc_quantize_op_dict.items()}
         disabled = set(sim._rx_explicit_disabled_quantizers)
         excluded = list(sim._excluded_layer_names)
-        with self.assertRaisesRegex(ValueError, 'Conflicting shared quantizer bitwidth'):
-            self.apply(sim, {'default_config': {'signed': False}, 'layer_name_config': {
+        with self.assertRaisesRegex(ValueError, 'fused internal port'):
+            self.apply(sim, {'layer_name_config': {
                 'op': {'output_bitwidth': 16}, 'tail': {'input_bitwidth': 8}}})
         self.assertEqual({name: (q.enabled, q.bitwidth, q.signed)
                           for name, q in sim.qc_quantize_op_dict.items()}, before)
@@ -141,7 +148,7 @@ class ConfigurationPrecedenceTest(unittest.TestCase):
         group = linear_groups(sim._rx_normalized_model)['fc']
         self.assertIn('fc_terminal', sim._rx_native_io)
         self.assertTrue(sim.qc_quantize_op_dict['fc_terminal'].enabled)
-        self.apply(sim, {'layer_type_config': {'QuantizedLinear': {'output_bitwidth': 16}}})
+        self.apply(sim, {'layer_name_config': {'fc': {'output_bitwidth': 16}}})
         self.assertTrue(sim.qc_quantize_op_dict['fc_terminal'].enabled)
         self.assertEqual(sim.qc_quantize_op_dict['fc_terminal'].bitwidth, 16)
         for name in (group['gemm_input'], group['gemm_output']):
@@ -150,7 +157,7 @@ class ConfigurationPrecedenceTest(unittest.TestCase):
 
 
 class InstanceNormConfigurationTest(unittest.TestCase):
-    SETTINGS = {'layer_type_config': {
+    LEGACY_SETTINGS = {'layer_type_config': {
         'QuantizedInstanceNorm1d': {'output_bitwidth': 4},
         'QuantizedInstanceNorm2d': {'output_bitwidth': 16},
         'QuantizedInstanceNorm3d': {'output_bitwidth': 8},
@@ -158,6 +165,9 @@ class InstanceNormConfigurationTest(unittest.TestCase):
 
     def setUp(self):
         self.fixture = fixtures.OnnxFixture(self)
+        config = json.loads(self.fixture.config.read_text())
+        config['op_type']['InstanceNormalization'] = {'output_bitwidth': 16}
+        self.fixture.config.write_text(json.dumps(config))
         self.index = 0
 
     def sim(self, shape, *, unbatched=False, unknown_rank=False):
@@ -180,23 +190,24 @@ class InstanceNormConfigurationTest(unittest.TestCase):
         return pipeline.create_onnx_ptq_sim(source, feed, config_file=str(self.fixture.config),
             quant_scheme='tf', work_dir=self.fixture.path / f'norm-{self.index}')
 
-    def test_instance_norm_dimensions_select_the_matching_node_rank(self):
+    def test_instance_norm_type_baseline_and_named_override_apply_at_each_rank(self):
         for shape, bits in (([1, 2, 3], 4), ([1, 2, 3, 3], 16), ([1, 2, 3, 3, 3], 8)):
             with self.subTest(shape=shape):
                 sim = self.sim(shape)
-                self.fixture.apply_config(sim, self.SETTINGS)
+                self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, 16)
+                self.fixture.apply_config(sim, {'layer_name_config': {'norm': {'output_bitwidth': bits}}})
                 self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, bits)
 
-    def test_unbatched_export_uses_the_instance_norm_node_input_rank(self):
+    def test_unbatched_instance_norm_inherits_the_same_type_baseline(self):
         sim = self.sim([2, 3, 3], unbatched=True)
-        self.fixture.apply_config(sim, self.SETTINGS)
         self.assertEqual(sim.qc_quantize_op_dict['normalized'].bitwidth, 16)
 
-    def test_unknown_rank_rejects_non_equivalent_aliases_before_mutation(self):
+    def test_unknown_rank_with_retired_aliases_warns_and_keeps_baseline(self):
         sim = self.sim([1, 2, 3, 3], unknown_rank=True)
         before = {name: (q.enabled, q.bitwidth) for name, q in sim.qc_quantize_op_dict.items()}
-        with self.assertRaisesRegex(ValueError, 'ambiguous JSON2 aliases for InstanceNormalization'):
-            self.fixture.apply_config(sim, self.SETTINGS)
+        with self.assertLogs('rx_met.config', level='WARNING') as logs:
+            self.fixture.apply_config(sim, self.LEGACY_SETTINGS)
+        self.assertIn('layer_type_config', '\n'.join(logs.output))
         self.assertEqual({name: (q.enabled, q.bitwidth) for name, q in sim.qc_quantize_op_dict.items()}, before)
 
 

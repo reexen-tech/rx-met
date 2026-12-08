@@ -73,7 +73,7 @@ class OnnxArtifactsTest(unittest.TestCase):
                     'default_bitwidth': {'weight': 16, 'output': 16},
                     'layer_name_config': {
                         'producer': {'output_bitwidth': 16},
-                        'matmul': {'input_bitwidths': [8, 8], 'output_bitwidth': 16},
+                        'matmul': {'input_bitwidth': [8, 8], 'output_bitwidth': 16},
                     },
                 })
                 sim.compute_encodings([feed, {'x': feed['x'] * 1.5}])
@@ -142,7 +142,7 @@ class OnnxArtifactsTest(unittest.TestCase):
 
     def test_pipeline_preserves_explicitly_disabled_bias_with_or_without_po2(self):
         config = json.loads(self.config.read_text())
-        config['params']['bias'] = {'is_quantized': 'False'}
+        config['defaults']['params']['bias']['is_quantized'] = 'False'
         self.config.write_text(json.dumps(config))
         model_path = self.path / 'disabled-bias.onnx'
         onnx.save(make_graph(), model_path)

@@ -108,7 +108,7 @@ class StageActivationPortsTest(unittest.TestCase):
         from aimet_torch.v2.quantsim import QuantizationSimModel
         from tests.support.paths import REPO_ROOT
 
-        config = REPO_ROOT / 'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'
+        config = REPO_ROOT / 'examples/config/base_config.json'
         sim = QuantizationSimModel(nn.Sequential(nn.Linear(2, 2)), torch.ones(1, 2),
                                    quant_scheme='tf', config_file=str(config))
         layer = sim.model[0]

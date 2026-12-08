@@ -74,8 +74,8 @@ PO2_TOLERANCE = 0.02
 BIAS_BITWIDTH = 32
 
 # 分别控制 QuantSim 的基础量化规则和各层的混合精度。
-CONFIG_FILE = _HERE / "config" / "mrnn_quantsim_config_custom_mixed_precision_v2.json"
-BITWIDTH_CONFIG_FILE = _HERE / "config" / "quick_start_full_quant.json"
+CONFIG_FILE = _HERE / "config" / "base_config.json"
+BITWIDTH_CONFIG_FILE = _HERE / "config" / "node_override_config.json"
 OUTPUT_DIR = Path.cwd() / "output" / "quick_start_onnx_ptq"
 DEVICE = "cuda"
 CALIB_LIMIT = None
@@ -466,6 +466,10 @@ def _run_onnx_ptq(run, args) -> None:
             "device": args.device,
             "model": str(model_path),
             "input_shapes": input_shapes,
+            "quantization_rules": artifacts["quantization_rules"],
+            "quantization_report": sim._rx_quantization_report,
+            "config_warnings": sim._rx_quantization_rules.diagnostics.messages,
+            "coverage": artifacts["coverage"],
             "calibration_dir": str(calib_dir.resolve()),
             "calibration_count": len(feeds),
             "calibration_sha256": hashlib.sha256(b"".join(

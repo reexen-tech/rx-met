@@ -31,8 +31,8 @@ from quant_lstm import QuantLSTM
 from tests.support.paths import REPO_ROOT as ROOT
 
 
-BASE_CONFIG = ROOT / 'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'
-MIXED_CONFIG = ROOT / 'examples/config/quick_start_full_quant.json'
+BASE_CONFIG = ROOT / 'examples/config/base_config.json'
+MIXED_CONFIG = ROOT / 'examples/config/node_override_config.json'
 
 
 def quantizer_record(name):
@@ -201,11 +201,10 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
                     self.assertTrue(torch.isfinite(sim.model(x)).all())
 
     def test_workflow_overrides_initial_native_policy_before_generic_conversion(self):
-        config = json.loads(MIXED_CONFIG.read_text())
-        config['GRU_config']['default_config'].update(
-            use_po2_scale=True, po2_method='round', po2_tolerance=0.02)
-        config['LSTM_config']['quant_config'].update(
-            scale_mode='pot2', po2_method='round', po2_tolerance=0.02)
+        config = {'layer_name_config': {
+            'gru': {'default_config': {'use_po2_scale': True, 'po2_method': 'round', 'po2_tolerance': 0.02}},
+            'lstm': {'quant_config': {'scale_mode': 'pot2', 'po2_method': 'round', 'po2_tolerance': 0.02}},
+        }}
         path = self.directory / 'initial-policy.json'
         path.write_text(json.dumps(config))
         for device in self.devices:
@@ -248,9 +247,10 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
                 self.assertEqual(ordinary, collect_quantizer_info(sim.model))
 
     def test_old_native_wheel_config_fails_before_ordinary_bitwidth_changes(self):
-        config = json.loads(MIXED_CONFIG.read_text())
-        config['layer_type_config']['QuantizedLinear']['weight_bitwidth'] = 4
-        config['GRU_config']['default_config']['po2_tolerance'] = 0.0
+        config = {'layer_name_config': {
+            'proj': {'weight_bitwidth': 4},
+            'gru': {'default_config': {'po2_tolerance': 0.0}},
+        }}
         path = self.directory / 'requires-policy-support.json'
         path.write_text(json.dumps(config))
         for device in self.devices:
@@ -371,8 +371,7 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
                         sim.model(x * 0.6)
                     name, module = next((name, module) for name, module in sim.model.named_modules()
                                         if isinstance(module, Add))
-                    self.assertIsNotNone(module.input_quantizers[0])
-                    self.assertFalse(module.input_quantizers[0].is_initialized())
+                    self.assertIsNone(module.input_quantizers[0])
                     self.assertIsNotNone(module.input_quantizers[1])
                     self.assertTrue(module.input_quantizers[1].is_initialized())
                     targets = dict(named_generic_quantizers(sim.model))
@@ -391,7 +390,7 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
             for kind in (QuantGRU, QuantLSTM):
                 with self.subTest(device=device, operator=kind.__name__):
                     module = kind(4, 4, batch_first=True).to(device).eval()
-                    module.load_bitwidth_config(str(MIXED_CONFIG), verbose=False)
+                    module.load_bitwidth_config(str(BASE_CONFIG), verbose=False)
                     x = torch.linspace(-1.3, 1.7, 12, device=device).reshape(1, 3, 4)
                     with module.calibration_context():
                         module(x)
@@ -584,7 +583,8 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
                         self.assertTrue(entry[f'is_{op.onnx_type}'])
                         self.assertEqual(entry['input']['0']['bitwidth'], 8)
                         if op.onnx_type == 'LSTM':
-                            self.assertEqual(entry['internal_ops']['cell_state']['output'][0]['bitwidth'], 16)
+                            bits = 16 if name == 'lstms.0' else 8
+                            self.assertEqual(entry['internal_ops']['cell_state']['output'][0]['bitwidth'], bits)
                     fresh, _ = self.sim(kind, device, ordinary=ordinary, calibrate=False)
                     quantizer_keys = self.quantizer_state_keys(sim.model)
                     weights = {name: value for name, value in sim.model.state_dict().items()
@@ -621,8 +621,8 @@ class BiasAlignmentRangeTest(unittest.TestCase):
         model=BiasedLayer(convolution).cuda().eval()
         expected=model(x).detach()
         sim=QuantizationSimModel(prepare_model(model),x,quant_scheme='tf',
-            config_file=str(root/'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'))
-        apply_mixed_precision_bitwidth(sim.model,str(root/'examples/config/quick_start_full_quant.json'),verbose=False)
+            config_file=str(root/'examples/config/base_config.json'))
+        apply_mixed_precision_bitwidth(sim.model,str(root/'examples/config/node_override_config.json'),verbose=False)
         with torch.no_grad(), compute_encodings(sim.model):
             sim.model(x)
             # Keep the output grid away from its own clipping boundary, so this

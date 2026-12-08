@@ -15,7 +15,7 @@ from tests.support.paths import REPO_ROOT
 from tests.support.recurrent import gru_graph, lstm_graph
 
 
-CONFIG = REPO_ROOT / 'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'
+CONFIG = REPO_ROOT / 'examples/config/base_config.json'
 PROVIDERS = ('CUDAExecutionProvider', 'CPUExecutionProvider')
 
 

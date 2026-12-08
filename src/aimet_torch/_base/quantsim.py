@@ -307,8 +307,17 @@ class _QuantizationSimModelBase(_QuantizationSimModelInterface):
         config_file: str = None,
         default_data_type: QuantizationDataType = QuantizationDataType.int,
     ):
+        from aimet_common.rx_config import AimetConfigPath
+
+        public_source = None
+        if isinstance(config_file, AimetConfigPath):
+            public_source = config_file.snapshot_source(
+                default_output_bw=default_output_bw,
+                default_param_bw=default_param_bw,
+                default_data_type=getattr(default_data_type, "name", str(default_data_type)),
+            )
         config_file = _get_config_file(config_file)
-        get_run().snapshot_config(config_file, 'quantsim')
+        get_run().snapshot_config(config_file if public_source is None else public_source, 'quantsim')
 
         if not isinstance(dummy_input, (tuple, list)):
             dummy_input = (dummy_input,)

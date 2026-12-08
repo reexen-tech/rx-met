@@ -67,14 +67,22 @@ class IoConfigurationPrecedenceTest(unittest.TestCase):
         from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
         from aimet_torch.v2.quantsim import QuantizationSimModel
 
+        baseline = json.loads(self.fixture.config.read_text())
+        off = {"is_input_quantized": "False", "is_output_quantized": "False"}
         cases = (
-            {"layer_type_config": {"QuantizedSigmoid": {"disable_quantization": True}}},
-            {"layer_name_config": {"gate": {"disable_quantization": True}}},
-            {"layer_name_config": {"g*": {"disable_quantization": True}}},
-            {"default_config": {"disable_quantization": True}},
+            ("type", {}),
+            ("name", {"layer_name_config": {"gate": {"disable_quantization": True}}}),
+            ("pattern", {"layer_name_config": {"g*": {"disable_quantization": True}}}),
+            ("defaults", {}),
         )
-        for settings in cases:
-            with self.subTest(settings=settings):
+        for scope, settings in cases:
+            with self.subTest(scope=scope):
+                config = copy.deepcopy(baseline)
+                if scope == "type":
+                    config["op_type"]["Sigmoid"] = off
+                elif scope == "defaults":
+                    config["defaults"]["activations"].update(off)
+                self.fixture.config.write_text(json.dumps(config))
                 path = self.config(settings)
                 sim, model, feed = self.gate()
                 reference = QuantizationSimModel(prepare_model(SigmoidGate().eval()),
@@ -88,13 +96,12 @@ class IoConfigurationPrecedenceTest(unittest.TestCase):
                     self.assert_gate_disabled(sim)
 
     def test_disabled_sigmoid_does_not_disable_enabled_shared_consumer(self):
-        aliases = {"Relu": "QuantizedReLU", "Concat": "QuantizedConcat", "MatMul": "QuantizedMatMul"}
-        for kind, alias in aliases.items():
+        for kind in ("Relu", "Concat", "MatMul"):
             with self.subTest(kind=kind):
                 sim, model, feed = self.gate(kind)
-                path = self.config({"layer_type_config": {
-                    "QuantizedSigmoid": {"disable_quantization": True},
-                    alias: {"input_bitwidth": 8, "output_bitwidth": 16},
+                path = self.config({"layer_name_config": {
+                    "gate": {"disable_quantization": True},
+                    "other": {"input_bitwidth": 8, "output_bitwidth": 16},
                 }})
                 self.apply(sim, path)
                 pipeline.force_model_io_quantizers(sim, model)
@@ -117,12 +124,12 @@ class IoConfigurationPrecedenceTest(unittest.TestCase):
                 self.assertTrue(all(item["max_abs"] == 0 for item in report))
 
     def test_disabling_local_concat_or_matmul_keeps_sigmoid_enabled(self):
-        for kind, alias in (("Concat", "QuantizedConcat"), ("MatMul", "QuantizedMatMul")):
+        for kind in ("Concat", "MatMul"):
             with self.subTest(kind=kind):
                 sim, model, _ = self.gate(kind)
-                self.apply(sim, self.config({"layer_type_config": {
-                    "QuantizedSigmoid": {"input_bitwidth": 8, "output_bitwidth": 16},
-                    alias: {"disable_quantization": True},
+                self.apply(sim, self.config({"layer_name_config": {
+                    "gate": {"input_bitwidth": 8, "output_bitwidth": 16},
+                    "other": {"disable_quantization": True},
                 }}))
                 pipeline.force_model_io_quantizers(sim, model)
                 other = sim.connected_graph.get_all_ops()["other"]
@@ -134,41 +141,43 @@ class IoConfigurationPrecedenceTest(unittest.TestCase):
                 self.assertTrue(sim.qc_quantize_op_dict["gate_out"].enabled)
                 self.assertFalse(sim.qc_quantize_op_dict["x"].enabled)
 
-    def test_exact_type_and_pattern_enabling_exceptions_beat_lower_priority_disable(self):
-        cases = (
-            {"layer_type_config": {"QuantizedSigmoid": {"disable_quantization": True}},
-             "layer_name_config": {"gate": {"disable_quantization": False}}},
-            {"layer_type_config": {"QuantizedSigmoid": {"disable_quantization": False}},
-             "layer_name_config": {"g*": {"disable_quantization": True}}},
-            {"default_config": {"disable_quantization": True},
-             "layer_name_config": {"g*": {"disable_quantization": False}}},
-        )
-        for settings in cases:
-            with self.subTest(settings=settings):
+    def test_name_and_pattern_can_enable_ports_disabled_by_type_rules(self):
+        config = json.loads(self.fixture.config.read_text())
+        config["op_type"]["Sigmoid"] = {"is_input_quantized": "False", "is_output_quantized": "False"}
+        self.fixture.config.write_text(json.dumps(config))
+        on = {"is_input_quantized": True, "is_output_quantized": True}
+        for names in ({"gate": on, "g*": {"disable_quantization": True}}, {"g*": on}):
+            with self.subTest(names=names):
                 sim, model, _ = self.gate()
-                self.apply(sim, self.config(settings))
+                self.assert_gate_disabled(sim)
+                self.apply(sim, self.config({"layer_name_config": names}))
                 pipeline.force_model_io_quantizers(sim, model)
                 op = sim.connected_graph.get_all_ops()["gate"]
                 for q in (input_quantizer(sim, op, 0), sim.qc_quantize_op_dict["gate_out"]):
                     self.assertTrue(q.enabled)
                     self.assertNotIn(id(q), sim._rx_explicit_disabled_quantizers)
 
-    def test_explicit_activation_widths_restore_disabled_io_and_clear_markers(self):
+    def test_explicit_activation_enable_restores_disabled_io_and_clears_markers(self):
         from aimet_torch.model_preparer import prepare_model
         from aimet_torch.utils_rx import apply_mixed_precision_bitwidth
         from aimet_torch.v2.quantsim import QuantizationSimModel
 
+        config = json.loads(self.fixture.config.read_text())
+        config["op_type"]["Sigmoid"] = {"is_input_quantized": "False", "is_output_quantized": "False"}
+        self.fixture.config.write_text(json.dumps(config))
         sim, model, feed = self.gate()
         reference = QuantizationSimModel(prepare_model(SigmoidGate().eval()),
             torch.from_numpy(feed["x"]), config_file=str(self.fixture.config), quant_scheme="tf")
-        disabled = self.config({"layer_type_config": {
-            "QuantizedSigmoid": {"disable_quantization": True}}})
-        self.apply(sim, disabled)
-        apply_mixed_precision_bitwidth(reference.model, str(disabled), verbose=False)
+        widths = {"input_bitwidth": 8, "output_bitwidth": 16}
+        widths_only = self.config({"layer_name_config": {"gate": widths}})
+        self.apply(sim, widths_only)
+        apply_mixed_precision_bitwidth(reference.model, str(widths_only), verbose=False)
         pipeline.force_model_io_quantizers(sim, model)
         self.assert_gate_disabled(sim)
-        enabled = self.config({"layer_type_config": {
-            "QuantizedSigmoid": {"input_bitwidth": 8, "output_bitwidth": 16}}})
+        self.assertIsNone(reference.model.gate.input_quantizers[0])
+        self.assertIsNone(reference.model.gate.output_quantizers[0])
+        enabled = self.config({"layer_name_config": {"gate": {
+            **widths, "is_input_quantized": True, "is_output_quantized": True}}})
         self.apply(sim, enabled)
         apply_mixed_precision_bitwidth(reference.model, str(enabled), verbose=False)
         op = sim.connected_graph.get_all_ops()["gate"]
@@ -185,8 +194,8 @@ class IoConfigurationPrecedenceTest(unittest.TestCase):
 
     def test_disabled_layer_exports_complete_artifacts_and_reloads(self):
         sim, model, feed = self.gate()
-        self.apply(sim, self.config({"layer_type_config": {
-            "QuantizedSigmoid": {"disable_quantization": True}}}))
+        self.apply(sim, self.config({"layer_name_config": {
+            "gate": {"disable_quantization": True}}}))
         pipeline.force_model_io_quantizers(sim, model)
         self.assert_gate_disabled(sim)
         sim.compute_encodings([feed])
@@ -214,8 +223,8 @@ class IoConfigurationPrecedenceTest(unittest.TestCase):
         active = json.loads(active_path.read_text())
         output_record = next(entry for entry in active["activation_encodings"] if entry["name"] == "gate_out")
         sim, model, feed = self.gate()
-        self.apply(sim, self.config({"layer_type_config": {
-            "QuantizedSigmoid": {"disable_quantization": True}}}))
+        self.apply(sim, self.config({"layer_name_config": {
+            "gate": {"disable_quantization": True}}}))
         pipeline.force_model_io_quantizers(sim, model)
         sim.compute_encodings([feed])
         apply_power_of_2_workflow(sim, align_bias_scale=False, verbose=False)
@@ -259,12 +268,13 @@ class IoConfigurationPrecedenceTest(unittest.TestCase):
         source._export_encodings(str(path))
         raw = json.loads(path.read_text())
         raw.pop("rx_quantization_overrides", None)
+        raw.pop("rx_port_exclusions", None)
         path.write_text(json.dumps(raw))
         expected, _ = CompilerEncodingConverter(source, model).convert()
 
         target, _, _ = self.gate()
-        self.apply(target, self.config({"layer_type_config": {
-            "QuantizedSigmoid": {"disable_quantization": True}}}))
+        self.apply(target, self.config({"layer_name_config": {
+            "gate": {"disable_quantization": True}}}))
         pipeline.force_model_io_quantizers(target, model)
         self.assert_gate_disabled(target)
         self.assertIn("gate", target._excluded_layer_names)
@@ -321,8 +331,8 @@ class IoConfigurationPrecedenceTest(unittest.TestCase):
         providers = ("CUDAExecutionProvider", "CPUExecutionProvider")
         sim = pipeline.create_onnx_ptq_sim(model, feed, config_file=str(self.fixture.config),
             quant_scheme="tf", providers=providers, work_dir=self.fixture.path / "native")
-        self.apply(sim, self.config({"layer_type_config": {
-            "QuantizedSigmoid": {"disable_quantization": True}}}))
+        self.apply(sim, self.config({"layer_name_config": {
+            "gate": {"disable_quantization": True}}}))
         pipeline.force_model_io_quantizers(sim, model)
         self.assert_gate_disabled(sim)
         self.assertFalse(sim.qc_quantize_op_dict["x"].enabled)

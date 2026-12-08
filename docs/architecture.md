@@ -212,8 +212,8 @@ QuantGRU 的 CUDA `quant_storage_dtype` 选择独立的 FP32 或 INT32 载体计
 | --- | --- | --- |
 | Python 兼容范围与包依赖 | `pyproject.toml` | Python 构建模块 |
 | CPU/CUDA 变体与精确依赖 | `docker/variants.json` | 依赖工具和 Docker 构建模块 |
-| QuantSim 基础配置 | `examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json` | PyTorch 与 ONNX QuantSim |
-| 混合精度与循环层配置 | `examples/config/quick_start_full_quant.json` | PyTorch 与 ONNX 混合精度适配器、QuantGRU / QuantLSTM |
+| QuantSim 基础配置 | `examples/config/base_config.json` | PyTorch 与 ONNX QuantSim |
+| 节点例外 | `examples/config/node_override_config.json` | PyTorch 与 ONNX 按名称逐字段覆盖，整类原生配置见 JSON1 |
 
 `scripts/dependencies.py lock` 根据 `docker/variants.json` 生成
 `docker/docker-bake.hcl` 和 `docker/requirements/*.lock`。生成文件由一致性测试校验。

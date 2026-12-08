@@ -10,6 +10,8 @@ import math
 from pathlib import Path
 import re
 import struct
+from typing import Any
+import warnings
 
 
 try:
@@ -36,6 +38,107 @@ except ModuleNotFoundError as error:
 
     def logged_operation(function):
         return function
+
+def _strict_json_loads(text: str) -> dict[str, Any]:
+    def reject_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"JSON 包含重复 key: {key}")
+            result[key] = value
+        return result
+
+    value = json.loads(text, object_pairs_hook=reject_duplicates)
+    if not isinstance(value, dict):
+        raise ValueError("JSON 根必须是 object")
+    return value
+
+
+def _json_source(value: dict[str, Any] | str | Path | None) -> str:
+    if value is None:
+        return '{"schema_version":1}'
+    if isinstance(value, dict):
+        return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    if isinstance(value, Path):
+        return value.read_text(encoding="utf-8")
+    stripped = value.lstrip()
+    if stripped.startswith("{"):
+        return value
+    return Path(value).read_text(encoding="utf-8")
+
+
+def _merge_stage_overrides(base, overrides, path="", *, reject_conflicts=True):
+    merged = dict(base)
+    for key, value in overrides.items():
+        location = f"{path}.{key}" if path else key
+        if key in merged:
+            previous = merged[key]
+            if isinstance(previous, dict) and isinstance(value, dict):
+                value = _merge_stage_overrides(
+                    previous, value, location, reject_conflicts=reject_conflicts
+                )
+            elif reject_conflicts and previous != value:
+                raise ValueError(f"Conflicting LSTM legacy and current settings for {location}")
+        merged[key] = value
+    return merged
+
+
+def _stage_quantization_config(section):
+    notes = {"comment", "description", "examples"}
+    if not isinstance(section, dict):
+        raise ValueError("LSTM_config must be an object")
+    allowed = {"quantization_config", "operator_config", "use_quantization", "quant_config"}
+    unknown = set(section) - allowed - notes
+    if unknown:
+        raise ValueError(f"Unknown LSTM_config fields: {sorted(unknown)}")
+    options = section.get("quantization_config", {})
+    if not isinstance(options, dict):
+        raise ValueError("LSTM quantization_config must be an object")
+    fields = {"use_quantization", "scale_mode", "po2_method", "po2_tolerance"}
+    unknown = set(options) - fields - notes
+    if unknown:
+        raise ValueError(f"Unknown LSTM quantization_config fields: {sorted(unknown)}")
+    if "use_quantization" in section:
+        warnings.warn(
+            "LSTM use_quantization has moved to quantization_config.use_quantization.",
+            FutureWarning, stacklevel=3,
+        )
+    enabled = None
+    for block in (section, options):
+        if "use_quantization" not in block:
+            continue
+        requested = block["use_quantization"]
+        if not isinstance(requested, bool):
+            raise ValueError("LSTM quantization_config.use_quantization must be boolean")
+        if enabled is not None and enabled != requested:
+            raise ValueError("Conflicting LSTM settings for use_quantization and quantization_config.use_quantization")
+        enabled = requested
+
+    settings = {key: options[key] for key in fields - {"use_quantization"} if key in options}
+    if "operator_config" in section:
+        points = section["operator_config"]
+        if not isinstance(points, dict):
+            raise ValueError("LSTM operator_config must be an object")
+        operators = {}
+        for name, point in points.items():
+            if name in notes:
+                continue
+            if not isinstance(point, dict):
+                raise ValueError(f"LSTM operator_config.{name} must be an object")
+            operators[name] = {key: value for key, value in point.items() if key not in notes}
+        if operators:
+            settings["operators"] = operators
+    if "quant_config" in section:
+        warnings.warn(
+            "LSTM quant_config is deprecated. Use quantization_config and operator_config.",
+            FutureWarning, stacklevel=3,
+        )
+        legacy = _strict_json_loads(_json_source(section["quant_config"]))
+        settings = _merge_stage_overrides(legacy, settings)
+    else:
+        settings = {"schema_version": 1, **settings} if settings else None
+    return enabled, settings
+
 
 def _validate_po2_policy(method, tolerance):
     if not isinstance(method, str) or method not in {"round", "cover_range"}:
@@ -204,23 +307,17 @@ class LSTMAimetIntegration:
 
     @logged_operation
     def load_bitwidth_config(self, config_file, verbose: bool = False) -> None:
-        """Read LSTM_config from a full stage config (mapping or JSON path)."""
-        config = config_file if isinstance(config_file, dict) else json.loads(
+        """Read the LSTM quantization_config and operator_config from a stage config."""
+        config = config_file if isinstance(config_file, dict) else _strict_json_loads(
             Path(config_file).read_text(encoding="utf-8"))
         section = config.get("LSTM_config")
         if section is None:
             return
-        if not isinstance(section, dict):
-            raise ValueError("LSTM_config must be an object")
-        unknown = set(section) - {"use_quantization", "quant_config", "comment"}
-        if unknown:
-            raise ValueError(f"Unknown LSTM_config fields: {sorted(unknown)}")
-        enabled = section.get("use_quantization", self.use_quantization)
-        if not isinstance(enabled, bool):
-            raise ValueError("LSTM_config.use_quantization must be boolean")
-        if "quant_config" in section:
-            self.load_quant_config(section["quant_config"])
-        self.use_quantization = enabled
+        enabled, settings = _stage_quantization_config(section)
+        if settings is not None:
+            self.load_quant_config(settings)
+        if enabled is not None:
+            self.use_quantization = enabled
         with log_details(verbose):
             print(f"[QuantLSTM] {getattr(self, '_module_name', '')}: configuration loaded")
 

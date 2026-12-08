@@ -59,8 +59,8 @@ device = torch.device("cuda")  # CPU PTQ 改为 "cpu"
 fp_checkpoint = Path("/models/model_fp.pth")
 output_root = Path("output/my_model")
 config_dir = Path("/opt/rx-met/examples/config")
-base_config = config_dir / "mrnn_quantsim_config_custom_mixed_precision_v2.json"
-bitwidth_config = config_dir / "quick_start_full_quant.json"
+base_config = config_dir / "base_config.json"
+bitwidth_config = config_dir / "node_override_config.json"
 
 train_loader, calibration_loader, validation_loader = make_loaders()
 model = build_model().to(device).eval()
@@ -132,7 +132,7 @@ FX 参数及多输入模型时，先核对[图准备与导出约束](Export_and_
 
 按单个算子调整位宽时，先查询本次 `sim.model` 的完整模块名并确认输入关系，再修改
 项目 JSON 的 `layer_name_config`；名称查找、配置示例和生效校验见
-[按单个 PyTorch 算子设置位宽](Quant_config.md#按单个-pytorch-算子设置位宽)。
+[混合精度配置](Quant_config.md#混合精度配置)。
 
 ### 静态矩阵乘法
 
@@ -150,9 +150,8 @@ hook 时，整个模型跳过静态 MatMul 规范化；工具不能假定 hook �
 MatMul 不转为 Linear。运行目录的 `config/static_matmul.json` 记录已转换节点、
 原常量来源、形状、方向及权重轴。
 
-原节点名称保留用于定位，JSON2 按当前 QuantizedLinear 类型及 weight/input 角色配置；
-旧双端口特殊规则应删除，具体见
-[静态 MatMul 配置](Quant_config.md#静态-matmul-的角色配置)。转换后的量化模型状态
+转换后用 JSON1 的 `op_type.Gemm` 配置整类规则，JSON2 按实际模块名覆盖权重或激活端口。
+配置和校准行为见[静态 MatMul 配置](Quant_config.md#静态-matmul-的角色配置)。转换后的量化模型状态
 具有新的权重与量化器名称；旧逐张量网格需要重新校准，不能直接用来恢复新的逐通道配方。
 导出图和检查点的对应关系见[静态 MatMul 导出](Export_and_reload.md#静态-matmul)。
 

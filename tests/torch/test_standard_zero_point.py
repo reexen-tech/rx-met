@@ -26,7 +26,7 @@ class TorchStandardZeroPointExportTest(unittest.TestCase):
             def forward(self, x):
                 return self.linear(x)
 
-        config = REPO_ROOT / 'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'
+        config = REPO_ROOT / 'examples/config/base_config.json'
         torch.manual_seed(42)
         model = Model().eval()
         x = torch.tensor([[-.75, -.125, .25, 1.]])

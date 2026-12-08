@@ -249,7 +249,8 @@ class KwsExampleWorkflowTest(unittest.TestCase):
                         assert_recurrent_encoding_schema(self, encodings['activation_encodings'][node.name])
                         if rnn_type == 'lstm':
                             layer = encodings['activation_encodings'][node.name]
-                            self.assertEqual(layer['internal_ops']['cell_state']['output'][0]['dtype'], 'INT16')
+                            dtype = 'INT16' if node.name == 'lstms.0' else 'INT8'
+                            self.assertEqual(layer['internal_ops']['cell_state']['output'][0]['dtype'], dtype)
                             for field in ('internal_ops', 'internal_ops_reverse'):
                                 for item in layer[field].values():
                                     scales = torch.as_tensor(item['output'][0]['scale'])

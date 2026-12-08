@@ -24,7 +24,7 @@ from aimet_torch.rx_export.export_onnx_json import export_onnx_json
 from tests.support.paths import REPO_ROOT
 
 
-CONFIG = REPO_ROOT / 'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'
+CONFIG = REPO_ROOT / 'examples/config/base_config.json'
 
 
 class RecurrentPair(nn.Module):
@@ -52,7 +52,7 @@ class NativeRecurrentStateTest(unittest.TestCase):
 
     def sim(self, gru_enabled, lstm_enabled):
         sim = QuantizationSimModel(prepare_model(RecurrentPair().cuda().eval()), self.x,
-                                    quant_scheme='tf', config_file=str(CONFIG))
+                                    quant_scheme='tf', config_file=None)
         config = self.directory / 'stage-config.json'
         config.write_text(json.dumps({
             'GRU_config': {'default_config': {'disable_quantization': not gru_enabled}},

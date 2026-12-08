@@ -50,6 +50,16 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
             self.assertEqual(record['config'][name]['path'], f'config/{name}.json')
             self.assertEqual(record['config'][name]['sha256'], runtime._sha256(snapshot))
 
+    def assert_config_match(self, root, node, output_bitwidth):
+        text = (root / 'run.log').read_text()
+        matches = [json.loads(line.split('quantization_config_match ', 1)[1])
+                   for line in text.splitlines() if 'quantization_config_match ' in line]
+        self.assertIn('quantization_config_applied ', text)
+        self.assertEqual(len(matches), 1)
+        match = matches[0]
+        self.assertEqual((match['node'], match['rule']), (node, node))
+        self.assertEqual(match['effective']['outputs'][0]['bitwidth'], output_bitwidth)
+
     def test_onnx_details_are_written_when_verbose_is_false(self):
         from aimet_onnx.rx_ptq.mixed_precision import apply_onnx_mixed_precision_bitwidth
         config = self.path / 'mixed.json'
@@ -58,41 +68,70 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
         with contextlib.redirect_stdout(console), runtime.execution(self.path / 'onnx') as run:
             sim, _ = self.fixture.sim()
             report = apply_onnx_mixed_precision_bitwidth(sim, str(config), verbose=False)
-        self.assertNotIn('应用混合精度位宽配置', console.getvalue())
+        self.assertNotIn('quantization_config_match', console.getvalue())
         self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, 16)
         self.assertEqual(report['name_matched'], 1)
-        text = (run.root / 'run.log').read_text()
-        self.assertIn('应用混合精度位宽配置', text)
-        self.assertIn('[name] fc', text)
+        self.assert_config_match(run.root, 'fc', 16)
         self.assert_config_snapshots(run.root, {'quantsim': self.fixture.config,
                                                 'config_file': config})
 
-    def test_quantsim_snapshots_resolved_config_once(self):
-        from aimet_common.quantsim_config.quantsim_config import _get_config_file
+    def config_sim(self, backend, **kwargs):
         from aimet_onnx.quantsim import QuantizationSimModel as OnnxQuantizationSimModel
-        for backend in ('torch', 'onnx'):
-            for label, config in (('explicit', str(self.fixture.config)),
-                                  ('implicit', None), ('alias', 'default')):
-                with self.subTest(backend=backend, config=config):
-                    source = Path(_get_config_file(config))
-                    resolver = contextlib.nullcontext()
-                    if backend == 'torch' and config in (None, 'default'):
-                        # Isolate alias snapshot coverage from default-config operator support.
-                        resolver = patch('aimet_torch._base.quantsim._get_config_file',
-                                         return_value=str(self.fixture.config))
-                        source = self.fixture.config
-                    with resolver, runtime.execution(self.path / f'{backend}-{label}') as run:
-                        if backend == 'torch':
-                            QuantizationSimModel(prepare_model(nn.Sequential(nn.Linear(4, 2)).eval()),
-                                                 torch.ones(1, 4), config_file=config, quant_scheme='tf')
-                        else:
-                            OnnxQuantizationSimModel(fixtures.make_graph(), dummy_input=self.fixture.feed,
-                                                     config_file=config, quant_scheme='tf')
-                    self.assert_config_snapshots(run.root, {'quantsim': source})
+        from aimet_onnx.rx_ptq.pipeline import create_onnx_ptq_sim
+
+        if backend == 'torch':
+            model = prepare_model(nn.Sequential(nn.Linear(4, 2)).eval())
+            return QuantizationSimModel(model, torch.ones(1, 4), quant_scheme='tf',
+                                        default_output_bw=16, **kwargs)
+        if backend == 'onnx':
+            return OnnxQuantizationSimModel(fixtures.make_graph(), dummy_input=self.fixture.feed,
+                                            activation_type='int16', quant_scheme='tf', **kwargs)
+        return create_onnx_ptq_sim(fixtures.make_graph(), self.fixture.feed, activation_type='int16',
+                                   quant_scheme='tf', **kwargs)
+
+    def test_quantsim_snapshots_path_and_rx_defaults_once(self):
+        for backend in ('torch', 'onnx', 'onnx_ptq'):
+            for label, kwargs in (('path', {'config_file': self.fixture.config}),
+                                  ('omitted', {}), ('none', {'config_file': None})):
+                with self.subTest(backend=backend, mode=label):
+                    with runtime.execution(self.path / f'{backend}-{label}') as run:
+                        sim = self.config_sim(backend, **kwargs)
+                    if backend == 'torch':
+                        layer = sim.model.get_submodule('0')
+                        self.assertEqual(layer.output_quantizers[0].bitwidth, 16)
+                        self.assertEqual(layer.param_quantizers['weight'].bitwidth, 8)
+                        self.assertEqual(tuple(layer.param_quantizers['weight'].shape), (2, 1))
+                        self.assertIsNotNone(layer.param_quantizers['bias'])
+                    else:
+                        grids = sim.qc_quantize_op_dict
+                        self.assertEqual(grids['y'].bitwidth, 16)
+                        self.assertEqual(grids['w'].bitwidth, 8)
+                        self.assertTrue(grids['w'].quant_info.usePerChannelMode)
+                        self.assertTrue(grids['b'].enabled)
+                    if label != 'path':
+                        snapshot = run.root / 'config' / 'quantsim.json'
+                        document = json.loads(snapshot.read_text())
+                        self.assertEqual(document['graph_config']['params']['bias']['is_quantized'], 'True')
+                        expected = ({'default_output_bw': 16, 'default_param_bw': 8, 'default_data_type': 'int'}
+                                    if backend == 'torch' else {'activation_type': 'int16', 'param_type': 'int8'})
+                        self.assertEqual(document['constructor'], expected)
+                        self.assertEqual(set(run.record['config']), {'quantsim'})
+                        self.assertIsNone(run.record['config']['quantsim']['source'])
+                        self.assertEqual(run.record['config']['quantsim']['sha256'], runtime._sha256(snapshot))
+                    else:
+                        self.assert_config_snapshots(run.root, {'quantsim': self.fixture.config})
+
+    def test_public_config_file_requires_a_path_or_none(self):
+        for backend in ('torch', 'onnx', 'onnx_ptq'):
+            for config, error in (('default', FileNotFoundError), ('htp_v81', FileNotFoundError),
+                                  ('', FileNotFoundError), (self.path / 'missing.json', FileNotFoundError),
+                                  ({}, TypeError)):
+                with self.subTest(backend=backend, config=config), self.assertRaisesRegex(error, 'config_file'):
+                    self.config_sim(backend, config_file=config)
 
     def test_torch_details_do_not_change_return_values_or_quantizer_settings(self):
         config = self.path / 'torch-mixed.json'
-        config.write_text(json.dumps({'default_bitwidth': {'weight': 16, 'output': 16}}))
+        config.write_text(json.dumps({'layer_name_config': {'0': {'weight_bitwidth': 16, 'output_bitwidth': 16}}}))
         observed = []
         for verbose in (False, True):
             console = io.StringIO()
@@ -102,12 +141,12 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
             layer = sim.model.get_submodule('0')
             observed.append((report, layer.param_quantizers['weight'].bitwidth,
                              layer.output_quantizers[0].bitwidth))
-            self.assertIn('应用混合精度位宽配置', (run.root / 'run.log').read_text())
+            self.assert_config_match(run.root, '0', 16)
             self.assert_config_snapshots(run.root, {'quantsim': self.fixture.config,
                                                     'config_file': config})
-            if not verbose:
-                self.assertNotIn('应用混合精度位宽配置', console.getvalue())
+            self.assertEqual('quantization_config_match' in console.getvalue(), verbose)
         self.assertEqual(observed[0], observed[1])
+        self.assertEqual(observed[0][1:], (16, 16))
 
     def test_po2_file_comparison_preserves_quiet_return_contract_and_model_output(self):
         outputs = []
@@ -126,7 +165,7 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
     def test_operator_configuration_is_logged_without_console_details(self):
         from quant_gru import QuantGRU
         from quant_lstm import QuantLSTM
-        config = REPO_ROOT / 'examples/config/quick_start_full_quant.json'
+        config = REPO_ROOT / 'examples/config/base_config.json'
         for kind in (QuantGRU, QuantLSTM):
             console = io.StringIO()
             with contextlib.redirect_stdout(console), runtime.execution(self.path / kind.__name__) as run:
@@ -248,7 +287,7 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
         operator = module['QuantGRU'](4, 2, batch_first=True)
         console = io.StringIO()
         with contextlib.redirect_stdout(console):
-            operator.load_bitwidth_config(str(root / 'examples/config/quick_start_full_quant.json'), verbose=False)
+            operator.load_bitwidth_config(str(root / 'examples/config/base_config.json'), verbose=False)
         self.assertEqual(console.getvalue(), '')
         self.assertTrue(operator.use_quantization)
 
@@ -269,10 +308,15 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
 
         operator = Operator()
         console = io.StringIO()
-        with contextlib.redirect_stdout(console):
-            operator.load_bitwidth_config({'LSTM_config': {'use_quantization': True}}, verbose=False)
+        with patch('builtins.__import__', side_effect=without_aimet), contextlib.redirect_stdout(console):
+            with self.assertWarns(FutureWarning):
+                operator.load_bitwidth_config({'LSTM_config': {'use_quantization': True}}, verbose=False)
+            self.assertTrue(operator.use_quantization)
+            operator.load_bitwidth_config(
+                {'LSTM_config': {'quantization_config': {'use_quantization': False}}}, verbose=False
+            )
         self.assertEqual(console.getvalue(), '')
-        self.assertTrue(operator.use_quantization)
+        self.assertFalse(operator.use_quantization)
 
 
 if __name__ == '__main__':

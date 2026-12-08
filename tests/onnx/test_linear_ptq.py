@@ -109,7 +109,7 @@ class OnnxLinearPtqTest(unittest.TestCase):
         from aimet_onnx.rx_ptq.linear import linear_groups
 
         mixed = self.fixture.path / "linear-mixed.json"
-        mixed.write_text(json.dumps({"layer_type_config": {"QuantizedLinear": {
+        mixed.write_text(json.dumps({"layer_name_config": {"fc": {
             "weight_bitwidth": 8, "bias_bitwidth": 32,
             "input_bitwidth": 8, "output_bitwidth": 16}}}))
         for shape in ((32, 2), (2, 16, 2)):

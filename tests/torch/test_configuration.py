@@ -13,7 +13,7 @@ from aimet_torch.v2.quantsim import QuantizationSimModel
 from tests.support.paths import REPO_ROOT
 
 
-CONFIG = REPO_ROOT / "examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json"
+CONFIG = REPO_ROOT / "examples/config/base_config.json"
 
 
 class Reduction(nn.Module):
@@ -39,12 +39,11 @@ class TorchConfigurationTest(unittest.TestCase):
         self.path.write_text(json.dumps(document), encoding="utf-8")
         return str(self.path)
 
-    def test_builtin_defaults_construct_calibrate_and_execute(self):
+    def test_rx_defaults_construct_calibrate_and_execute(self):
         cases = (
             {},
             {"config_file": None},
-            {"config_file": "default"},
-            {"config_file": str(REPO_ROOT / "src/aimet_common/quantsim_config/default_config.json")},
+            {"config_file": str(CONFIG)},
         )
         for kwargs in cases:
             with self.subTest(**kwargs):
@@ -52,7 +51,8 @@ class TorchConfigurationTest(unittest.TestCase):
                     nn.Sequential(nn.Linear(4, 2)).eval(), self.x, quant_scheme="tf", **kwargs,
                 )
                 layer = sim.model[0]
-                self.assertIsNone(layer.param_quantizers["bias"])
+                self.assertIsNotNone(layer.param_quantizers["bias"])
+                self.assertEqual(tuple(layer.param_quantizers["weight"].shape), (2, 1))
                 sim.compute_encodings(lambda model: model(self.x))
                 for quantizer in (layer.param_quantizers["weight"],
                                   layer.input_quantizers[0], layer.output_quantizers[0]):
@@ -81,21 +81,26 @@ class TorchConfigurationTest(unittest.TestCase):
                 sim.compute_encodings(lambda model: model(self.x))
                 self.assertTrue(torch.isfinite(sim.model(self.x)).all())
 
-    def test_unknown_operator_names_and_unsupported_supergroups_are_rejected(self):
+    def test_unknown_operator_names_and_unsupported_supergroups_warn_and_continue(self):
         for name in ("Meen", "mean", "Convv"):
             with self.subTest(op_type=name):
-                with self.assertRaisesRegex(AssertionError, f"Unsupported op type '{name}'"):
-                    QuantizationSimModel(
+                with self.assertLogs("rx_met.config", level="WARNING") as logs:
+                    sim = QuantizationSimModel(
                         nn.Sequential(nn.Linear(4, 2)).eval(), self.x, quant_scheme="tf",
-                        config_file=self.config(op_type={name: {"is_output_quantized": "False"}}),
+                        config_file=self.config(op_type={
+                            name: {"is_output_quantized": "False"}, "Gemm": {"output_bitwidth": 16}}),
                     )
+                self.assertIn(f"op_type.{name}", "\n".join(logs.output))
+                self.assertEqual(sim.model[0].output_quantizers[0].bitwidth, 16)
         for name in ("Mean", "If", "Convv"):
             with self.subTest(supergroup=name):
-                with self.assertRaisesRegex(AssertionError, f"Unsupported op type '{name}'.*supergroups"):
-                    QuantizationSimModel(
+                with self.assertLogs("rx_met.config", level="WARNING") as logs:
+                    sim = QuantizationSimModel(
                         nn.Sequential(nn.Linear(4, 2)).eval(), self.x, quant_scheme="tf",
                         config_file=self.config(supergroups=[{"op_list": [name, "Relu"]}]),
                     )
+                self.assertTrue(any("supergroups[0].op_list" in entry and name in entry for entry in logs.output))
+                self.assertEqual(sim.model[0].output_quantizers[0].bitwidth, 8)
 
 
 if __name__ == "__main__":

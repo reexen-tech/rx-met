@@ -30,6 +30,14 @@ Python 不补充默认值。`QuantLSTM` 构造函数把 override 原文交给 C+
 - override 省略某个字段时，该字段使用默认文件中的值。
 - 示例显式传入的字段只影响该实例，不改变仓库默认文件。
 
+`load_bitwidth_config()` 读取模型配置中的 `LSTM_config`，其中
+`quantization_config` 设置启停和缩放策略，`operator_config` 按点位设置属性。
+例如，设置 `quantization_config.use_quantization` 为 `true` 并将
+`operator_config.cell_state.bitwidth` 设为 16，可启用该层量化并提高 cell state 位宽。
+LSTM 接口会为底层 override 填写版本。旧的外层 `use_quantization` 和 `quant_config`
+仍可由该入口读取，并提示迁移。下面的 schema 用于构造函数的 `quant_config`
+和独立的 `load_quant_config()`。
+
 ## 2. 顶层字段
 
 最小有效 override 为：
@@ -45,6 +53,9 @@ Python 不补充默认值。`QuantLSTM` 构造函数把 override 原文交给 C+
 | 字段 | 类型 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `schema_version` | integer | 是 | 无 | 当前只接受 `1` |
+| `scale_mode` | string | 否 | `"affine"` | 缩放模式，可设为 `"pot2"` |
+| `po2_method` | string | 否 | `"cover_range"` | Po2 scale 的取整策略，也可设为 `"round"` |
+| `po2_tolerance` | number | 否 | `0.02` | `cover_range` 判断是否接近 2 的幂的相对容差 |
 | `operators` | object | 否 | 18 个默认量化点 | key 是真实量化点名称 |
 
 未知字段、重复 JSON key、`null`、错误类型和非法枚举会直接失败。resolver 不忽略
@@ -84,7 +95,7 @@ Python 不补充默认值。`QuantLSTM` 构造函数把 override 原文交给 C+
 例如两组权重可设为 `4`，而输入、状态和内部激活保持 `8`，无需更换计算后端。
 权重和偏置固定 signed symmetric，所以支持 `2–32` 位；INT1 对称校准的正端点为
 零，UINT32 超出现有整数范围元数据，两者均在配置阶段拒绝。失败的配置不改变原模块。
-原 JSON 字段、结构和版本不变，`dtype` 仍使用 `INTn` / `UINTn`。
+校准参数交换文档的 `dtype` 使用 `INTn` 或 `UINTn`。
 
 Signed 量化在 CPU/CUDA 和 QAT 中均使用完整范围：INT8 `[-128,127]`、
 INT16 `[-32768,32767]`。除 bias 的训练余量规则外，signed `is_symmetric=true` 校准使用

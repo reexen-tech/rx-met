@@ -63,7 +63,6 @@ import onnx
 from aimet_common import quantsim
 from aimet_common.defs import QuantScheme, QuantizationDataType
 from aimet_common.onnx._utils import _is_htp_interpolation_op
-from aimet_common.quantsim_config.quantsim_config import _config_file_aliases
 from aimet_common.utils import deprecated, _red
 from aimet_torch._base.quantsim import (
     _QuantizationSimModelBase,
@@ -249,8 +248,7 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         default_param_bw (int, optional): Default bitwidth (4-31) to use for quantizing all layer parameters
             unless otherwise specified in the config file. (Default: 8)
         in_place (bool, optional): If True, then the given model is modified in-place into a quantized model. (Default: `False`)
-        config_file (str, optional): File path or alias of the configuration file.
-            Alias can be one of {{ {", ".join(_config_file_aliases.keys())} }} (Default: `"default"`)
+        config_file (str or Path, optional): Path to the JSON1 rules file. `None` uses the RX defaults.
         default_data_type (QuantizationDataType, optional): Default data type to use for quantizing all
             inputs, outputs and parameters unless otherwise specified in the config file.
             Possible options are QuantizationDataType.int and QuantizationDataType.float.
@@ -269,9 +267,12 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         default_output_bw: int = 8,
         default_param_bw: int = 8,
         in_place: bool = False,
-        config_file: Optional[str] = None,
+        config_file: Optional[Union[str, os.PathLike[str]]] = None,
         default_data_type: QuantizationDataType = QuantizationDataType.int,
     ):
+        from aimet_common.rx_config import QuantizationRules, resolve_json1_path
+
+        rx_rules = QuantizationRules(resolve_json1_path(config_file))
         if not quant_scheme:
             old_default = QuantScheme.post_training_tf_enhanced
             new_default = QuantScheme.min_max
@@ -284,6 +285,8 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
             warnings.warn(msg, DeprecationWarning, stacklevel=2)
             quant_scheme = new_default
 
+        if isinstance(quant_scheme, str):
+            quant_scheme = QuantScheme.from_str(quant_scheme)
         if rounding_mode:
             if rounding_mode == "nearest":
                 warnings.warn(
@@ -432,7 +435,12 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         # ===== PATCH END =====
 
 
-        with _register_zero3_forward_hooks(model, use_dummy_params=True):
+        from aimet_torch.rx_rules import apply_rules, trace_ports
+        with (
+            rx_rules.aimet_config_file("torch") as graph_file,
+            trace_ports(model) as ports,
+            _register_zero3_forward_hooks(model, use_dummy_params=True),
+        ):
             # NOTE: Register for the model is pre-partitioned by deepspeed zero3 or zero3-offload.
             #       Pre-partitioned models aren't runnable as-is, but are needed to to be initialized
             #       with `deepspeed.initialize` before running forward pass.
@@ -450,7 +458,7 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
                 default_output_bw=default_output_bw,
                 default_param_bw=default_param_bw,
                 in_place=in_place,
-                config_file=config_file,
+                config_file=graph_file,
                 default_data_type=default_data_type,
             )
 
@@ -512,6 +520,11 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         initialize_recurrent_simulation(
             self.model, quant_scheme, self._percentile_value, default_data_type
         )
+        self.model._rx_constructor_widths = (default_output_bw, default_param_bw)
+        self.model._rx_quant_scheme = quant_scheme
+        self.model._rx_percentile_value = self._percentile_value
+        self.model._rx_port_roles, self.model._rx_port_shapes = ports
+        apply_rules(self.model, rx_rules)
 
     # pylint: disable=arguments-differ
     @overload
@@ -581,7 +594,8 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
             args = (self.model, forward_pass_callback_args)
 
         # Run forward iterations so we can collect statistics to compute the appropriate encodings
-        with utils.in_eval_mode(self.model), torch.no_grad():
+        from aimet_torch.rx_rules import calibration
+        with utils.in_eval_mode(self.model), torch.no_grad(), calibration():
             with aimet_nn.compute_encodings(self.model):
                 _ = forward_pass_callback(*args)
 
@@ -647,6 +661,7 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         Set the percentile value to be used while computing encodings
         """
         self._percentile_value = percentile_value
+        self.model._rx_percentile_value = percentile_value
         for module in self.model.modules():
             if isinstance(module, QuantizerBase):
                 if isinstance(module.encoding_analyzer, PercentileEncodingAnalyzer):

@@ -673,47 +673,18 @@ def _set_weight_granularity(module, per_channel, name):
 
 @logged_operation
 def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = True) -> Dict[str, int]:
-    """
-    根据 JSON 配置文件应用混合精度位宽设置
-    
-    支持的配置项：
-    - weight_bitwidth: 权重位宽
-    - bias_bitwidth: 偏置位宽
-    - input_bitwidth: 输入位宽
-    - input_bitwidths: 按输入下标指定输入位宽，例如 [8, 16]
-    - output_bitwidth: 输出位宽
-    - param_bitwidth: 通用参数位宽，作用于所有非 weight/bias 的 param_quantizers 键
-                      （如 Snake2d 的 alpha、LayerNorm 的 gamma/beta 等）
-    - weight_symmetric: 权重对称量化 (True/False)
-    - output_symmetric: 输出对称量化 (True/False)
-    - input_symmetric: 输入对称量化 (True/False)
-    - param_symmetric: 通用参数对称量化 (True/False)，与 param_bitwidth 配合使用
-    - per_channel_quantization: 逐通道量化 (True/False)
-    - disable_quantization: 禁用量化 (True/False)
+    """在基础量化规则上应用 JSON2 节点例外。
 
-    Torch 侧扫 ``sim.model`` 的 ``Quantized*`` 模块。JSON 2 是通用类型清单：
-    当前模型没有、但已注册的 ``Quantized*`` 直接忽略（与 ONNX 一致）；未注册
-    且模型里也没有的 key 视为拼写错误并报错。ONNX 侧传入带
-    ``qc_quantize_op_dict`` 的 sim 时复用同一份 JSON，对不上的类型和
-    ``GRU_config`` 同样忽略。
-    
-    支持模式匹配（在 layer_name_config 中）：
-    - 使用 "*" 通配符匹配层名称
-    - 例如：
-      "*.seq_t.cells.0.weight_ih": {...}  匹配所有GRU的weight_ih层
-      "enc_seqs.*.seq_t.*": {...}         匹配所有encoder的GRU内部层
-    
-    配置优先级：
-    1. layer_name_config - 精确匹配（优先级最高）
-    2. layer_type_config（按类型匹配）
-    3. layer_name_config - 模式匹配
-    4. default_bitwidth（默认值）
-    
+    ``layer_name_config`` 使用准备后的 Torch 模块名或 ONNX 节点名。精确名优先，
+    通配规则取文件中的首条有效匹配。节点例外只覆盖显式填写的字段。
+    普通节点的启停和位宽分别设置，``input_bitwidth`` 可按输入下标填写列表。
+    GRU/LSTM 节点的配置按原生算子格式解析。
+
     Args:
-        sim_model: AIMET QuantizationSimModel.model
-        config_file: JSON 配置文件路径
+        sim_model: Torch 的 QuantizationSimModel.model 或 ONNX QuantSim
+        config_file: JSON2 配置文件路径
         verbose: 是否打印详细信息
-    
+
     Returns:
         统计字典，包含各类型层的设置数量
     """
@@ -725,6 +696,16 @@ def apply_mixed_precision_bitwidth(sim_model, config_file: str, verbose: bool = 
         return apply_onnx_mixed_precision_bitwidth(
             sim_model, config_file, verbose=verbose
         )
+
+    from aimet_torch.v2.nn import BaseQuantizationMixin
+    if (hasattr(sim_model, "_rx_quantization_rules") or any(
+            isinstance(module, BaseQuantizationMixin) or getattr(module, "owns_quantization", False)
+            for module in sim_model.modules())):
+        from aimet_common.rx_config import QuantizationRules
+        from aimet_torch.rx_rules import apply_rules
+        base = getattr(sim_model, "_rx_quantization_rules", None)
+        rules = base.with_nodes(config_file) if base else QuantizationRules(None, config_file)
+        return apply_rules(sim_model, rules, verbose=verbose)
 
     from aimet_common.mixed_precision import (
         QuantizerConfigPlan, default_layer_config, is_config_comment, select_layer_config,

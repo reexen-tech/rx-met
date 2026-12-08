@@ -12,8 +12,8 @@ import numpy as np
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CONFIG_FILE = ROOT / "examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json"
-BITWIDTH_CONFIG_FILE = ROOT / "examples/config/quick_start_full_quant.json"
+CONFIG_FILE = ROOT / "examples/config/base_config.json"
+BITWIDTH_CONFIG_FILE = ROOT / "examples/config/node_override_config.json"
 FILENAME_PREFIX = "att_mh_rnn_kws_ptq"
 QUANT_SCHEME = "percentile"
 PERCENTILE_VALUE = 99.99

@@ -67,8 +67,8 @@ NPZ，键必须与 ONNX 输入名完全一致，不得缺失或增加键。多�
 `same_kind` 转换，整数输入还检查取值范围。准备数据时应直接使用模型要求的 dtype，
 避免转换导致精度变化或溢出；字符串、对象和非有限值不能作为校准输入。
 
-需要自定义配置时，传入 `--config-file /workspace/config/base.json` 和
-`--quant-config /workspace/config/bitwidth.json`。两份配置的职责与规则见
+需要自定义配置时，基础配置用 `--config-file /workspace/config/base.json`，节点例外用
+`--quant-config /workspace/config/bitwidth.json`。两个选项可以独立指定。两份配置的职责与规则见
 [量化配置参考](Quant_config.md)，默认配置见后文的配置说明。
 
 脚本默认查找校准目录旁的 `val/`，可用 `--validation-dir /datasets/my_model/val`
@@ -137,12 +137,15 @@ ONNX 示例从 Speech Commands v0.02 抽样并提取 MFCC，数据集和前处�
 无法推导 dtype、rank 或维度时会报错。重载检查使用磁盘中已有的标注。
 
 ONNX 的 `aimet_onnx.rx_ptq.export_onnx_json()` 返回 `onnx`、`encodings`、`aimet_encodings`
-路径及 `coverage`、`onnx_shapes` 报告；原入口 `export_onnx_compiler_artifacts()` 保留原参数与返回值。
-将该返回字典、一份模型输入和相同量化配置传给 `load_onnx_ptq_artifacts()`，可得到
-已加载编码、可直接推理的 QuantSim，无需再次校准。加载接口自动检查模型与编码的
-完整性、图映射和量化网格一致性，调用方不需要读取内部规范化报告。
+路径、`coverage`、`onnx_shapes` 报告和规则快照。原入口 `export_onnx_compiler_artifacts()`
+保留原参数与返回值。`run_onnx_ptq()` 返回这三条文件路径和 `metadata` 路径，规则快照、
+覆盖率与 shape 报告写入 metadata。
 
-`run_onnx_ptq()` 则返回这三条路径和 `metadata` 路径，覆盖率与 shape 报告写入 metadata。
+将返回字典和一份模型输入传给 `load_onnx_ptq_artifacts()`，可从保存的规则和编码重建
+可直接推理的 QuantSim。原流程自定义了 `activation_type` 或 `param_type` 时，加载时
+按原值传入。旧制品缺少规则快照时，可用 `config_file` 指定 JSON1 路径，省略则使用
+RX 内置基础规则。加载接口会检查模型与编码的完整性、图映射和网格一致性。
+
 需要逐样本结果时，可传入 `on_evaluation(stage, batches)`。每个已执行的 `fp32`、`ptq`、
 `po2` 阶段评估完成后调用一次，`batches` 按输入顺序保存每次前向的结果，每个结果列表按
 ONNX 输出顺序包含 NumPy 数组。回调应只读使用这些数组，自行决定是否归档；回调抛出的异常
@@ -197,12 +200,11 @@ Reshape 共享原来的输入和最终输出网格，不增加独立舍入。该
 
 原始输入文件和模型输入输出契约保留，最终 Clean ONNX 的内部结构会改变。
 Gemm 保留原 MatMul 节点名，原 Add 别名、形状与规范化映射保存于 ONNX metadata，
-用于配置匹配和重载。识别后的组按 `QuantizedLinear` 应用配置，输出位宽作用于
-最终量化器。按原 MatMul 名称或通配符配置时，`input_bitwidths[1]` 和
-`input_signeds[1]` 映射到权重；标量 `input_bitwidth`、`input_signed` 和
-`input_symmetric` 也覆盖原来的两个操作数。显式 `weight_*` 规则仍优先，
-`QuantizedLinear` 类型规则继续区分激活和权重。会丢失的内部端口配置、冲突配置
-和共享 bias 的不兼容累加器网格在修改前拒绝。显式关闭 bias 量化的配置继续保留。
+用于配置匹配和重载。基线用 JSON1 的 `op_type.Gemm`。JSON2 可按原 MatMul 节点名
+设置例外，例如用 `input_bitwidth` 设置输入激活，用 `weight_bitwidth` 设置权重。
+按原 Add 别名配置的输出位宽、符号、对称性和启停作用于同一个最终输出。会丢失的内部
+端口配置、冲突配置和共享 bias 的不兼容累加器网格在修改前拒绝。显式关闭 bias 量化的
+配置继续保留。
 
 创建 QuantSim 时先用 `dummy_input` 检查原始图与规范图的 FP32 输出；
 `run_onnx_ptq()` 的内部验证还使用全部校准和验证输入检查，要求输出有限且满足
@@ -304,14 +306,14 @@ python3 scripts/verify_compiler_artifacts.py \
 
 ## 默认配置与校准行为
 
-ONNX 示例与 `run_onnx_ptq()` 默认使用以下两份配置，与 KWS 示例共用源文件：
+ONNX 和 KWS 示例省略配置选项时，共用下列配置文件。
 
-- [基础量化配置](../examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json)。
-- [混合精度配置](../examples/config/quick_start_full_quant.json)。模型含标准 GRU/LSTM 时，`GRU_config` / `LSTM_config` 由对应原生算子处理；已知但图中不存在的类型配置会忽略。
+- [基础量化配置](../examples/config/base_config.json)。
+- [节点例外配置](../examples/config/node_override_config.json)。普通与原生节点均通过 `layer_name_config` 按名称覆盖。整类 GRU/LSTM 的 `GRU_config`、`LSTM_config` 在基础配置中设置。规则零命中时会提示。
 
-调用 `create_onnx_ptq_sim()` 时由调用方传入 `config_file`。该接口创建仿真模型，
-应用混合精度、校准、bias 对齐以及按需进行的 Po2 转换是后续步骤。基础配置也可选用
-[`onnx_ptq_compiler_w8a8.json`](../src/aimet_common/quantsim_config/onnx_ptq_compiler_w8a8.json)。
+调用库函数 `create_onnx_ptq_sim()` 或 `run_onnx_ptq()` 时，省略 `config_file` 或传
+`None` 都使用 RX 内置基础规则，指定文件路径时读取对应 JSON1。用可选的
+`bitwidth_config_file` 传入节点例外。仿真模型创建后再校准、对齐 bias，并按需执行 Po2。[配置参考](Quant_config.md)
 
 示例的默认规则：
 
@@ -322,16 +324,14 @@ ONNX 示例与 `run_onnx_ptq()` 默认使用以下两份配置，与 KWS 示例�
 - 标准流程调用 `apply_power_of_2_workflow(..., align_bias_scale=False)`，再独立调用 `align_onnx_bias_scale()`，按转换后的输入和权重 scale 更新 bias 后评估。底层 Po2 接口仍兼容原来的 `align_bias_scale=True` 合并调用方式。
 - 权重默认 per-channel；Gemm 保持 per-channel；无 Conv+Relu supergroup
 
-JSON2 的显式激活位宽设置同时要求该有效量化点启用，与 Torch 的行为一致。
-因此基础配置或 supergroup 关闭输出后，显式 `output_bitwidth` 可以恢复普通算子
-输出量化；`input_bitwidth` / 非空的 `input_bitwidths` 对有效激活输入同理。
-默认回退、`null`、仅修改对称性或符号不会创建或恢复量化点，已显式禁用的参数
-量化也不因设置参数位宽自动恢复。数学字面量、原生层所有权、Linear 生成视图和
-Conv→BN 的内部边界保护继续生效，不会被普通配置重新打开。
+JSON2 的激活位宽和启停独立控制。例如 JSON1 关闭了某普通算子的独立输出量化点，
+可以用 `is_output_quantized: true` 开启，再用 `output_bitwidth` 设置位宽。输入端口用
+`is_input_quantized` 和 `input_bitwidth`。参数的启停由各角色的 `is_quantized` 控制。
+数学字面量、原生层所有权、Linear 生成视图和 Conv→BN 的内部边界均保有各自的保护。
 
-显式 `disable_quantization=true`（包括未匹配层的默认禁用）优先于模型 I/O 的
+节点显式设置 `disable_quantization=true` 时，优先于模型 I/O 的
 默认量化规则；后续调用 `force_model_io_quantizers()` 不会静默重新启用这些点。
-共享图输入的普通计算分支使用独立输入网格，关闭一个分支不会关闭另一个分支。
+共享图输入的普通计算分支可以共用相同的输入网格，格式或启停不同时按分支应用各自的配置。
 同一真实共享量化器收到不可同时满足的设置，仍在应用任何修改前拒绝。
 
 原始 `.aimet.encodings` / `.encodings` 在需要时附加可选的
@@ -370,23 +370,19 @@ CUDA provider 默认设置 `use_tf32=0`，使校准、评价和恢复使用完�
 
 输入经过 Transpose/Reshape 等数据搬运算子时，JSON2 输入设置作用于上游有效量化网格。
 MatMul 及其规范化 Linear 的输入在已有上游计算输出之后使用独立网格，因此可保持
-上游输出 INT16，同时将目标 MatMul 的两个输入设为 INT8；共享模型输入的分支也使用
-各自的输入网格。按目标节点名设置 `"input_bitwidths": [8, 8]` 即指定左右两个
-操作数，`[8, null]` 只覆盖左侧。未匹配的全局默认位宽和未选中的类型规则不会覆盖
-该名称规则；缺省或 `null` 的输入保留当前位宽。这些端口网格只加入仿真图，导出及
-恢复按原节点输入端口保存编码。
-`QuantizedMatMul` 的 `input_bitwidth` / `input_bitwidths` 包括常量矩阵，默认使用逐张量
-输入网格；常量仍存入 `param_encodings`。显式 `weight_*` 字段保留参数配置的优先级；
-只使用 `QuantizedLinear` 映射 MatMul 时，权重仍与激活输入分开配置。共享网格收到
-不兼容的显式请求时，在修改量化器前报错。
+上游输出 INT16，同时将目标 MatMul 的数据输入设为 INT8。对于两个动态操作数，在 JSON2
+的节点规则中使用 `"input_bitwidth": [8, 8]` 分别指定两个输入，`[8, null]` 表示
+第二个输入继承 JSON1。共享模型输入的分支也可以使用各自的网格。这些端口网格加入
+仿真图，导出和恢复时按原节点输入端口保存编码。
+
+识别为权重的常量矩阵按参数角色配置，编码写入 `param_encodings`。共享权重收到不兼容
+的显式请求时，在修改量化器前报错。权重量化对校准前向的影响见
+[静态 MatMul 配置](Quant_config.md#静态-matmul-的角色配置)。
 
 网格传播只覆盖浮点数据输入及浮点输出。Gather 的 indices、Reshape 的 shape、
 TopK/MaxPool 的索引输出、Dropout mask 和 Pad 控制参数不继承数据网格；模型的整数、
 布尔输入输出也不会被强制添加量化器。导出检查量化器对应张量和端口的真实 dtype，
 发现非浮点编码时报错；恢复验证会拒绝被追加到索引端口的 sidecar 编码。
-
-常量 MatMul 输入在统计校准期间透传，普通权重仍执行参数 QDQ；同一共享量化器不能
-同时承担这两种校准角色。
 
 Torch 的 FX 参数与普通参数复用同一套量化器创建规则。选择 Percentile 时，展开 BN
 和自定义模块的 weight/bias 同样按所设百分位校准。ONNX PTQ 按本次调用指定的方案

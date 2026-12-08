@@ -93,7 +93,7 @@ class KwsCompilerGraphTest(unittest.TestCase):
         self.assertEqual(args.quant_config, kws.BITWIDTH_CONFIG_FILE)
         self.assertTrue(args.quant_config.is_file())
         self.assertEqual(args.output_dir, kws.OUTPUT_DIR)
-        self.assertEqual(kws.BITWIDTH_CONFIG_FILE.name, 'quick_start_full_quant.json')
+        self.assertEqual(kws.BITWIDTH_CONFIG_FILE.name, 'node_override_config.json')
         with self.assertRaises(SystemExit):
             kws.parse_args(['--device', 'cpu'])
 

@@ -25,7 +25,11 @@ except ImportError as exc:
 from lstm_autograd import float_lstm, quantized_lstm
 from lstm_aimet import (
     LSTMAimetIntegration,
+    _json_source,
+    _merge_stage_overrides,
     _parse_encoding_dtype,
+    _stage_quantization_config,
+    _strict_json_loads,
     _validate_po2_policy,
     normalize_quant_lstm_onnx,
 )
@@ -77,34 +81,6 @@ _GRANULARITY_TO_EXTERNAL = {
 _GRANULARITY_FROM_EXTERNAL = {
     value: key for key, value in _GRANULARITY_TO_EXTERNAL.items()
 }
-
-
-def _strict_json_loads(text: str) -> dict[str, Any]:
-    def reject_duplicates(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"JSON 包含重复 key: {key}")
-            result[key] = value
-        return result
-
-    value = json.loads(text, object_pairs_hook=reject_duplicates)
-    if not isinstance(value, dict):
-        raise ValueError("JSON 根必须是 object")
-    return value
-
-
-def _json_source(value: dict[str, Any] | str | Path | None) -> str:
-    if value is None:
-        return '{"schema_version":1}'
-    if isinstance(value, dict):
-        return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-    if isinstance(value, Path):
-        return value.read_text(encoding="utf-8")
-    stripped = value.lstrip()
-    if stripped.startswith("{"):
-        return value
-    return Path(value).read_text(encoding="utf-8")
 
 
 def _resolved_override(resolved: dict[str, Any]) -> dict[str, Any]:
@@ -410,6 +386,8 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
     use_quantization=True 后使用 FP32 q-carrier。CPU 仅支持 eval 前向与校准，不支持反向传播。
     """
 
+    supports_quantization_config = True
+
     def __init__(
         self,
         input_size: int,
@@ -587,6 +565,37 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
         if value != self._percentile_value:
             self.reset_calibration()
         self._percentile_value = value
+
+    def prepare_rx_config(self, section, name):
+        """Resolve all sparse leaves against this instance before changing state."""
+        if not isinstance(section, dict):
+            raise TypeError("LSTM prepare_rx_config expects resolved settings from a matching rx-met package")
+        enabled, settings = _stage_quantization_config(section)
+        if ({"po2_method", "po2_tolerance", "scale_mode"} & (settings or {}).keys()
+                and not callable(getattr(self, "validate_po2", None))):
+            raise RuntimeError(f"{name}: install the matching native operator package for LSTM Po2 configuration")
+        if getattr(self, "_rx_applied_section", None) == section:
+            return self.use_quantization, lambda: self.set_module_name(name)
+        initial = getattr(self, "_rx_config_baseline", None)
+        if initial is None:
+            initial = (_resolved_override(self.get_quant_config()), self.use_quantization)
+        enabled = initial[1] if enabled is None else enabled
+        config = _merge_stage_overrides(initial[0], settings or {}, reject_conflicts=False)
+        resolved = _quant_lstm.resolve_quant_config(
+            _DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"), _json_source(config))
+        changed = resolved != self._resolved_config_json
+        if (changed or enabled != self.use_quantization) and (
+                self.is_calibrated() or self.quant_params_locked()):
+            raise RuntimeError(f"{name}: reset LSTM calibration before changing its configuration")
+
+        def apply():
+            self.set_module_name(name)
+            self._rx_config_baseline = initial
+            self._rx_applied_section = section
+            if changed:
+                self._apply_override(_resolved_override(_strict_json_loads(resolved)))
+            self.use_quantization = enabled
+        return enabled, apply
 
     def load_quant_config(self, source: dict[str, Any] | str | Path) -> None:
         """Validate a native override; keep existing encodings when it is unchanged."""

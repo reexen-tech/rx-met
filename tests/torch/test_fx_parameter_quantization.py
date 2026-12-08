@@ -20,7 +20,7 @@ from aimet_torch.v2.quantization.encoding_analyzer import (
 )
 from tests.support.paths import REPO_ROOT
 
-CONFIG = REPO_ROOT / 'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'
+CONFIG = REPO_ROOT / 'examples/config/base_config.json'
 
 
 class Model(nn.Module):
@@ -98,6 +98,14 @@ class FxParameterQuantizationTest(unittest.TestCase):
         self.assertLess(q.get_scale().item(), untrimmed / 10)
 
     def test_auto_created_parameters_share_integer_and_float_creation_rules(self):
+        config = json.loads(CONFIG.read_text())
+        config['defaults']['activations'].update(input_bitwidth=None, output_bitwidth=None)
+        for role in config['defaults']['params'].values():
+            role['bitwidth'] = None
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / 'rules.json'
+        path.write_text(json.dumps(config))
         for dtype, bits in ((QuantizationDataType.int, 16),
                             (QuantizationDataType.float, 8),
                             (QuantizationDataType.float, 16)):
@@ -105,7 +113,7 @@ class FxParameterQuantizationTest(unittest.TestCase):
                 torch.manual_seed(42)
                 x = torch.randn(1, 3, 4, 4)
                 sim = QuantizationSimModel(prepare_model(SchemeModel().eval()), x,
-                    quant_scheme='percentile', config_file=str(CONFIG),
+                    quant_scheme='percentile', config_file=path,
                     default_param_bw=bits, default_output_bw=bits, default_data_type=dtype)
                 normal = sim.model.conv.param_quantizers['weight']
                 for name in ('bn', 'affine'):

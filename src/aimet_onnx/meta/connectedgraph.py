@@ -238,6 +238,7 @@ class ConnectedGraph(AimetCommonConnectedGraph):
 
     def _identify_param_products(self):
         """Identify products which are parameters of select modules"""
+        graph_inputs = {value.name for value in self.model.graph.input}
 
         def set_as_param(
             param_tensor: TensorProto, my_op: Op, product_type: Union[str, None]
@@ -274,6 +275,10 @@ class ConnectedGraph(AimetCommonConnectedGraph):
             """
             op = my_op.get_module()
             weight_tensor, _ = retrieve_constant_input(op, self.model, WEIGHT_INDEX)
+            if weight_tensor is None:
+                left = ParamUtils.get_param(self.model, op, 0)
+                if left is not None and left.dims and left.name not in graph_inputs:
+                    weight_tensor = left
             if weight_tensor:
                 set_as_param(weight_tensor, my_op, "weight")
 

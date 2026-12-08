@@ -154,7 +154,7 @@ class ExportEntryPointTest(unittest.TestCase):
             config.write_text(json.dumps({
                 'defaults': {'ops': {'is_output_quantized': 'True', 'is_symmetric': 'True'},
                              'params': {'is_quantized': 'True', 'is_symmetric': 'True'},
-                             'per_channel_quantization': 'True', 'strict_symmetric': 'False'},
+                             'per_channel_quantization': 'True'},
                 'params': {}, 'op_type': {}, 'supergroups': [], 'model_input': {}, 'model_output': {}}))
             model = graph()
             feed = {'x': np.array([[-1.0, 2.0]], dtype=np.float32)}
@@ -186,7 +186,7 @@ class ExportEntryPointTest(unittest.TestCase):
             config.write_text(json.dumps({
                 'defaults': {'ops': {'is_output_quantized': 'True', 'is_symmetric': 'True'},
                              'params': {'is_quantized': 'True', 'is_symmetric': 'True'},
-                             'per_channel_quantization': 'True', 'strict_symmetric': 'False'},
+                             'per_channel_quantization': 'True'},
                 'params': {}, 'op_type': {}, 'supergroups': [], 'model_input': {}, 'model_output': {}}))
             model = graph()
             feed = {'x': np.array([[-1.3, 2.1]], dtype=np.float32)}

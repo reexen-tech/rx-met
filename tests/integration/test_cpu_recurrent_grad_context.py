@@ -76,9 +76,9 @@ class CpuRecurrentGradContextTest(unittest.TestCase):
         prepared = prepare_model(model)
         simulation = QuantizationSimModel(
             prepared, self.value, quant_scheme='tf',
-            config_file=str(REPO_ROOT / 'examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json'))
+            config_file=str(REPO_ROOT / 'examples/config/base_config.json'))
         apply_mixed_precision_bitwidth(
-            simulation.model, str(REPO_ROOT / 'examples/config/quick_start_full_quant.json'), verbose=False)
+            simulation.model, str(REPO_ROOT / 'examples/config/node_override_config.json'), verbose=False)
         simulation.model.eval()
         return simulation
 

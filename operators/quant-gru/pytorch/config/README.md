@@ -6,16 +6,17 @@
 
 ## 配置层次
 
-`GRU_config.default_config` 在本示例中控制量化开关，
-`GRU_config.operator_config` 控制各算子的位宽、对称性和粒度。
+`GRU_config.quantization_config` 设置整层开关 `use_quantization` 和缩放策略。
+`scale_mode` 取 `"affine"` 或 `"pot2"`，Po2 策略由 `po2_method` 和 `po2_tolerance` 配置。
+`GRU_config.operator_config` 设置各量化点的位宽、对称性和粒度。旧 `default_config` 可读取并提示迁移。
 
 以下片段展示配置结构，完整配置以同目录 JSON 为准：
 
 ```json
 {
   "GRU_config": {
-    "default_config": {
-      "disable_quantization": false
+    "quantization_config": {
+      "use_quantization": true
     },
     "operator_config": {
       "input": {
@@ -36,17 +37,22 @@
 
 配置使用标准 JSON。`description` 和 `comment` 字段保存说明文字。
 
-## 全局配置
+## 整层配置
 
 | 字段 | 配置值与行为 |
 | --- | --- |
-| `disable_quantization` | `false` 设置 `use_quantization=True`，`true` 设置 `use_quantization=False` |
+| `use_quantization` | 设为 `true` 开启量化，设为 `false` 关闭量化 |
+| `scale_mode` | `"affine"` 使用仿射 scale，`"pot2"` 使用 Po2 scale |
+| `po2_method` | Po2 scale 的取整策略，可用 `"cover_range"` 或 `"round"` |
+| `po2_tolerance` | `cover_range` 判断是否接近 2 的幂的相对容差 |
 
 新建 QuantGRU 默认关闭量化，使用 affine scale。
-配置文件省略全局字段时，对应属性沿用实例当前值。
+配置文件省略整层字段时，对应属性沿用实例当前值。
 
-同目录完整 JSON 设置 `disable_quantization=false`。校准后转换 Po2 的调用方式和
-时机见[模块 README](../../README.md#量化流程)。
+同目录完整 JSON 设置 `use_quantization: true`。旧 `default_config` 中的
+`disable_quantization` 取反后对应 `use_quantization`，`use_po2_scale` 或
+`use_pot2_scale` 为 `true` 时对应 `"pot2"`，为 `false` 时对应 `"affine"`。
+校准后转换 Po2 的调用方式和时机见[模块 README](../../README.md#量化流程)。
 
 ## 算子配置字段
 
@@ -57,7 +63,7 @@
 | `is_unsigned` | `true` 使用无符号范围，`false` 使用有符号范围 | 两个 sigmoid 门输出取 `true`，其余算子取 `false` |
 | `quantization_granularity` | 权重、偏置的 scale 粒度 | `PER_CHANNEL` |
 
-加载规则按配置层次执行：
+独立调用 `load_bitwidth_config()` 时采用以下规则。接入 RX 时，节点省略的字段逐项继承类型规则和实例初值。
 
 - 省略整个算子条目时，实例保留该算子的当前配置。
 - 算子条目存在时，加载器按上表补齐省略的属性。

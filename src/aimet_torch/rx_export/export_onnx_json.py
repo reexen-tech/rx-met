@@ -198,6 +198,11 @@ def export_onnx_json(
     - dummy_input_shape 可传单个 shape，或按 forward 参数顺序排列的多个 shape/数组
     - 数组输入保留实际值和 dtype；shape 输入生成浮点零张量
     """
+    for name, module in sim.model.named_modules():
+        for side in ("input", "output"):
+            for index, quantizer in enumerate(getattr(module, f"{side}_quantizers", ())):
+                if getattr(quantizer, "shape", ()):
+                    raise ValueError(f"RX compiler export does not support ordinary per-channel activation grids ({name}.{side}[{index}])")
     os.makedirs(export_dir, exist_ok=True)
     export_inputs = _prepare_export_inputs(dummy_input_shape)
     export_dummy_input = export_inputs[0] if len(export_inputs) == 1 else export_inputs

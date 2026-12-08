@@ -44,11 +44,12 @@ class OnnxFixture:
         self.path = Path(temporary.name)
         self.config = self.path / 'config.json'
         self.config.write_text(json.dumps({
-            'defaults': {'ops': {'is_output_quantized': 'True', 'is_symmetric': 'True'},
-                         'params': {'is_quantized': 'True', 'is_symmetric': 'True'},
-                         'per_channel_quantization': 'True', 'strict_symmetric': 'False',
-                         'unsigned_symmetric': 'False'},
-            'params': {}, 'op_type': {}, 'supergroups': [], 'model_input': {}, 'model_output': {},
+            'defaults': {'activations': {'is_output_quantized': 'True',
+                                         'input_symmetric': 'True', 'output_symmetric': 'True'},
+                         'params': {role: {'is_quantized': 'True', 'is_symmetric': 'True',
+                                           'per_channel_quantization': 'True'}
+                                    for role in ('weight', 'bias')}},
+            'op_type': {}, 'supergroups': [], 'model_input': {}, 'model_output': {},
         }))
         self.feed = {'x': np.array([[.1, -.1, .1, -.1]], dtype=np.float32)}
         self.index = 0
@@ -73,7 +74,7 @@ class OnnxFixture:
     def artifacts(self, *, matmul_add=False, mixed=False):
         sim, model = self.sim(matmul_add=matmul_add)
         if mixed:
-            self.apply_config(sim, {'layer_type_config': {'QuantizedLinear': {
+            self.apply_config(sim, {'layer_name_config': {'fc': {
                 'weight_bitwidth': 16, 'input_bitwidth': 8, 'output_bitwidth': 16,
             }}})
         self.calibrate(sim)

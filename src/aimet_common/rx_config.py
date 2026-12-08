@@ -1,0 +1,847 @@
+"""Public rx-met quantizer rules shared by the Torch and ONNX frontends."""
+
+from __future__ import annotations
+
+import copy
+import difflib
+import fnmatch
+import json
+import logging
+import math
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from os import PathLike
+from pathlib import Path
+
+_LOG = logging.getLogger("rx_met.config")
+_COMMENTS = {"comment", "description", "examples"}
+_DTYPES = {"float32", "float16", "bfloat16"}
+_PORT = {
+    "is_input_quantized",
+    "is_output_quantized",
+    "input_bitwidth",
+    "output_bitwidth",
+    "input_signed",
+    "output_signed",
+    "input_symmetric",
+    "output_symmetric",
+    "input_per_channel_quantization",
+    "output_per_channel_quantization",
+    "input_channel_axis",
+    "output_channel_axis",
+}
+_INPUT_VECTOR = ("input_bitwidth", "input_signed",
+                 "input_per_channel_quantization", "input_channel_axis")
+_FLOAT_PORT = {"unquantized_input_dtype", "unquantized_output_dtype"}
+_PARAM = {
+    "is_quantized",
+    "bitwidth",
+    "signed",
+    "is_symmetric",
+    "per_channel_quantization",
+}
+_NODE = (
+    _PORT
+    | {"params", "disable_quantization", "per_channel_quantization"}
+    | {
+        f"{role}_{field}"
+        for role in ("weight", "bias", "param")
+        for field in ("signed", "bitwidth", "symmetric")
+    }
+)
+_NATIVE = {"GRU_config", "LSTM_config"}
+_REMOVED = {
+    "ops": "defaults.activations",
+    "input_bitwidths": "input_bitwidth",
+    "input_signeds": "input_signed",
+    "is_symmetric": "input_symmetric and output_symmetric",
+    "unsigned_symmetric": "input_signed, output_signed and each parameter's signed",
+    "default_bitwidth": "JSON1 defaults.activations and defaults.params",
+    "layer_type_config": "JSON1 op_type",
+    "default_config": "JSON1 defaults",
+    "hw_version": "removed AIMET hardware-version setting",
+    "strict_symmetric": "ordinary signed symmetric quantization",
+}
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def resolve_json1_path(config_file: str | PathLike[str] | None) -> Path | None:
+    """Resolve the public JSON1 argument before reading any rules."""
+    if config_file is None:
+        return None
+    if not isinstance(config_file, (str, PathLike)):
+        raise TypeError("config_file must be a JSON1 file path or None")
+    path = Path(config_file)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"config_file {config_file!r} does not name a file. "
+            "Omit config_file to use the RX defaults."
+        )
+    return path.resolve()
+
+
+def read_document(source, label):
+    """Read a path or mapping without losing duplicate keys or changing the source."""
+    if source is None or source == "":
+        return {}, label
+    if isinstance(source, dict):
+        return copy.deepcopy(source), label
+    path = Path(source)
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+    except (UnicodeError, ValueError) as error:
+        raise ValueError(f"{path}: {error}") from error
+    return _object(doc, str(path)), str(path)
+
+
+def _object(value, path):
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}: expected an object")
+    return value
+
+
+def _path(path, key):
+    if isinstance(key, str) and key.isidentifier():
+        return f"{path}.{key}"
+    return f"{path}[{json.dumps(key, ensure_ascii=False)}]"
+
+
+class Diagnostics:
+    def __init__(self):
+        self.messages = []
+        self._seen = set()
+
+    def warn(self, path, reason):
+        item = (path, reason)
+        if item not in self._seen:
+            self._seen.add(item)
+            self.messages.append({"path": path, "reason": reason})
+            _LOG.warning("%s: %s", path, reason)
+            from .run_context import active_run
+
+            run = active_run()
+            if run is not None:
+                record = _LOG.makeRecord(
+                    _LOG.name,
+                    logging.WARNING,
+                    __file__,
+                    0,
+                    "%s: %s",
+                    (path, reason),
+                    None,
+                )
+                run.emit(record)
+
+    def keys(self, obj, allowed, path, fallback=None, fallback_path=None):
+        for key in _object(obj, path):
+            if key in allowed or key in _COMMENTS:
+                continue
+            hint = _REMOVED.get(key)
+            if not hint:
+                matches = difflib.get_close_matches(key, sorted(allowed), n=1)
+                hint = matches[0] if matches else None
+            suffix = f"; check {hint}" if hint else ""
+            if fallback and hint in fallback:
+                suffix += f"; inheriting {fallback_path}.{hint} = {fallback[hint]!r}"
+            self.warn(
+                _path(path, key),
+                f"unrecognized field; ignored, inheriting prior settings{suffix}",
+            )
+
+
+class AimetConfigPath(str):
+    """A validated internal graph configuration produced by the public rules reader."""
+
+    def snapshot_source(self, **constructor):
+        if self.generated_defaults:
+            return {"graph_config": self.public_source, "constructor": constructor}
+        return self.public_source
+
+
+def _enum(value, choices, path, diag):
+    if value in choices:
+        return value
+    diag.warn(
+        path,
+        f"unrecognized value {value!r}; using inherited setting (choices: {sorted(choices)})",
+    )
+    return None
+
+
+def _flag(value, path, diag, *, json1):
+    if isinstance(value, bool):
+        return value
+    if json1 and isinstance(value, str) and value in ("True", "False"):
+        return value == "True"
+    if isinstance(value, str):
+        diag.warn(path, f"unrecognized boolean {value!r}; using inherited setting")
+        return None
+    raise ValueError(f"{path}: expected true or false")
+
+
+def _width(value, path, diag):
+    if isinstance(value, str):
+        diag.warn(path, f"unrecognized bitwidth {value!r}; using inherited setting")
+        return None
+    if type(value) is not int or not 2 <= value <= 32:
+        raise ValueError(f"{path}: integer bitwidth must be in [2, 32]")
+    return value
+
+
+def _values(obj, fields, path, diag, *, json1, vectors=False):
+    out = {}
+    for key in fields:
+        value = obj.get(key)
+        if value is None:
+            continue
+        loc = _path(path, key)
+        if key in _FLOAT_PORT:
+            if not isinstance(value, str):
+                raise ValueError(f"{loc}: expected floating dtype string")
+            parsed = _enum(value, _DTYPES, loc, diag)
+        else:
+
+            def parse(v, where):
+                if v is None:
+                    return None
+                if key.endswith("bitwidth"):
+                    return _width(v, where, diag)
+                if key.endswith("channel_axis"):
+                    if type(v) is not int:
+                        raise ValueError(f"{where}: expected an integer channel axis")
+                    return v
+                return _flag(v, where, diag, json1=json1)
+
+            if (
+                vectors
+                and key in _INPUT_VECTOR
+                and isinstance(value, list)
+            ):
+                parsed = [parse(v, f"{loc}[{i}]") for i, v in enumerate(value)]
+                if all(v is None for v in parsed):
+                    continue
+            else:
+                parsed = parse(value, loc)
+        if parsed is not None:
+            out[key] = parsed
+    return out
+
+
+def _roles(obj, path, diag, *, node=False):
+    out = {}
+    for role, spec in _object(obj, path).items():
+        if role in _COMMENTS:
+            continue
+        loc = _path(path, role)
+        if role == "*" or role in _PARAM and not isinstance(spec, dict):
+            diag.warn(loc, "use a concrete parameter role; ignored")
+            continue
+        spec = _object(spec, loc)
+        fields = {"is_quantized"} if node else _PARAM
+        diag.keys(spec, fields, loc)
+        values = _values(spec, sorted(fields), loc, diag, json1=not node)
+        if values:
+            out[role] = values
+    return out
+
+
+def _kernels(obj, path, diag, *, default):
+    if obj is None:
+        return []
+    if not isinstance(obj, list):
+        raise ValueError(f"{path}: expected a list of candidate kernels")
+    out = []
+    for i, candidate in enumerate(obj):
+        loc = f"{path}[{i}]"
+        diag.keys(candidate, {"activation", "param"}, loc)
+        item = {}
+        incomplete = False
+        typo = bool(set(candidate) - {"activation", "param"} - _COMMENTS)
+        for role in ("activation", "param"):
+            spec = candidate.get(role)
+            if spec is None:
+                continue
+            rloc = f"{loc}.{role}"
+            diag.keys(spec, {"bitwidth", "dtype"}, rloc)
+            typo |= bool(set(spec) - {"bitwidth", "dtype"} - _COMMENTS)
+            if spec.get("bitwidth") is None and spec.get("dtype") is None:
+                continue
+            width, dtype = spec.get("bitwidth"), spec.get("dtype")
+            if width is not None and (
+                type(width) is not int or width not in (4, 8, 16, 32)
+            ):
+                raise ValueError(
+                    f"{rloc}.bitwidth: unsupported kernel bitwidth {width!r}"
+                )
+            if dtype is not None and dtype not in ("int", "float"):
+                diag.warn(
+                    f"{rloc}.dtype",
+                    f"unknown kernel dtype {dtype!r}; ignored candidate",
+                )
+                typo = True
+                dtype = None
+            if width is None or dtype is None:
+                incomplete = True
+            else:
+                item[role] = {"bitwidth": width, "dtype": dtype}
+        if not item and not incomplete:
+            continue
+        if incomplete or "activation" not in item or default and "param" not in item:
+            if typo:
+                diag.warn(
+                    loc,
+                    "incomplete kernel after unknown field/value; ignored candidate",
+                )
+                continue
+            raise ValueError(f"{loc}: incomplete kernel candidate")
+        out.append(item)
+    return out
+
+
+def _constraints(obj, path, diag):
+    if obj is None:
+        return None
+    diag.keys(obj, {"min", "max"}, path)
+    bounds = {k: obj[k] for k in ("min", "max") if obj.get(k) is not None}
+    if not bounds:
+        return None
+    if any(
+        type(n) not in (int, float) or not math.isfinite(n) for n in bounds.values()
+    ):
+        raise ValueError(f"{path}: expected finite encoding bounds")
+    if "min" not in bounds:
+        if set(obj) - {"min", "max"} - _COMMENTS:
+            diag.warn(path, "incomplete range after unknown field; ignored")
+            return None
+        raise ValueError(f"{path}: min is required")
+    if bounds.get("max", math.inf) <= bounds["min"]:
+        raise ValueError(f"{path}: max must exceed min")
+    return bounds
+
+
+def _parse_base(document, path, diag):
+    graph_fields = {
+        "supergroups",
+        "supergroup_pass_list",
+        "model_input",
+        "model_output",
+    }
+    diag.keys(
+        document, {"defaults", "op_type", "params"} | graph_fields | _NATIVE, path
+    )
+    if "params" in document:
+        diag.warn(
+            f"{path}.params",
+            "removed top-level params; migrate roles to defaults.params",
+        )
+    defaults = _object(document.get("defaults", {}), f"{path}.defaults")
+    dp = f"{path}.defaults"
+    diag.keys(defaults, {"activations", "params", "supported_kernels"}, dp)
+    activations = _object(defaults.get("activations", {}), f"{dp}.activations")
+    diag.keys(activations, _PORT | _FLOAT_PORT, f"{dp}.activations")
+    groups = {
+        "activations": _values(
+            activations,
+            sorted(_PORT | _FLOAT_PORT),
+            f"{dp}.activations",
+            diag,
+            json1=True,
+        ),
+        "params": _roles(defaults.get("params", {}), f"{dp}.params", diag),
+    }
+    # Internal AIMET schema handles graph passes, model boundaries and kernel constraints.
+    # Port-specific switches and grids are applied by the frontend after graph construction.
+    backend = {
+        "defaults": {
+            "ops": {"is_output_quantized": "True", "is_symmetric": "True"},
+            "params": {"is_quantized": "True", "is_symmetric": "True"},
+            "per_channel_quantization": "True",
+            "strict_symmetric": "False",
+        },
+        "params": {"bias": {"is_quantized": "True"}},
+        "op_type": {},
+        "supergroups": [],
+        "model_input": {},
+        "model_output": {},
+    }
+    kernels = _kernels(
+        defaults.get("supported_kernels"), f"{dp}.supported_kernels", diag, default=True
+    )
+    if kernels:
+        backend["defaults"]["supported_kernels"] = kernels
+    types = {}
+    for name, rule in _object(document.get("op_type", {}), f"{path}.op_type").items():
+        loc = _path(f"{path}.op_type", name)
+        diag.keys(
+            rule,
+            _PORT
+            | _FLOAT_PORT
+            | {"params", "supported_kernels", "encoding_constraints"},
+            loc,
+            groups["activations"],
+            dp + ".activations",
+        )
+        spec = _values(
+            rule, sorted(_PORT | _FLOAT_PORT), loc, diag, json1=True, vectors=True
+        )
+        roles = _roles(rule.get("params", {}), loc + ".params", diag)
+        if roles:
+            spec["params"] = roles
+        types[name] = spec
+        extra = {}
+        # The graph configurator uses output ownership when folding Conv -> BN.
+        if "is_output_quantized" in spec:
+            extra["is_output_quantized"] = str(spec["is_output_quantized"])
+        limits = _constraints(
+            rule.get("encoding_constraints"), loc + ".encoding_constraints", diag
+        )
+        if limits:
+            extra["encoding_constraints"] = limits
+        kernels = _kernels(
+            rule.get("supported_kernels"),
+            loc + ".supported_kernels",
+            diag,
+            default=False,
+        )
+        if kernels:
+            extra["supported_kernels"] = kernels
+        if extra:
+            backend["op_type"][name] = extra
+    for direction in ("input", "output"):
+        key = "model_" + direction
+        loc = f"{path}.{key}"
+        obj = _object(document.get(key, {}), loc)
+        field = f"is_{direction}_quantized"
+        diag.keys(obj, {field}, loc)
+        val = obj.get(field)
+        if val is not None:
+            val = _flag(val, loc + "." + field, diag, json1=True)
+            if val is False:
+                raise ValueError(
+                    f"{loc}.{field}: only true is supported on a model boundary"
+                )
+            if val:
+                backend[key][field] = "True"
+    for key in ("supergroups", "supergroup_pass_list"):
+        raw = document.get(key) or []
+        if not isinstance(raw, list):
+            raise ValueError(f"{path}.{key}: expected list")
+        backend[key] = []
+        for i, item in enumerate(raw):
+            loc = f"{path}.{key}[{i}]"
+            if key == "supergroup_pass_list":
+                if not isinstance(item, str):
+                    raise ValueError(f"{loc}: expected pass name")
+                backend[key].append(item)
+            else:
+                diag.keys(item, {"op_list"}, loc)
+                ops = item.get("op_list")
+                if ops is not None:
+                    if (
+                        not isinstance(ops, list)
+                        or len(ops) < 2
+                        or not all(isinstance(k, str) for k in ops)
+                    ):
+                        raise ValueError(
+                            f"{loc}.op_list: expected at least two operator names"
+                        )
+                    backend[key].append({"op_list": ops})
+    return groups, types, backend
+
+
+@dataclass
+class NodeRules:
+    inputs: list
+    output: dict
+    params: dict
+    disabled: bool
+    match: str | None
+    sources: dict
+
+
+def activation_channel_axis(shape, axis, port):
+    if not shape or not -len(shape) <= axis < len(shape):
+        raise ValueError(f"{port}: channel axis {axis} requires a known, compatible tensor rank (shape {shape})")
+    axis %= len(shape)
+    if not shape[axis] or shape[axis] < 0:
+        raise ValueError(f"{port}: per-channel activation quantization requires a fixed positive channel dimension at axis {axis}")
+    return axis
+
+
+def validate_fused_port(name, side, index, settings, base_path, *, group="fused"):
+    """An explicit integer grid request needs an independently representable port."""
+    if side not in ("input", "output"):
+        return
+    i = index if side == "input" else 0
+    resolved = settings.inputs[i] if side == "input" else settings.output
+    for key, field in (
+        ("is_quantized", f"is_{side}_quantized"),
+        ("bitwidth", f"{side}_bitwidth"),
+        ("signed", f"{side}_signed"),
+        ("is_symmetric", f"{side}_symmetric"),
+        ("per_channel_quantization", f"{side}_per_channel_quantization"),
+        ("channel_axis", f"{side}_channel_axis"),
+    ):
+        source = settings.sources[side][i].get(key)
+        if source is None or source == f"{base_path}.defaults.activations.{field}":
+            continue
+        if key == "is_quantized" and not resolved[key]:
+            continue
+        raise ValueError(f"{name}.{side}[{index}]: {group} internal port has no independent grid for {field} ({source})")
+
+
+class QuantizationRules:
+    """Resolve one immutable pair of public configuration documents for one graph."""
+
+    def __init__(
+        self, base_file=None, node_file=None, *, diagnostics=None, base_origin="JSON1"
+    ):
+        self.base, self.base_path = read_document(base_file, base_origin)
+        self.nodes, self.node_path = read_document(node_file, "JSON2")
+        self.diagnostics = diagnostics or Diagnostics()
+        self.defaults, self.op_types, self.backend = _parse_base(
+            self.base, self.base_path, self.diagnostics
+        )
+        self.diagnostics.keys(
+            self.nodes, {"layer_name_config"} | _NATIVE, self.node_path
+        )
+        self.names = _object(
+            self.nodes.get("layer_name_config", {}),
+            self.node_path + ".layer_name_config",
+        )
+        self.names = {
+            n: _object(v, _path(self.node_path + ".layer_name_config", n))
+            for n, v in self.names.items()
+            if n not in _COMMENTS
+        }
+        self._ordinary = {}
+        self._types_seen = set()
+        self._roles_seen = set()
+        self._type_roles_seen = set()
+        self._names_seen = set()
+        self._selected_rules = {}
+        from .rx_recurrent_config import RecurrentRules
+
+        self.recurrent = RecurrentRules(self)
+
+    @contextmanager
+    def aimet_config_file(self, frontend=None):
+        """Supply the legacy graph configurator only the fields it owns."""
+        import onnx
+
+        config = copy.deepcopy(self.backend)
+        for key in list(config["op_type"]):
+            if not onnx.defs.has(key):
+                self.diagnostics.warn(
+                    _path(self.base_path + ".op_type", key),
+                    "unrecognized graph configuration type; ignored",
+                )
+                del config["op_type"][key]
+        patterns = []
+        torch_types = None
+        if frontend == "torch" and config["supergroups"]:
+            from aimet_torch.quantsim_config.quantsim_config import supported_supergroup_ops
+
+            torch_types = supported_supergroup_ops()
+        for index, group in enumerate(config["supergroups"]):
+            unknown = [op for op in group["op_list"]
+                       if not onnx.defs.has(op) or (torch_types is not None and op not in torch_types)]
+            if unknown:
+                self.diagnostics.warn(
+                    f"{self.base_path}.supergroups[{index}].op_list",
+                    f"unrecognized types {unknown}; ignored group",
+                )
+            else:
+                patterns.append(group)
+        config["supergroups"] = patterns
+        if frontend and config["supergroup_pass_list"]:
+            from aimet_onnx.graph_passes.pass_registry import PASS_REGISTRY
+
+            selected = []
+            for index, name in enumerate(config["supergroup_pass_list"]):
+                if frontend == "onnx" and name in PASS_REGISTRY:
+                    selected.append(name)
+                else:
+                    self.diagnostics.warn(
+                        f"{self.base_path}.supergroup_pass_list[{index}]",
+                        f"no {frontend} graph pass {name!r}; ignored",
+                    )
+            config["supergroup_pass_list"] = selected
+        with tempfile.TemporaryDirectory(prefix="rx-met-rules-") as directory:
+            path = Path(directory) / "aimet.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            internal = AimetConfigPath(path)
+            internal.generated_defaults = self.base_path == "JSON1" and not self.base
+            internal.public_source = (
+                config if internal.generated_defaults else
+                self.base_path if self.base_path != "JSON1" else self.base
+            )
+            yield internal
+
+    def with_nodes(self, node_file):
+        return type(self)(
+            self.base,
+            node_file,
+            diagnostics=self.diagnostics,
+            base_origin=self.base_path,
+        )
+
+    def match(self, name, aliases, parser):
+        """Filter candidate fields for this node's kind before choosing one match."""
+        names = (name, *aliases)
+        keys = [k for k in names if k in self.names]
+        keys += [
+            k
+            for k in self.names
+            if "*" in k and any(fnmatch.fnmatchcase(n, k) for n in names)
+        ]
+        selected, settings = None, {}
+        for key in dict.fromkeys(keys):
+            self._names_seen.add(key)
+            candidate = parser(key, self.names[key])
+            if selected is None and candidate:
+                selected, settings = key, candidate
+        if selected is not None:
+            self._selected_rules[name] = selected
+        return selected, settings
+
+    def log_applied_nodes(self, report, *, verbose=False, aliases=None):
+        if not self.nodes:
+            return
+        from .run_context import active_run
+
+        run = active_run()
+        if run is None:
+            return
+        aliases = aliases or {}
+        summary = {"source": self.node_path, "matches": len(self._selected_rules)}
+        run.message("quantization_config_applied " + json.dumps(summary, ensure_ascii=False),
+                    console=verbose)
+        for name, rule in self._selected_rules.items():
+            effect = report.get(aliases.get(name, name))
+            if effect is None:
+                continue
+            details = {"node": name, "rule": rule, "effective": effect}
+            run.message("quantization_config_match " + json.dumps(details, ensure_ascii=False, default=str),
+                        console=verbose)
+
+    def _node_settings(self, key, raw):
+        if key not in self._ordinary:
+            path = _path(self.node_path + ".layer_name_config", key)
+            self.diagnostics.keys(raw, _NODE, path)
+            rule = _values(
+                raw,
+                sorted(_NODE - {"params"}),
+                path,
+                self.diagnostics,
+                json1=False,
+                vectors=True,
+            )
+            roles = _roles(
+                raw.get("params", {}), path + ".params", self.diagnostics, node=True
+            )
+            if roles:
+                rule["params"] = roles
+            if rule.get("disable_quantization") is False:
+                rule.pop("disable_quantization")
+            if rule.get("disable_quantization") and (
+                rule.get("is_input_quantized")
+                or rule.get("is_output_quantized")
+                or any(v.get("is_quantized") for v in roles.values())
+            ):
+                raise ValueError(
+                    f"{path}: disable_quantization conflicts with an explicit enable"
+                )
+            self._ordinary[key] = rule
+        return self._ordinary[key]
+
+    def resolve(self, name, op_type, input_roles, parameter_roles=(), *, aliases=(),
+                weight_operand=None):
+        """Resolve an ordinary node; input_roles contains 'data' or the protected role name."""
+        self._types_seen.add(op_type)
+        params = {
+            role: dict(self.defaults["params"].get(role, {}))
+            for role in parameter_roles
+        }
+        self._roles_seen.update(params)
+        self._type_roles_seen.update((op_type, role) for role in params)
+        layers = [self.defaults["activations"], self.op_types.get(op_type, {})]
+        def applicable(key, raw):
+            candidate = self._node_settings(key, raw).copy()
+            path = _path(self.node_path + ".layer_name_config", key)
+            if "params" in candidate:
+                supported = {}
+                for role, spec in candidate.pop("params").items():
+                    if role in params:
+                        supported[role] = spec
+                    else:
+                        self.diagnostics.warn(_path(path + ".params", role),
+                                              f"no matching parameter in {name}; ignored")
+                if supported:
+                    candidate["params"] = supported
+            for field in _INPUT_VECTOR:
+                vals = candidate.get(field)
+                if isinstance(vals, list):
+                    valid = []
+                    for index, value in enumerate(vals):
+                        port = input_roles[index] if index < len(input_roles) else "no matching port"
+                        weight_alias = index == weight_operand and field in ("input_bitwidth", "input_signed")
+                        if value is not None and port != "data" and not weight_alias:
+                            self.diagnostics.warn(f"{path}.{field}[{index}]", f"{name}: {port}; ignored")
+                            value = None
+                        valid.append(value)
+                    if any(v is not None for v in valid):
+                        candidate[field] = valid
+                    else:
+                        candidate.pop(field)
+            return candidate
+
+        match, override = self.match(name, aliases, applicable)
+        layers.append(override)
+        inputs = [{} for _ in input_roles]
+        output = {}
+        origin_paths = (self.base_path + ".defaults.activations",
+                        _path(self.base_path + ".op_type", op_type),
+                        _path(self.node_path + ".layer_name_config", match) if match is not None else self.node_path)
+        sources = {"input": [{} for _ in input_roles], "output": [{}],
+                   "params": {r: {k: _path(self.base_path + ".defaults.params", r) + "." + k for k in cfg}
+                              for r,cfg in params.items()}}
+        for layer, layer_path in zip(layers, origin_paths):
+            for side, dests in (("input", inputs), ("output", [output])):
+                for key, dest_key in (
+                    ("is_" + side + "_quantized", "is_quantized"),
+                    (side + "_bitwidth", "bitwidth"),
+                    (side + "_signed", "signed"),
+                    (side + "_symmetric", "is_symmetric"),
+                    (side + "_per_channel_quantization", "per_channel_quantization"),
+                    (side + "_channel_axis", "channel_axis"),
+                    ("unquantized_" + side + "_dtype", "unquantized_dtype"),
+                ):
+                    value = layer.get(key)
+                    if value is None:
+                        continue
+                    vector = isinstance(value, list)
+                    for idx, v in enumerate(value if vector else [value] * len(dests)):
+                        if v is None:
+                            continue
+                        if (
+                            idx >= len(dests)
+                            or side == "input"
+                            and input_roles[idx] != "data"
+                        ):
+                            if layer is override and idx == weight_operand and key in ("input_bitwidth", "input_signed"):
+                                continue
+                            if vector:
+                                origin = (
+                                    _path(self.node_path + ".layer_name_config", match)
+                                    if layer is override
+                                    else _path(self.base_path + ".op_type", op_type)
+                                )
+                                self.diagnostics.warn(
+                                    f"{origin}.{key}[{idx}]",
+                                    f"{name}: {input_roles[idx] if idx < len(dests) else 'no matching port'}; ignored",
+                                )
+                            continue
+                        dests[idx][dest_key] = v
+                        sources[side][idx][dest_key] = layer_path + "." + key + (f"[{idx}]" if vector else "")
+            for role, spec in layer.get("params", {}).items():
+                if role in params:
+                    params[role].update(spec)
+                    sources["params"][role].update({k: _path(layer_path + ".params", role) + "." + k for k in spec})
+                elif layer is override:
+                    self.diagnostics.warn(
+                        _path(
+                            _path(self.node_path + ".layer_name_config", match)
+                            + ".params",
+                            role,
+                        ),
+                        f"no matching parameter in {name}; ignored",
+                    )
+        for role, fields in params.items():
+            prefix = role if role in ("weight", "bias") else "param"
+            if role == "weight" and weight_operand is not None:
+                # Legacy operand lists for an ONNX static-left MatMul address
+                # the initializer by its original input index.
+                for key, field in (("input_bitwidth", "bitwidth"), ("input_signed", "signed")):
+                    values = override.get(key)
+                    if isinstance(values, list) and len(values) > weight_operand and values[weight_operand] is not None:
+                        fields[field] = values[weight_operand]
+                        sources["params"][role][field] = f"{origin_paths[-1]}.{key}[{weight_operand}]"
+                        if ("is_quantized" not in override.get("params", {}).get(role, {})
+                                and "is_input_quantized" in override):
+                            fields["is_quantized"] = override["is_input_quantized"]
+                            sources["params"][role]["is_quantized"] = origin_paths[-1] + ".is_input_quantized"
+            for attribute, dest in (
+                ("bitwidth", "bitwidth"),
+                ("signed", "signed"),
+                ("symmetric", "is_symmetric"),
+            ):
+                key = f"{prefix}_{attribute}"
+                if key in override:
+                    fields[dest] = override[key]
+                    sources["params"][role][dest] = origin_paths[-1] + "." + key
+            if role == "weight" and "per_channel_quantization" in override:
+                sources["params"][role]["per_channel_quantization"] = origin_paths[-1]+".per_channel_quantization"
+                fields["per_channel_quantization"] = override[
+                    "per_channel_quantization"
+                ]
+        disabled = override.get("disable_quantization", False)
+        if disabled:
+            origin = origin_paths[-1] + ".disable_quantization"
+            for i, role in enumerate(input_roles):
+                if role == "data":
+                    inputs[i]["is_quantized"] = False
+                    sources["input"][i]["is_quantized"] = origin
+            output["is_quantized"] = False
+            sources["output"][0]["is_quantized"] = origin
+            for role, fields in params.items():
+                fields["is_quantized"] = False
+                sources["params"][role]["is_quantized"] = origin
+        return NodeRules(inputs, output, params, disabled, match, sources)
+
+    def finish(self):
+        self.recurrent.finish()
+        for key, raw in self.names.items():
+            if raw and key not in self._names_seen:
+                self.diagnostics.warn(
+                    _path(self.node_path + ".layer_name_config", key),
+                    "matched 0 nodes; ignored",
+                )
+        for key in self.defaults["params"].keys() - self._roles_seen:
+            self.diagnostics.warn(
+                _path(self.base_path + ".defaults.params", key),
+                "matched 0 parameter roles; ignored",
+            )
+        for key, rule in self.op_types.items():
+            if key not in self._types_seen:
+                import onnx
+
+                if (
+                    not rule
+                    and key not in self.backend["op_type"]
+                    and onnx.defs.has(key)
+                ):
+                    continue
+                self.diagnostics.warn(
+                    _path(self.base_path + ".op_type", key),
+                    "matched 0 operator types; ignored",
+                )
+            else:
+                for role in rule.get("params", {}):
+                    if (key, role) not in self._type_roles_seen:
+                        self.diagnostics.warn(
+                            _path(
+                                _path(self.base_path + ".op_type", key) + ".params",
+                                role,
+                            ),
+                            "matched 0 parameter roles; ignored",
+                        )

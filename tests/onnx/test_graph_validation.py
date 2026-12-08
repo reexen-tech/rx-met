@@ -79,7 +79,7 @@ def parameter_graph(kind, *, transpose=False, group=1, lhs=False):
     elif kind == "BatchNormalization":
         shape, xshape, yshape, channels = (2,), [1, 2, 2, 2], [1, 2, 2, 2], 2
     elif kind == "MatMul" and lhs:
-        shape, xshape, yshape, channels = (2, 3), [3, 4], [2, 4], 3
+        shape, xshape, yshape, channels = (2, 3), [3, 4], [2, 4], 2
     else:
         shape = (2, 3) if transpose else (3, 2)
         xshape, yshape, channels = [1, 3], [1, 2], 2
@@ -97,6 +97,7 @@ def parameter_graph(kind, *, transpose=False, group=1, lhs=False):
         attrs["transB"] = int(transpose)
     elif kind == "MatMul" and lhs:
         inputs = ["W", "x"]
+        parameters["W"]["axis"] = 0
     elif kind == "BatchNormalization":
         for name in ("bias", "mean", "variance"):
             weights.append(numpy_helper.from_array(np.ones(2, np.float32), name))

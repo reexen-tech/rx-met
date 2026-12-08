@@ -1,5 +1,6 @@
 """QuantSim initializes native recurrent quantization without a stage JSON."""
 
+import builtins
 import json
 from pathlib import Path
 import tempfile
@@ -23,7 +24,7 @@ from aimet_torch.v2.quantsim import QuantizationSimModel
 from tests.support.paths import REPO_ROOT
 
 
-CONFIG = REPO_ROOT / "examples/config/mrnn_quantsim_config_custom_mixed_precision_v2.json"
+CONFIG = REPO_ROOT / "examples/config/base_config.json"
 
 
 class RecurrentModel(nn.Module):
@@ -78,6 +79,97 @@ class NativeRecurrentSimInitializationTest(unittest.TestCase):
         path.write_text(json.dumps(document), encoding="utf-8")
         apply_mixed_precision_bitwidth(sim.model, str(path), verbose=False)
 
+    def test_standalone_loaders_accept_unified_and_legacy_configs(self):
+        original_import = builtins.__import__
+
+        def without_rx_met(name, *args, **kwargs):
+            if name.split(".")[0] in {"aimet_common", "aimet_onnx", "aimet_torch"}:
+                raise ModuleNotFoundError(name=name)
+            return original_import(name, *args, **kwargs)
+
+        for kind, operator in (("GRU", quant_gru.QuantGRU), ("LSTM", QuantLSTM)):
+            with self.subTest(kind=kind):
+                module = operator(3, 4, batch_first=True)
+                path = self.directory / "native.json"
+                section = {
+                    "quantization_config": {"use_quantization": True, "scale_mode": "pot2",
+                                            "po2_method": "round"},
+                    "operator_config": {"output": {"bitwidth": 12}},
+                }
+                path.write_text(json.dumps({kind + "_config": section}))
+                module.load_bitwidth_config(path)
+                self.assertTrue(module.use_quantization)
+                self.assertEqual(module.po2_method, "round")
+                self.assertEqual(module.get_quant_config("output")["bitwidth"], 12)
+                if kind == "GRU":
+                    legacy = {"default_config": {"disable_quantization": False, "use_po2_scale": True,
+                                                 "po2_method": "round"},
+                              "operator_config": section["operator_config"]}
+                    self.assertTrue(module.use_po2_scale)
+                else:
+                    legacy = {"use_quantization": True,
+                              "quant_config": {"schema_version": 1, "scale_mode": "pot2", "po2_method": "round",
+                                               "operators": section["operator_config"]}}
+                    self.assertEqual(module.get_quant_config()["scale_mode"], "pot2")
+                path.write_text(json.dumps({kind + "_config": legacy}))
+                with self.assertWarns(FutureWarning):
+                    module.load_bitwidth_config(path)
+                self.assertTrue(module.use_quantization)
+                self.assertEqual(module.get_quant_config("output")["bitwidth"], 12)
+                path.write_text(json.dumps({kind + "_config": {
+                    **legacy, "quantization_config": {"use_quantization": False},
+                }}))
+                with self.assertWarns(FutureWarning), self.assertRaisesRegex(ValueError, "Conflicting"):
+                    module.load_bitwidth_config(path)
+                self.assertTrue(module.use_quantization)
+                self.assertEqual(module.get_quant_config("output")["bitwidth"], 12)
+
+                with patch("builtins.__import__", side_effect=without_rx_met):
+                    enabled, apply = module.prepare_rx_config({
+                        "quantization_config": {"use_quantization": False},
+                        "operator_config": {"output": {"bitwidth": 10}},
+                    }, "rnn")
+                    self.assertFalse(enabled)
+                    self.assertTrue(module.use_quantization)
+                    self.assertEqual(module.get_quant_config("output")["bitwidth"], 12)
+                    apply()
+                self.assertFalse(module.use_quantization)
+                self.assertEqual(module.get_quant_config("output")["bitwidth"], 10)
+
+    def test_standalone_gru_merges_point_aliases_before_applying_settings(self):
+        original_import = builtins.__import__
+
+        def without_rx(name, *args, **kwargs):
+            if name.split(".")[0] in {"aimet_common", "aimet_onnx", "aimet_torch"}:
+                raise ModuleNotFoundError(name=name)
+            return original_import(name, *args, **kwargs)
+
+        module = quant_gru.QuantGRU(3, 4, batch_first=True)
+        path = self.directory / "aliases.json"
+        section = {"default_config": {"disable_quantization": False}}
+        original = module.use_quantization, dict(module.get_quant_config("weight_ih"))
+        with patch("builtins.__import__", side_effect=without_rx):
+            for alias_width, canonical, expected in (
+                (8, {"bitwidth": 16}, None),
+                (16, {"bitwidth": 16}, (16, 2)),
+                (16, {"quantization_granularity": "PER_TENSOR"}, (16, 0)),
+            ):
+                with self.subTest(alias_width=alias_width, canonical=canonical):
+                    section["operator_config"] = {"W": {"bitwidth": alias_width},
+                                                  "weight_ih": canonical}
+                    path.write_text(json.dumps({"GRU_config": section}))
+                    with self.assertWarnsRegex(FutureWarning, "deprecated"):
+                        if expected is None:
+                            with self.assertRaisesRegex(ValueError, r"Conflicting.*weight_ih\.bitwidth"):
+                                module.load_bitwidth_config(path)
+                            self.assertEqual((module.use_quantization, module.get_quant_config("weight_ih")),
+                                             original)
+                        else:
+                            module.load_bitwidth_config(path)
+                            self.assertTrue(module.use_quantization)
+                            self.assertEqual((module.get_quant_config("weight_ih")["bitwidth"],
+                                              module._bitwidth_config.W_granularity_), expected)
+
     def test_json1_only_and_builtin_defaults_quantize_and_export_native_layers(self):
         cases = (
             ("builtin_default", None, False),
@@ -131,12 +223,12 @@ class NativeRecurrentSimInitializationTest(unittest.TestCase):
         for kind in ("GRU", "LSTM"):
             for enabled in (True, False):
                 with self.subTest(kind=kind, enabled=enabled):
-                    sim, _, x, _ = self.fixture(kind, config_file=str(CONFIG))
-                    if not enabled:
-                        self.apply_config(sim, {
-                            "GRU_config": {"default_config": {"disable_quantization": True}},
-                            "LSTM_config": {"use_quantization": False},
-                        })
+                    path = self.directory / 'recurrent-rules.json'
+                    path.write_text(json.dumps({
+                        "GRU_config": {"quantization_config": {"use_quantization": enabled}},
+                        "LSTM_config": {"quantization_config": {"use_quantization": enabled}},
+                    }))
+                    sim, _, x, _ = self.fixture(kind, config_file=path)
                     for document in (
                         {},
                         {"GRU_config": {}, "LSTM_config": {}},
@@ -165,7 +257,7 @@ class NativeRecurrentSimInitializationTest(unittest.TestCase):
         for kind in ("GRU", "LSTM"):
             with self.subTest(kind=kind):
                 sim, _, x, _ = self.fixture(
-                    kind, config_file=str(CONFIG), default_data_type=QuantizationDataType.float,
+                    kind, config_file=None, default_data_type=QuantizationDataType.float,
                     default_output_bw=16, default_param_bw=16,
                 )
                 self.assertFalse(sim.model.rnn.use_quantization)

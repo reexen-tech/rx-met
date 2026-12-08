@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
 import json
 from pathlib import Path
@@ -33,11 +34,16 @@ def export_native_encodings(sim):
 
 
 def restore_native_encodings(sim, payload, *, allow_overwrite):
+    for module, state in prepare_native_encoding_load(sim, payload, allow_overwrite=allow_overwrite):
+        module.__dict__.update(state)
+
+
+def prepare_native_encoding_load(sim, payload, *, allow_overwrite):
     adapters = native_recurrent(sim)
     if not adapters:
         if payload.get("native_recurrent_encodings"):
             raise ValueError("Encodings require native recurrent operators absent from the model")
-        return
+        return []
     saved = payload.get("native_recurrent_encodings")
     if saved is None:
         raise ValueError("Missing native recurrent encodings; generic ONNX grids cannot restore recurrent internals")
@@ -52,8 +58,17 @@ def restore_native_encodings(sim, payload, *, allow_overwrite):
         raise ValueError("Native recurrent parameter encodings differ from the ONNX graph")
     from aimet_common.compiler_encodings import validate_compiler_encodings
     validate_compiler_encodings(saved)
+    prepared = []
     for adapter in adapters.values():
-        adapter.load_encodings(saved, allow_overwrite=allow_overwrite)
+        # The operator loaders replace their encoding state. Share the weights
+        # with a temporary module and keep live callback objects untouched.
+        module = adapter.module
+        candidate = copy.copy(adapter)
+        candidate.module = object.__new__(type(module))
+        candidate.module.__dict__ = module.__dict__.copy()
+        candidate.load_encodings(saved, allow_overwrite=allow_overwrite)
+        prepared.append((module, candidate.module.__dict__))
+    return prepared
 
 
 class NativeRecurrentSim(InputQuantizationSim):

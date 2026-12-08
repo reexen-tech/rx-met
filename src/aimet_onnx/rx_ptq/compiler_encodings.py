@@ -108,6 +108,10 @@ class CompilerEncodingConverter:
         self, node_index: int, io_name: str, io_index: int, encoding: Dict[str, Any]
     ) -> None:
         node_name = self.graph.node_names[node_index]
+        if node_name in getattr(self.sim, "_excluded_layer_names", ()):
+            return
+        if io_name == "output" and (node_name, io_index) in getattr(self.sim, "_rx_disabled_output_ports", ()):
+            return
         if node_name in getattr(self.sim, "_rx_native_recurrent", {}):
             return  # The native operator supplies its complete port/internal schema.
         node = self.original_model.graph.node[node_index]
@@ -129,6 +133,9 @@ class CompilerEncodingConverter:
         for node_index, input_index in self.graph.consumers.get(tensor_name, []):
             port = (self.graph.node_names[node_index], input_index)
             if self.input_roles.is_control_port(*port):
+                continue
+            if port in getattr(self.sim, "_rx_disabled_input_ports", ()):
+                mapped = True
                 continue
             alias = getattr(self.sim, "_rx_input_quantizers", {}).get(port)
             if alias is None or not self.sim.qc_quantize_op_dict[alias].enabled:
@@ -293,6 +300,8 @@ class CompilerEncodingConverter:
         for name, quantizer in self.sim.qc_quantize_op_dict.items():
             if not quantizer.enabled:
                 continue
+            if name not in self.graph.initializers and quantizer.quant_info.usePerChannelMode:
+                raise ValueError(f"RX compiler export does not support ordinary per-channel activation grids ({name})")
             self.graph.validate_encoding_type(name)
             encoding = self._encoding_from_quantizer(name, quantizer)
             if name in port_names:

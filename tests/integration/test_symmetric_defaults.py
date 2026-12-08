@@ -69,10 +69,13 @@ class SymmetricDefaultsTest(unittest.TestCase):
         values = torch.tensor([[-1., .25, 1., 2.]])
         for explicit in (None, False):
             with self.subTest(explicit=explicit):
-                source = config()
+                activations = {'is_output_quantized': 'True'}
+                parameters = {role: {'is_quantized': 'True'} for role in ('weight', 'bias')}
                 if explicit is not None:
-                    for section in ('ops', 'params'):
-                        source['defaults'][section]['is_symmetric'] = str(explicit)
+                    activations.update(input_symmetric=str(explicit), output_symmetric=str(explicit))
+                    for parameter in parameters.values():
+                        parameter['is_symmetric'] = str(explicit)
+                source = {'defaults': {'activations': activations, 'params': parameters}}
                 self.path.write_text(json.dumps(source))
                 sim = QuantizationSimModel(prepare_model(Model().eval()), values,
                     quant_scheme='tf', config_file=str(self.path))

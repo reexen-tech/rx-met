@@ -48,9 +48,13 @@ class StaticMatMulExportTest(unittest.TestCase):
     def sim(self, model, x, *, calibrate=True):
         prepared = prepare_model(model.eval())
         torch.testing.assert_close(prepared(x), model(x), rtol=1e-6, atol=1e-6)
+        config = json.loads(CONFIG.read_text())
+        config['defaults']['activations'].update(input_bitwidth=None, output_bitwidth=None)
+        path = Path(self.fixture.tmp.name) / 'static-matmul.json'
+        path.write_text(json.dumps(config))
         sim = QuantizationSimModel(prepared, x, quant_scheme='tf',
                                   default_param_bw=8, default_output_bw=16,
-                                  config_file=str(CONFIG))
+                                  config_file=path)
         if calibrate:
             with torch.no_grad(), compute_encodings(sim.model):
                 sim.model(x)
