@@ -10,46 +10,32 @@
 
 ### Added
 
-- PyTorch v2 和 ONNX PTQ 共用量化配置。JSON1 `base_config.json` 设置默认值和算子类型规则，JSON2 `node_override_config.json` 按节点名覆盖指定字段。普通激活和参数各自配置启停、位宽、符号、对称性和粒度。未知字段给出 Warning，其他有效字段继续应用。
-- 普通输入、输出可独立选择逐通道粒度和通道轴，默认逐张量。未启用整数量化的浮点端口可分别设置 FP16 或 BF16 往返舍入，算子仍按原精度计算。普通逐通道激活支持模拟评估和 ONNX 原始编码重载，RX 编译器制品要求普通激活使用逐张量网格。
-- ONNX PTQ 新增 `load_onnx_ptq_artifacts()`，加载同次导出的模型与编码后返回可推理的 QuantSim，并在库内检查图映射、覆盖率和量化网格一致性。
-- PyTorch QuantSim 自动将 FX 图中受支持的单侧静态矩阵 MatMul 规范化为权重算子，支持左右常量、singleton 广播与静态视图。通用规则写在 JSON1 的 `op_type.Gemm`，单节点例外写在 JSON2 的 `layer_name_config`，以准备后的完整模块名为键。越界的非空输入列表项触发 Warning，其余有效项继续应用。导出标准右权重 MatMul 及显式逐通道轴。旧逐张量量化状态需重新校准。
-- `run_onnx_ptq()` 支持 `on_evaluation(stage, batches)`，按实际执行的 FP32、PTQ 和 Po2 阶段交付各评估批次的输出，由调用方决定如何使用和归档。
+- 普通激活的输入和输出可分别设置逐通道量化和通道轴，用于模拟评估和 ONNX 原始编码重载。编译器制品中的普通激活使用逐张量量化。
+- 未启用整数量化的浮点输入和输出可分别配置 FP16 或 BF16 舍入，用于推理评估。
+- ONNX PTQ 支持从配套的 `.onnx` 和编译器 `.json` 恢复可推理的 QuantSim。
+- 扩展静态 MatMul 权重量化。PyTorch 支持左、右静态权重，ONNX 新增静态左权重支持，可用于校准、编码导出和原图重载。
+- ONNX PTQ 支持获取各阶段的逐批评估输出，也可关闭 Po2 完成 affine PTQ、导出和重载验证。
 
 ### Changed
 
-- KWS 和 ONNX PTQ 使用示例聚焦校准、任务精度、导出和加载，移除内部规范化报告及逐值恢复断言；ONNX 示例 metadata 用 `evaluation.reloaded` 记录加载后的评估，完整数值回归继续由测试和独立验证流程执行。
-- RX ONNX PTQ 在校准前将 Gemm 的非单位 `alpha`、`beta` 折入独占 FP32 常量权重和偏置，再导出同一规范图及编码；涉及共享常量参数时明确报错，暂不自动复制。仍带非单位系数的旧 ONNX 与编码需重新校准，不能在导出或恢复时临时折叠。
-- PyTorch v2 整数 QuantSim 默认启用已有 QuantGRU / QuantLSTM 的内部量化，仅使用基础配置时也会参与量化；混合精度配置继续支持显式禁用和位宽覆盖。恢复循环层保持浮点的阶段时，需在创建 QuantSim 后、加载编码前重新应用禁用设置。
-- KWS 和 ONNX PTQ 示例的逐样本推理归档迁至独立验证工具，CPU/CUDA 对照继续比较三个阶段的输出，并验证导出后的重载结果。
-- KWS 公共定义拆分为 `examples/common/kws_data.py` 和 `kws_model.py`，分别提供数据前处理与模型、检查点支持，两个示例独立调用这些模块。
-- ONNX PTQ 示例默认输出目录调整为 `output/quick_start_onnx_ptq/`，生成的 MFCC 位于 `mfcc_feeds/`。自动选择 KWS 模型时选择最近成功运行生成的 ONNX，忽略失败、未完成及本次运行未生成的留存模型。
-- 普通层 bias 对齐独立于 Po2，标准 PTQ 在校准后及 Po2 转换后按乘积 scale 对齐再评估，默认使用 INT32。`run_onnx_ptq()` 新增 `enable_po2=False` 的 affine 路径，原 `align_bias_scale=False` 请求改为及早报错。ONNX 节点报告分别记录 bias 的请求设置和对齐后的实际格式。
+- 重构 JSON 量化配置，统一 PyTorch v2 和 ONNX PTQ 的配置规则。JSON1 管理默认值和算子类型规则，JSON2 按节点名覆盖。激活和参数可分别设置量化开关、位宽、符号、对称性和粒度，未知字段会告警。
+- 统一 GRU 和 LSTM 的配置结构及 Po2 策略。PyTorch v2 整数 QuantSim 默认启用原生循环层的量化。
+- 普通层 bias 对齐独立于 Po2，默认使用 INT32。同步更新配置模板、KWS 和 ONNX PTQ 示例及验证工具。
 
 ### Fixed
 
-- 修复 GRU 的 `enable_po2(method, tolerance)` 未传递策略参数，以及 LSTM 原生 Po2 校准固定使用默认策略的问题。普通层、GRU 和 LSTM 现在受 `apply_power_of_2_workflow()` 的同一组 `method`、`tolerance` 参数控制，默认保持 `cover_range` / `0.02`。已开启 Po2 的循环层可从保留的校准来源更换策略；锁定或缺少来源时明确报错。LSTM 需配套更新原生扩展。
-- 修复 ONNX AdaRound 在 Gemm 层重建时忽略 `alpha`、`beta` 的问题，按原系数分别缩放舍入后的矩阵乘积和偏置，保留非单位系数的输出与优化梯度。
-- 修复 PyTorch QuantSim 将合法 ONNX 类型 `Mean`、`If` 误判为不支持的问题。`op_type` 接受标准 ONNX 名称。
-- ONNX 将 MatMul 的静态左操作数识别为权重。权重位宽用于实际量化及编译器参数编码，原图可按相同编码重载。
-- 撤销 ONNX 节点例外时恢复基础配置的激活粒度和轴。规范化 Linear 的原 MatMul、Add 名称共用终端输出网格，配置冲突在应用前报错。融合内部端口按逐端口继承结果预检。
-- ONNX 原始编码加载失败后保留已有网格、端口状态和推理结果。严格加载检查逐通道激活轴，端口禁用元数据检查控制端口。
-- GRU 独立文件加载按量化点字段合并旧别名，冲突在修改算子状态前报错。
-- PyTorch QAT 冻结接口按量化器和 BatchNorm 的真实归属选择参数及训练模式，支持数字层名和保留原 BN 类型信息的 FX 图。
-- CUDA QuantGRU 的量化反向保留前向保存的量化码，同一前向图可重复求梯度。
-- PyTorch 分阶段编码加载支持同一激活端口的通道记录和旧文件的额外端口包装，恢复时检查目标网格的形状。
-- Torch 和 ONNX 共用的校准直方图修正百分位上界的取桶端点，并提高大样本计数和窄范围分箱的数值精度。重新校准的范围可能变化。
-- PyTorch 普通 affine QDQ 在冻结量化参数后仍与显式量化、反量化使用相同的除法、最近偶数舍入和饱和规则，修正临界输入的错码及极大正数饱和到负下界的问题。低精度输入计算时保留 encoding 的 scale 精度。
-- ONNX 原生 CPU/CUDA 普通 QDQ 同步采用直接除法，替代已发布 1.1.2 的舍入倒数乘法。非 Po2 scale 在半格附近的输出可能相差一个码，既有 encoding 的字段和网格仍可复用。
-- ONNX 会话在解释器退出时可以清理其临时模型目录，调用方传入的模型目录继续保留。
+- 修复 ONNX PTQ 和 AdaRound 对非单位 Gemm 系数的处理，以及融合端口和规范化 Linear 的配置校验。
+- 修复编码加载的粒度、轴和端口校验。ONNX 原始编码加载失败时保留已有状态，产物重载可接受从图上推导的形状算子继承编码缺项。
+- 修正百分位校准范围和普通 QDQ 的舍入、饱和行为。非 Po2 网格在半格附近的输出可能变化，既有编码仍可复用。
+- 修复 PyTorch QAT 冻结、GRU 旧配置别名冲突和 CUDA QuantGRU 重复反向传播的问题。
 
 ### Upgrade notes
 
-- 从 1.1.2 升级时，从随包的两份新模板迁移普通量化配方。JSON1 的 `defaults.ops` 迁入 `defaults.activations`，原全局参数属性和顶层 `params` 按角色合并到 `defaults.params.<角色>`。 [随包配置示例](examples/config/README.md)
-- JSON2 的 `default_bitwidth` 和普通层 `default_config` 迁入 JSON1 的激活和参数默认设置。`layer_type_config` 迁入 JSON1 的 `op_type`，以 ONNX 类型名为键，例如 `QuantizedConv2d` 改为 `Conv`，`QuantizedLinear` 改为 `Gemm`，类型参数字段移入该类型的 `params.<角色>`。将 `input_bitwidths`、`input_signeds` 的列表值写入对应单数键。废弃字段会告警并跳过，迁移后请核对各端口的生效开关和位宽。
-- 对会规范化为 Gemm 的 ONNX `MatMul + Add`，将旧输入列表中作用于静态权重的第二项移到权重字段。例如旧 `input_bitwidths: [8, 16]` 对应 `input_bitwidth: 8` 和 `weight_bitwidth: 16`，第二项符号迁到 `weight_signed`。已有显式权重规则时按原生效值迁移。
-- QuantSim 的 `config_file` 接受配置文件路径或 `None`。原来传入 `default` 等 AIMET 预设别名的调用可省略该参数以采用 RX 默认，或传入迁移后的文件。
-- GRU 和 LSTM 的类型配置统一使用 `quantization_config` 和 `operator_config`。旧 JSON2 顶层原生块仍可读取，跨文件同字段异值会报冲突。
+- 从 1.1.2 升级时，按随包模板迁移旧配方。新版分别处理端口启停和位宽，迁移后请核对生效值。 [随包配置示例](examples/config/README.md)
+- ONNX PTQ 标准流程要求 bias 对齐。带非单位 Gemm 系数的旧 ONNX 产物需要重新校准并导出。PyTorch 静态 MatMul 改用逐通道权重网格时需要重新校准。
+- 恢复采用浮点循环层的旧阶段时，先应用量化禁用配置。LSTM Po2 使用配套的原生扩展。
+
+配置字段、接口兼容和详细迁移步骤见开源仓库文档。
 
 ## [1.1.2] - 2026-11-19
 
