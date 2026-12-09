@@ -11,6 +11,7 @@ from collections import Counter, defaultdict
 
 import onnx
 
+from aimet_common.compiler_encoding_coverage import validate_declared_encoding_coverage
 from aimet_common.quantization_grid import integer_bounds
 from aimet_common.quantsim_config.compute_ops import is_compute_op, is_grid_preserving_op
 
@@ -270,7 +271,8 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
     container names require real descendants; their virtual ports must also be
     checked against the live exporter's independently collected quantizers.
     Standalone graph validation rejects unverifiable virtual container ports.
-    ``require_complete`` additionally checks generic compute input coverage.
+    ``require_complete`` checks the exporter-declared records when available.
+    Graphs without that metadata use the legacy compute input coverage check.
     Numeric record validation remains the responsibility of the schema validator.
     """
     del scalar_inputs  # Scalar and tensor slots still must name real floating ONNX ports.
@@ -282,6 +284,7 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
         raise ValueError("ONNX node names must be unique for compiler encodings")
     nodes = {node.name: node for node in model.graph.node}
     raw_nodes = {node.name: node for node in reference_graph.graph.node} if reference_graph is not None else {}
+    final_producers = {tensor: node for node in model.graph.node for tensor in node.output if tensor}
     initializers = {value.name: value for value in model.graph.initializer}
     raw_initializers = {value.name: value for value in reference_graph.graph.initializer} if reference_graph is not None else {}
     types = _tensor_types(model)
@@ -306,6 +309,12 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
         if node is None:
             node = raw_nodes.get(name)
             node_types = raw_types
+            if node is not None:
+                for tensor in node.output:
+                    final = final_producers.get(tensor)
+                    if (final is not None and final.op_type == node.op_type
+                            and final.domain == node.domain and final.name not in activations):
+                        raise ValueError(f"{final.name}: final ONNX node is missing encoding bound to {name}")
         if node is None:
             if any(child.startswith(name + ".") or child.startswith(name + "#") for child in nodes.keys() | raw_nodes.keys()):
                 if entry.get("is_GRU") or entry.get("is_LSTM"):
@@ -384,7 +393,7 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
             raise ValueError(f"{origin}.output[{output_index}] -> {consumer.name}.input[{input_index}]: "
                 f"different native direction grids (forward={_grid(grids[0])}, reverse={_grid(grids[1])}); "
                 "a scalar propagated input grid cannot describe both directions; use an explicit compute input quantizer")
-    if require_complete:
+    if require_complete and not validate_declared_encoding_coverage(model, encodings):
         scalar_constants = {name for name, value in initializers.items() if not value.dims}
         for node in model.graph.node:
             if node.op_type == "Constant" and node.domain in ("", "ai.onnx"):

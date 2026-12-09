@@ -291,9 +291,10 @@ python3 scripts/verify_compiler_artifacts.py \
   --encodings /path/to/model.json
 ```
 
-独立验收脚本默认要求 Po2 和完整计算输入覆盖，与示例演示转换后的产物对应。
+独立验收脚本默认要求 Po2，并按 ONNX metadata 核对已启用编码的覆盖。早期 ONNX PTQ
+制品可用已有的量化器绑定复验。缺少这些记录的历史制品沿用计算输入覆盖检查。
 验证一般 affine 产物时追加 `--allow-affine`。
-有意只验证已声明编码时使用 `--allow-partial`，其结果不表示完整量化覆盖。
+仅验证现有编码记录的 schema 和图归属时使用 `--allow-partial`。
 独立脚本没有 live 模型来源信息，遇到无法从最终图证明端口的虚拟容器会明确拒绝。
 它验证文件契约和图映射，不代替下游编译器执行验证。
 

@@ -185,21 +185,27 @@ class OnnxArtifactsTest(unittest.TestCase):
         self.assertIn('flattened', artifacts['coverage']['propagated_tensors'])
         return artifacts, feed, pipeline.run_onnx_feed(sim, feed)[0]
 
-    def test_compiler_only_pair_loads_with_omitted_shape_records(self):
-        artifacts, feed, expected = self._shape_artifacts()
-        graph = onnx.load(artifacts['onnx'])
-        del graph.metadata_props[:]
-        onnx.save(graph, artifacts['onnx'])
-        path = artifacts['encodings']
-        payload = json.loads(path.read_text())
-        del payload['activation_encodings']['flatten']
-        path.write_text(json.dumps(payload))
+    def test_pair_loads_with_omitted_shape_records(self):
+        for keep_metadata in (False, True):
+            with self.subTest(keep_metadata=keep_metadata):
+                artifacts, feed, expected = self._shape_artifacts()
+                if not keep_metadata:
+                    graph = onnx.load(artifacts['onnx'])
+                    del graph.metadata_props[:]
+                    onnx.save(graph, artifacts['onnx'])
+                path = artifacts['encodings']
+                payload = json.loads(path.read_text())
+                if keep_metadata:
+                    del payload['activation_encodings']['flatten']['output']
+                else:
+                    del payload['activation_encodings']['flatten']
+                path.write_text(json.dumps(payload))
 
-        restored = load_onnx_ptq_artifacts(artifacts, feed)
+                restored = load_onnx_ptq_artifacts(artifacts, feed)
 
-        quantizer = restored.qc_quantize_op_dict.get('flattened')
-        self.assertFalse(quantizer is not None and quantizer.enabled)
-        np.testing.assert_array_equal(pipeline.run_onnx_feed(restored, feed)[0], expected)
+                quantizer = restored.qc_quantize_op_dict.get('flattened')
+                self.assertFalse(quantizer is not None and quantizer.enabled)
+                np.testing.assert_array_equal(pipeline.run_onnx_feed(restored, feed)[0], expected)
 
     def test_explicit_shape_record_with_conflicting_grid_is_rejected(self):
         artifacts, feed, _ = self._shape_artifacts()

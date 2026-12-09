@@ -24,6 +24,7 @@ from collections import Counter
 import onnx
 import numpy as np
 import torch
+from aimet_common.compiler_encoding_coverage import attach_compiler_encoding_coverage
 from aimet_common.compiler_encodings import finalize_compiler_encodings
 from aimet_common.run_context import logged_export, log_print as print
 from .custom_gru_onnx import (
@@ -228,6 +229,8 @@ def export_onnx_json(
         final_onnx = os.path.join(export_dir, os.path.basename(onnx_path))
         final_encodings = os.path.join(export_dir, os.path.basename(enc_out_path))
         stored = onnx.load(onnx_path, load_external_data=False)
+        attach_compiler_encoding_coverage(stored, expected_encodings)
+        onnx.save_model(stored, onnx_path)
         external_data = onnx.external_data_helper
         locations = {external_data.ExternalDataInfo(tensor).location
                      for tensor in external_data._get_all_tensors(stored)

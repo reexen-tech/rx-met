@@ -1,8 +1,6 @@
 """Validate the final export against encodings collected independently from QuantSim.
 
-Validate both QuantSim coverage and the final ONNX compute operands. Module
-encodings alone do not prove that decomposed ONNX arithmetic is quantized.
-Never invent intermediate grids to make an incomplete artifact pass.
+Validate the calibrated values and their ownership in the final ONNX graph.
 """
 from __future__ import annotations
 
@@ -14,8 +12,8 @@ import math
 import onnx
 import torch
 
-from aimet_common.quantsim_config.compute_ops import is_compute_op
 from aimet_common.compiler_artifacts import load_compiler_encodings
+from aimet_common.compiler_encoding_coverage import validate_live_encoding_coverage
 from aimet_common.compiler_encodings import finalize_compiler_encodings
 from aimet_common.compiler_graph_validation import validate_compiler_encoding_graph
 from aimet_torch.native_recurrent import named_native_recurrent
@@ -160,8 +158,7 @@ def _compare(expected, actual, path: str, errors: list[str]) -> None:
                 errors.append(f'{path}.{key}: missing quantization parameters')
             else:
                 _compare(value, actual[key], f'{path}.{key}', errors)
-        # Export may add graph-derived keys and run metadata, but a calibrated
-        # record or module port map must not acquire undeclared fields/ports.
+        # The shared coverage check handles extra records in the top-level maps.
         if path not in ('encodings', 'encodings.activation_encodings', 'encodings.param_encodings'):
             for key in actual.keys() - expected.keys():
                 errors.append(f'{path}.{key}: unexpected encoding field or port')
@@ -180,109 +177,6 @@ def _compare(expected, actual, path: str, errors: list[str]) -> None:
         errors.append(f'{path}: encoding value differs from QuantSim ({actual!r}, expected {expected!r})')
 
 
-def _io_encoding(entry, index):
-    if isinstance(entry, list):
-        return entry[index] if index < len(entry) else None
-    if isinstance(entry, dict):
-        return entry.get(str(index))
-    return None
-
-
-def _has_encoding(value):
-    return (isinstance(value, dict) and 'bitwidth' in value and 'dtype' in value
-            and (str(value['dtype']).upper().startswith('FLOAT') or 'scale' in value))
-
-
-def _check_node_encodings(graph, encodings, scalar_inputs, errors,
-                          disabled_recurrent):
-    """Check actual compute operands even if QuantSim never created a quantizer.
-
-    Ordinary keys must match final node names exactly. A module-level encoding
-    does not cover unquantized arithmetic introduced by ONNX decomposition.
-    Recurrent operators use their explicit packed schema instead of generic IO.
-    """
-    activations = encodings.get('activation_encodings', {})
-    params = encodings.get('param_encodings', {})
-    if not isinstance(activations, dict) or not isinstance(params, dict):
-        return  # The model-based comparison reports malformed containers.
-    graph = onnx.shape_inference.infer_shapes(graph, data_prop=True)
-    nodes = list(graph.graph.node)
-    initializers = {tensor.name: tensor for tensor in graph.graph.initializer}
-    tensors = {value.name: value.type.tensor_type.elem_type
-               for value in (*graph.graph.input, *graph.graph.output, *graph.graph.value_info)
-               if value.type.HasField('tensor_type')}
-    tensors.update({name: value.data_type for name, value in initializers.items()})
-    scalar_constants = {name for name, value in initializers.items() if not value.dims}
-    for node in nodes:
-        if node.op_type == 'Constant':
-            for attribute in node.attribute:
-                if attribute.name == 'value':
-                    tensors[node.output[0]] = attribute.t.data_type
-                    if not attribute.t.dims:
-                        scalar_constants.add(node.output[0])
-                elif attribute.name in ('value_float', 'value_int'):
-                    tensors[node.output[0]] = (onnx.TensorProto.FLOAT if attribute.name == 'value_float'
-                                              else onnx.TensorProto.INT64)
-                    scalar_constants.add(node.output[0])
-
-    def floating(tensor):
-        dtype = tensors.get(tensor)
-        if dtype in (None, onnx.TensorProto.UNDEFINED):
-            return None
-        name = onnx.TensorProto.DataType.Name(dtype)
-        return name.startswith('FLOAT') or name in ('DOUBLE', 'BFLOAT16')
-
-    for node in nodes:
-        if not is_compute_op(node.op_type):
-            continue
-        # Native recurrent operators pack parameters/state grids under one key.
-        entry = activations.get(node.name)
-        if node.op_type in ('GRU', 'LSTM'):
-            if disabled_recurrent.get(node.name) == node.op_type:
-                continue
-            if not isinstance(entry, dict) or not _has_encoding(_io_encoding(entry.get('input'), 0)):
-                errors.append(f'ONNX {node.name} ({node.op_type}): missing encoding input[0]')
-            for index in (1, 2, 3):
-                if (index < len(node.input) and node.input[index]
-                        and not _has_encoding(params.get(node.input[index]))):
-                    errors.append(f'ONNX {node.name} ({node.op_type}) input[{index}]: '
-                                  f'missing parameter encoding {node.input[index]}')
-            continue
-        required = []
-        for index, tensor in enumerate(node.input):
-            if not tensor:
-                continue
-            is_float = floating(tensor)
-            if is_float is None:
-                errors.append(f'ONNX {node.name} ({node.op_type}) input[{index}]: unknown tensor dtype')
-            elif is_float:
-                # A Python scalar operand need not have a tensor quantizer. The
-                # ONNX exporter may move that scalar to a different input port.
-                if tensor in scalar_constants:
-                    continue
-                required.append((index, tensor))
-        if not required:
-            continue  # Shape/index arithmetic has no floating data operands.
-        if not node.name or not isinstance(entry, dict):
-            errors.append(f'ONNX {node.name or "<unnamed>"} ({node.op_type}): '
-                          'missing activation encoding key matching node name')
-            continue
-        for index, tensor in required:
-            if _has_encoding(params.get(tensor)):
-                continue  # Conv/Gemm weights and biases are parameter encodings.
-            slot = index
-            if len(required) == 1 and node.op_type in ('Add', 'Sub', 'Mul', 'Div', 'Pow'):
-                # torch.add(2., x) has one tensor argument; legacy ONNX can swap
-                # its commutative operands, whereas torch encodings retain slot 1.
-                scalar_slots = {i for name, i in scalar_inputs if name == node.name}
-                tensor_slots = set(range(len(node.input))) - scalar_slots
-                if scalar_slots and len(tensor_slots) == 1:
-                    slot = tensor_slots.pop()
-            if not _has_encoding(_io_encoding(entry.get('input'), slot)):
-                errors.append(f'ONNX {node.name} ({node.op_type}) input[{index}] '
-                              f'({tensor}): missing encoding input[{slot}] or parameter encoding')
-
-
 def validate_exported_artifacts(onnx_path: str, encodings_path: str, expected: dict,
                                 *, scalar_inputs=(), reference_graph=None,
                                 disabled_recurrent=None) -> None:
@@ -290,8 +184,8 @@ def validate_exported_artifacts(onnx_path: str, encodings_path: str, expected: d
 
     ``expected`` must come from collect_expected_encodings, never from an
     exporter-generated JSON file: that file may already have lost encodings.
-    Also require exact encoding keys and floating-input coverage for final
-    compute nodes. This does not validate numerical execution equivalence.
+    Also require exact encoding coverage for enabled quantizers and validate
+    the ownership of the records against the final graph.
     ``disabled_recurrent`` maps module names to ONNX types, captured from
     QuantSim. Never derive these exemptions from the exported encodings file.
     """
@@ -343,11 +237,10 @@ def validate_exported_artifacts(onnx_path: str, encodings_path: str, expected: d
                 if ((isinstance(activations, dict) and name in activations)
                         or (isinstance(params, dict) and any(key.startswith(name + '.') for key in params))):
                     errors.append(f'{name}: disabled recurrent layer has quantization encodings')
-            _check_node_encodings(graph, actual, scalar_inputs, errors,
-                                  disabled_recurrent)
             validate_compiler_encoding_graph(
                 graph, actual, reference_graph=reference_graph, scalar_inputs=scalar_inputs,
             )
+            validate_live_encoding_coverage(expected, actual)
     except (OSError, ValueError) as exc:
         errors.append(f'encodings {encodings_path}: {exc}')
     _fail(errors)

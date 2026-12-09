@@ -108,21 +108,20 @@ metadata 和重载验证见 [ONNX PTQ 编译器制品](ONNX_PTQ_COMPILER.md)。
 PyTorch 导出前应完成模型准备、配置、校准、bias 对齐及所需的 Po2/QAT，并将 `sim.model`
 切换到 CPU 和 eval 模式。QuantGRU 当前要求 `bias=True` 才能导出，关闭量化也不豁免；
 QuantLSTM 支持 `bias=False`。无 bias GRU 的接入选择见[循环层约束](QuantLSTM_integration.md#使用与配置)。
-导出器在图后处理和循环算子编码合并后校验最终 ONNX
-及 encodings，通过后才返回路径。校验以 `sim.model` 中启用的量化器为基准，检查：
+Torch 与 ONNX PTQ 导出都以实际启用的量化器为基准校验制品。两条路径都将应有的
+编码项写入 ONNX metadata，供独立复验使用。校验覆盖以下内容。
 
 - 输入、输出和参数编码是否完整，包括输入编号、每个通道及原生 GRU/LSTM 内部编码。
 - 编码值是否与模型一致，scale 是否为正数且有限。
 - ONNX 结构和 shape 是否有效、节点名是否重复，以及原生循环层节点是否匹配。
-- 每个浮点计算节点是否有 activation encoding key，参数输入是否有 initializer 对应的
-  parameter encoding key；编码 key 是否能在最终图或简化前图中找到来源。
-- 按最终 ONNX 输入检查计算覆盖率：Add/Mul/MatMul 等双浮点输入必须覆盖两路，单输入
-  激活检查一路，Conv/Gemm 的激活和权重分别检查。量化器开关不能绕过此项检查。
+- 激活编码是否对应 ONNX 的实际端口，参数编码是否对应 initializer。
+- 启用的端口和参数是否都有对应编码，关闭的端口和参数是否保持浮点。可从上游网格
+  推导的形状算子记录允许省略。
 
 缺少编码、通道缺失、编码值不一致或启用的张量量化器未校准时抛出 `RuntimeError`。
 错误会给出模块及字段，例如 `encodings.activation_encodings.module_add.output.0`。
-标量常量、shape/index 等非浮点输入不要求编码；简化消除的节点可以保留有原始图来源
-的编码。关闭量化的计算输入仍留在最终浮点计算节点上时，会因缺少编码而报错。
+标量常量和 shape/index 等非量化输入保留原值。Torch 导出校验时，简化消除的节点
+可以保留有原始图来源的编码。
 
 这项校验不替代精度验证。失败时已写出的文件只用于排查，不应作为通过验证的部署制品。
 现有静态制品也可用 `scripts/verify_compiler_artifacts.py` 只读检查，参数见
@@ -166,7 +165,7 @@ Div/Erf/Add/Mul/Pow/Tanh 按所选公式参与校准与 QAT，标量常量仍豁
 ### BatchNorm 与 FX 参数
 
 KWS 使用 `QuantizableBatchNorm2d`，准备时展开为 Sub/Div/Mul/Add，统计量通过算子
-输入参与校准。标准 BatchNorm 缺少统计量编码时，仍不能通过全部浮点输入覆盖检查。
+输入参与校准。标准 BatchNorm 未启用统计量量化时，统计量以浮点形式导出。
 导出器按 FX 参数的使用位置，把 reshape/常量折叠后的 initializer 恢复为参数编码名称，
 不通过参数数值猜测归属。
 

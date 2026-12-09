@@ -2,6 +2,7 @@
 
 import copy
 import json
+from pathlib import Path
 import unittest
 
 import numpy as np
@@ -211,6 +212,63 @@ class IoConfigurationPrecedenceTest(unittest.TestCase):
         report = pipeline.verify_onnx_ptq_artifacts(artifacts, feed, expected,
             config_file=str(self.fixture.config), quant_scheme="tf")
         self.assertTrue(all(item["max_abs"] == 0 for item in report))
+
+    def test_float_conv_coverage_matches_torch_and_onnx(self):
+        from aimet_torch.rx_export.export_onnx_json import export_onnx_json
+        from aimet_torch.v2.nn import compute_encodings
+        from aimet_torch.v2.quantsim import QuantizationSimModel
+
+        node = helper.make_node("Conv", ["x", "conv.weight", "conv.bias"], ["y"], name="conv")
+        baseline = json.loads(self.fixture.config.read_text())
+        for dtype, output_enabled in (
+                ("float32", False), ("float16", False), ("bfloat16", False), ("bfloat16", True)):
+            with self.subTest(dtype=dtype, output_enabled=output_enabled):
+                config = copy.deepcopy(baseline)
+                config["op_type"]["Conv"] = {
+                    "is_input_quantized": False,
+                    "is_output_quantized": output_enabled,
+                    "unquantized_input_dtype": dtype,
+                    "unquantized_output_dtype": dtype,
+                    "params": {"weight": {"is_quantized": False}, "bias": {"is_quantized": False}},
+                }
+                self.fixture.config.write_text(json.dumps(config))
+                sim, model, feed = self.fixture.model(
+                    [node], {"x": [1, 1, 3, 3]}, {"y": [1, 1, 2, 2]},
+                    {"conv.weight": np.ones((1, 1, 2, 2), np.float32),
+                     "conv.bias": np.ones(1, np.float32)},
+                )
+                sim.compute_encodings([feed])
+                path = self.fixture.path / f"float-conv-{dtype}-{output_enabled}"
+                exported = pipeline.export_onnx_json(sim, model, path / "onnx", "model")
+                tensor = torch.from_numpy(feed["x"])
+                torch_model = torch.nn.Sequential()
+                torch_model.add_module("conv", torch.nn.Conv2d(1, 1, 2))
+                torch_sim = QuantizationSimModel(torch_model.eval(), tensor,
+                    config_file=str(self.fixture.config), quant_scheme="tf")
+                with torch.no_grad(), compute_encodings(torch_sim.model):
+                    torch_sim.model(tensor)
+                torch_artifacts = export_onnx_json(torch_sim, str(path / "torch"), "model", tensor)
+                for frontend, (graph, encodings) in (
+                        ("torch", torch_artifacts),
+                        ("onnx", (exported["onnx"], exported["encodings"]))):
+                    with self.subTest(frontend=frontend):
+                        self.assertEqual(validate_compiler_artifacts(
+                            graph, encodings, require_po2=False)["status"], "passed")
+                        encoding_path = self.fixture.path / f"mutated-{frontend}.json"
+                        document = json.loads(Path(encodings).read_text(encoding="utf-8"))
+                        self.assertEqual(document["param_encodings"], {})
+                        if output_enabled:
+                            self.assertEqual(set(document["activation_encodings"]["conv"]), {"output"})
+                            record = document["activation_encodings"]["conv"]["output"]["0"]
+                            encoding_path.write_text(json.dumps({**document, "activation_encodings": {}}))
+                            with self.assertRaisesRegex(ValueError, r"conv.*output"):
+                                validate_compiler_artifacts(graph, encoding_path, require_po2=False)
+                            document["param_encodings"]["conv.weight"] = record
+                            encoding_path.write_text(json.dumps(document))
+                            with self.assertRaisesRegex(ValueError, r"conv\.weight"):
+                                validate_compiler_artifacts(graph, encoding_path, require_po2=False)
+                        else:
+                            self.assertEqual(document["activation_encodings"], {})
 
     def test_invalid_saved_overrides_fail_before_quantizer_mutation(self):
         from aimet_onnx.quantsim import load_encodings_to_sim
