@@ -2,6 +2,8 @@
 
 rx-met 通过 Python API 提供量化功能。PyTorch v2 和 ONNX PTQ 使用同一套配置规则。JSON1 管整网默认值和算子类型，JSON2 管指定节点的例外。
 
+配置算子时，先按 PyTorch 模块类或 ONNX 节点类型查找 `op_type` 键，再按实际模块名或节点名填写例外。 [算子配置索引](Quant_operators.md#查找配置键) · [类型规则和节点例外示例](Quant_operators.md#设置类型规则和节点例外)
+
 | 文件 | 主要配置 |
 | --- | --- |
 | JSON1 | `defaults.activations` 设置激活，`defaults.params` 按角色设置参数，`op_type` 覆盖指定类型。原生 GRU、LSTM 的类型规则写在顶层。 [base_config.json](../examples/config/base_config.json) |
@@ -21,7 +23,7 @@ PyTorch 在创建 `QuantizationSimModel(..., config_file=...)` 时加载 JSON1�
 
 ### 普通激活字段
 
-字段可写在 `defaults.activations`，也可直接写在 `op_type.<ONNX 类型>` 下。JSON2 的普通节点规则同样接受表中的整数字段。
+字段可写在 `defaults.activations`，也可直接写在 `op_type.<类型键>` 下。JSON2 的普通节点规则同样接受表中的整数字段。 [算子配置索引](Quant_operators.md)
 
 | 输入字段 | 输出字段 | 作用和取值 | 随仓 `base_config.json` 的值（输入，输出） |
 | --- | --- | --- | --- |
@@ -125,7 +127,7 @@ Conv 仅启用 W8 权重时，在 `op_type.Conv` 关闭输入、输出的整数�
 
 ## 节点覆盖配置
 
-在 JSON2 的 `layer_name_config` 中使用准备后的完整 Torch 模块名或 ONNX 节点名。先取含有效设置的精确名称，再按文件顺序取第一条有效的 `*` 通配匹配。命中的规则按字段覆盖 JSON1，缺省字段继续继承。普通节点可用以下规则覆盖参数或关闭量化。
+在 JSON2 的 `layer_name_config` 中使用准备后的完整 Torch 模块名或 ONNX 节点名。键可以是精确名称或通配模式。命中的规则按字段覆盖 JSON1，缺省字段继续继承。普通节点可用以下规则覆盖参数或关闭量化。 [通配符写法和匹配顺序](#使用通配符)
 
 | JSON2 字段 | 作用 |
 | --- | --- |
@@ -177,6 +179,34 @@ sim = create_onnx_ptq_sim(
 ```
 
 已有 ONNX QuantSim 时，也可从 `aimet_onnx.rx_ptq` 导入 `apply_node_override_config`，在校准前通过 `apply_node_override_config(sim, node_override_config_file=...)` 应用 JSON2。
+
+### 使用通配符
+
+将包含 `*` 的模式写在 JSON2 的 `layer_name_config` 键中。模式区分大小写，匹配完整的 Torch 模块名或 ONNX 节点名。`*` 可以匹配零个或多个字符，也可以跨过名称中的 `.` 或 `/`。
+
+| 模式 | 匹配范围 |
+| --- | --- |
+| `encoder.*` | 以 `encoder.` 开头的名称，例如 `encoder.0.relu`。 |
+| `*conv` | 以 `conv` 结尾的名称，例如 `encoder.0.conv`。 |
+| `*` | 所有接受该规则的实例名，可放在末尾作为兜底。 |
+
+先检查精确名称是否有适用的设置，再按规则在文件中的顺序取第一条有适用设置的通配匹配。每次按名称匹配只选一条规则，缺省字段继续从 JSON1 继承。
+
+假设 JSON1 已开启下列实例的输出量化，可用三条规则设置不同的输出位宽。
+
+```json
+{
+  "layer_name_config": {
+    "encoder.*": {"output_bitwidth": 16},
+    "*": {"output_bitwidth": 8},
+    "encoder.0.relu": {"output_bitwidth": 4}
+  }
+}
+```
+
+`encoder.0.relu` 命中精确名称，输出为 4 位。`encoder.1.relu` 命中先写的 `encoder.*`，输出为 16 位。`head.relu` 命中 `*`，输出为 8 位。三者的输出量化开关均由 JSON1 提供。 [核对命中的规则](Quant_operators.md#在模型中核对)
+
+ONNX 将 MatMul 和 Add 规范化为 Linear 后，会分别按两个原节点名匹配。通配规则命中原 Add 名时，仍需使用该名称允许的字段，设置输入或参数会报错。 [规范化 Linear 的节点规则](Quant_operators.md#输入输出和参数)
 
 ### 共享张量与融合
 
@@ -320,7 +350,7 @@ JSON1 的 `op_type` 使用归一化后的算子类型。Torch 静态 MatMul 转�
 
 未知字段、无法识别的字符串选项、未匹配的有效规则以及不适用的非空输入下标会报告 Warning。告警指出来源和字段路径。该项继承上一级规则，其他有效设置继续生效。JSON 语法错误、重复键、非法位宽和无法同时满足的有效网格请求会报错。
 
-标准流程在 `run.json` 记录配置来源和快照，应用 JSON2 时可在 `run.log` 查看节点命中及生效配置。ONNX PTQ 的 `.meta.json` 可查看 `quantization_report` 和 `config_warnings`。`run_onnx_ptq()` 的普通 bias 报告区分请求设置和对齐后的实际格式。
+标准流程在 `run.json` 记录配置来源和快照，应用 JSON2 时可在 `run.log` 查看节点命中及生效配置。ONNX PTQ 的 `.meta.json` 可查看 `quantization_report` 和 `config_warnings`。`run_onnx_ptq()` 的普通 bias 报告区分请求设置和对齐后的实际格式。 [校准前核对实例名、端口和生效设置](Quant_operators.md#在模型中核对)
 
 ## 校准和 Power-of-2
 
