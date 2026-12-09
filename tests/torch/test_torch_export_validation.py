@@ -211,20 +211,22 @@ class TorchExportValidationTest(unittest.TestCase):
              self.assertRaisesRegex(RuntimeError, r'unmapped_add.*(encoding|编码)'):
             self.export(self.sim())
 
-    def test_binary_input_required_even_without_quantizer(self):
+    def test_disabled_binary_input_has_no_encoding(self):
         sim = self.sim()
         sim.model.module_add.input_quantizers[1] = None
-        with self.assertRaisesRegex(RuntimeError, r'module_add.*input.*1'):
-            self.export(sim)
+        _, path = self.export(sim)
+        document = json.loads(Path(path).read_text())
+        self.assertEqual(set(document['activation_encodings']['module_add']['input']), {'0'})
 
-    def test_compute_encoding_required_even_without_quantizers(self):
+    def test_floating_compute_node_has_no_encoding(self):
         sim = self.sim()
         module = sim.model.module_add
         module.input_quantizers[0] = None
         module.input_quantizers[1] = None
         module.output_quantizers[0] = None
-        with self.assertRaisesRegex(RuntimeError, r'module_add.*(encoding|编码)'):
-            self.export(sim)
+        _, path = self.export(sim)
+        document = json.loads(Path(path).read_text())
+        self.assertNotIn('module_add', document['activation_encodings'])
 
     def test_eliminated_duplicate_nodes_keep_known_module_encodings(self):
         class Duplicate(nn.Module):
@@ -246,27 +248,33 @@ class TorchExportValidationTest(unittest.TestCase):
                 RuntimeError, r'unknown.weight.*no corresponding ONNX initializer'):
             self.export(self.sim())
 
-    def test_weight_encoding_required_even_without_quantizer(self):
+    def test_disabled_weight_keeps_activation_encodings(self):
         sim = self.sim()
         sim.model.linear.param_quantizers['weight'] = None
-        with self.assertRaisesRegex(RuntimeError, r'linear.*input\[1\]'):
-            self.export(sim)
+        _, path = self.export(sim)
+        document = json.loads(Path(path).read_text())
+        self.assertNotIn('linear.weight', document['param_encodings'])
+        self.assertIn('linear', document['activation_encodings'])
 
-    def test_matmul_requires_both_tensor_inputs(self):
+    def test_matmul_exports_only_enabled_inputs(self):
         class Matmul(nn.Module):
             def forward(self, x):
                 return torch.matmul(x, x.transpose(-1, -2))
         sim = self.sim(Matmul())
-        self.export(sim)
+        _, path = self.export(sim)
+        document = json.loads(Path(path).read_text())
+        self.assertEqual(set(document['activation_encodings']['module_matmul']['input']), {'0', '1'})
         sim.model.module_matmul.input_quantizers[1] = None
-        with self.assertRaisesRegex(RuntimeError, r'module_matmul.*input\[1\]'):
-            self.export(sim)
+        _, path = self.export(sim)
+        document = json.loads(Path(path).read_text())
+        self.assertEqual(set(document['activation_encodings']['module_matmul']['input']), {'0'})
 
-    def test_unary_operator_requires_one_tensor_input(self):
+    def test_disabled_unary_input_keeps_output_encoding(self):
         sim = self.sim()
         sim.model.module_sigmoid.input_quantizers[0] = None
-        with self.assertRaisesRegex(RuntimeError, r'module_sigmoid.*input\[0\]'):
-            self.export(sim)
+        _, path = self.export(sim)
+        document = json.loads(Path(path).read_text())
+        self.assertEqual(set(document['activation_encodings']['module_sigmoid']), {'output'})
 
     def test_integer_arithmetic_needs_no_float_encoding(self):
         from aimet_torch.rx_export.validation import validate_exported_artifacts
@@ -387,7 +395,7 @@ class TorchExportValidationTest(unittest.TestCase):
             None, {'input': self.x.numpy()})[0]
         torch.testing.assert_close(torch.from_numpy(actual), torch.from_numpy(expected))
 
-    def test_batchnorm_exposes_unencoded_float_statistics(self):
+    def test_batchnorm_preserves_unquantized_statistics(self):
         class Batchnorm(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -396,8 +404,12 @@ class TorchExportValidationTest(unittest.TestCase):
                 self.bn.running_var.fill_(1.7)
             def forward(self, x):
                 return self.bn(x)
-        with self.assertRaisesRegex(RuntimeError, r'bn.running_mean.*missing encoding'):
-            self.export(self.sim(Batchnorm()))
+        graph_path, path = self.export(self.sim(Batchnorm()))
+        graph = onnx.load(graph_path)
+        node = next(node for node in graph.graph.node if node.op_type == 'BatchNormalization')
+        self.assertEqual(list(node.input[3:5]), ['bn.running_mean', 'bn.running_var'])
+        document = json.loads(Path(path).read_text())
+        self.assertTrue(set(node.input[3:5]).isdisjoint(document['param_encodings']))
 
 
 if __name__ == '__main__':

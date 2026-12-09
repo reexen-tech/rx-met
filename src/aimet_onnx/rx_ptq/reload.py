@@ -9,6 +9,7 @@ import numpy as np
 from onnx import helper
 
 from aimet_common import libpymo
+from aimet_common.compiler_encoding_coverage import SIMULATION_METADATA_PROPERTY, read_simulation_metadata
 from aimet_common.defs import QuantizationDataType
 from aimet_common.quantization_grid import IntegerGrid, integer_bounds
 from aimet_onnx.quantization_overrides import (
@@ -16,9 +17,6 @@ from aimet_onnx.quantization_overrides import (
 )
 from .recurrent import load_compiler_native_encodings, native_recurrent
 from .rules import _id, _local_input, reconcile_loaded_ports, set_float_rounding
-
-SIMULATION_METADATA_PROPERTY = "rx_met.simulation"
-
 
 def attach_simulation_metadata(model, sim, bindings, rules):
     """Keep port ownership and evaluation rounding with the clean graph."""
@@ -35,20 +33,6 @@ def attach_simulation_metadata(model, sim, bindings, rules):
     properties = {entry.key: entry.value for entry in model.metadata_props}
     properties[SIMULATION_METADATA_PROPERTY] = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
     helper.set_model_props(model, properties)
-
-
-def read_simulation_metadata(model):
-    entries = [entry.value for entry in model.metadata_props if entry.key == SIMULATION_METADATA_PROPERTY]
-    if not entries:
-        return None
-    if len(entries) != 1:
-        raise ValueError("Duplicate ONNX simulation metadata")
-    metadata = json.loads(entries[0])
-    if (not isinstance(metadata, dict) or metadata.get("version") != 1
-            or not isinstance(metadata.get("bindings"), dict)
-            or not isinstance(metadata.get("disabled_quantizers"), list)):
-        raise ValueError("Invalid ONNX simulation metadata")
-    return metadata
 
 
 def _load_grid(name, quantizer, record):

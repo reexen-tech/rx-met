@@ -127,6 +127,7 @@ OUTPUT_DIR = Path.cwd() / "output" / "quick_start_kws"
 # 数据加载
 # ============================================================================
 def worker_init_fn(worker_id: int) -> None:
+    """用全局种子和 worker 编号初始化各进程的随机增强状态。"""
     seed = SEED + worker_id
     random.seed(seed)
     np.random.seed(seed)
@@ -134,11 +135,13 @@ def worker_init_fn(worker_id: int) -> None:
 
 
 def collate(batch):
+    """把逐条波形和类别索引分别堆叠成批输入与批标签。"""
     xs, ys = zip(*batch)
     return torch.stack(xs, dim=0), torch.stack(ys, dim=0)
 
 
 def build_dataloaders(root: str):
+    """返回训练、验证、测试和校准加载器，校准使用关闭增强的训练样本。"""
     train_ds = SpeechCommandsKWS(root, split="train")
     test_ds = SpeechCommandsKWS(root, split="test")
     val_ds = SpeechCommandsKWS(root, split="val")
@@ -152,6 +155,7 @@ def build_dataloaders(root: str):
     g_calib.manual_seed(SEED)
 
     def _make(ds, *, shuffle, generator=None, drop_last=False):
+        """复用批大小和 worker 配置，按各阶段需要选择顺序和尾批处理。"""
         return DataLoader(
             ds,
             batch_size=BATCH_SIZE,
@@ -187,6 +191,7 @@ class FeatureLoader:
         return len(self.loader)
 
     def __iter__(self):
+        """在前端设备上无梯度地提取 MFCC，逐批返回特征和对应标签。"""
         device = next(self.speech_features.buffers()).device
         for waveform, labels in self.loader:
             with torch.no_grad():
@@ -198,6 +203,7 @@ class FeatureLoader:
 # 通用工具
 # ============================================================================
 def evaluate(model, loader, device) -> float:
+    """让模型进入评估模式，返回给定样本的 Top-1 准确率。"""
     model.eval()
     correct, total = 0, 0
     with torch.no_grad():
@@ -211,6 +217,7 @@ def evaluate(model, loader, device) -> float:
 
 @contextlib.contextmanager
 def stage(name: str, timings: dict | None = None):
+    """记录一个运行阶段的耗时，退出时打印并按需写入计时汇总。"""
     print("\n" + "=" * 70)
     print(name)
     print("=" * 70)
@@ -234,6 +241,7 @@ def train_floating_point(model, train_loader, test_loader, device,
                          save_path, rnn_type: str,
                          epochs: int = FP_EPOCHS, lr: float = FP_LR,
                          speech_features=None) -> float:
+    """训练并保存浮点模型，从检查点恢复后测量后续量化对比所需的基线精度。"""
     save_path = Path(save_path)
     save_path.parent.mkdir(parents=True, exist_ok=True)
     loss_fn = nn.CrossEntropyLoss()
@@ -260,6 +268,7 @@ def train_floating_point(model, train_loader, test_loader, device,
 
 def qat_finetune(sim, train_loader, device,
                  epochs: int = QAT_EPOCHS, lr: float = QAT_LR) -> None:
+    """在量化仿真下微调仍可训练的参数，并沿用 BatchNorm 的运行统计。"""
     optim = torch.optim.Adam(
         [p for p in sim.model.parameters() if p.requires_grad], lr=lr, eps=1e-8,
     )
@@ -267,6 +276,7 @@ def qat_finetune(sim, train_loader, device,
     loss_fn = nn.CrossEntropyLoss()
 
     for epoch in range(1, epochs + 1):
+        # 微调时沿用 BatchNorm 的运行均值和方差，避免重新估计统计量影响已有编码。
         set_train_mode_freeze_bn(sim.model)
         running_loss, valid = 0.0, 0
         pbar = tqdm(train_loader, desc=f"QAT Epoch {epoch}/{epochs}")
@@ -290,6 +300,7 @@ def qat_finetune(sim, train_loader, device,
 
 
 def print_accuracy_summary(fp_acc, ptq_acc, po2_acc, qat_acc, reload_acc):
+    """汇总各阶段的准确率，并以 QAT 结果为对照显示重载精度差。"""
     print("\n" + "=" * 70)
     print("精度汇总")
     print("=" * 70)
@@ -325,23 +336,24 @@ def print_stage_timings(timings: dict):
 
 
 def _new_model(rnn_type: str = "gru") -> AttMHRNN:
+    """使用本次运行选定的设备创建 KWS 分类器。"""
     return make_model(rnn_type, DEVICE)
 
 
 def parse_args(argv=None):
+    """读取 KWS 示例选项，并校验设备、PTQ 检查点和样本限制的用法。"""
     parser = argparse.ArgumentParser(
         description="使用 Speech Commands 演示 GRU / LSTM 的浮点训练、PTQ、Po2、QAT、导出和恢复。"
     )
-    parser.add_argument("--rnn_type", "--rnn-type", choices=("gru", "lstm"), default="gru",
+    parser.add_argument("--rnn-type", "--rnn_type", choices=("gru", "lstm"), default="gru",
                         help="循环算子类型（默认 gru）；其余量化步骤相同")
     parser.add_argument("--data-dir", type=Path, default=Path(DATA_ROOT),
                         help="Speech Commands v0.02 目录（默认 /datasets/speech_commands_v0.02）")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR,
                         help="输出根目录；默认当前目录下的 output/quick_start_kws，自动追加 gru/ 或 lstm/")
-    parser.add_argument("--base-config", "--config-file", dest="config_file",
-                        type=Path, default=BASE_CONFIG_FILE,
+    parser.add_argument("--base-config", "--config-file", type=Path, default=BASE_CONFIG_FILE,
                         help="全模型通用规则 JSON1")
-    parser.add_argument("--node-override-config", "--quant-config", dest="quant_config",
+    parser.add_argument("--node-override-config", "--quant-config", dest="node_overrides",
                         type=Path, default=NODE_OVERRIDE_CONFIG_FILE,
                         help="按节点名覆盖的 JSON2 配置")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -371,7 +383,7 @@ def parse_args(argv=None):
 
 
 def prepare_ptq_feeds(data_dir: Path, output_dir: Path, samples_per_class: int):
-    """Select reproducible unaugmented samples and persist the ONNX input feeds."""
+    """固定采样并保存未增强的波形，供 PTQ 时用检查点中的 MFCC 前处理生成特征。"""
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest = {"labels": list(LABELS), "seed": SEED, "batch_size": 1, "augmentation": False}
     for split, folder in (("train", "calib"), ("val", "val")):
@@ -402,6 +414,7 @@ def prepare_ptq_feeds(data_dir: Path, output_dir: Path, samples_per_class: int):
 
 
 def _run_kws_ptq(args, run):
+    """以浮点检查点为起点执行 PTQ、Po2、导出和重载评估。"""
     from aimet_common.evaluation import classification_accuracy
 
     if not args.fp_checkpoint.is_file():
@@ -421,11 +434,13 @@ def _run_kws_ptq(args, run):
     set_seed(SEED)
     model = _new_model(args.rnn_type).eval()
     frontend = make_speech_features(DEVICE)
+    # 同时恢复分类器权重和 MFCC 参数，使校准及浮点、量化评估使用相同的特征变换。
     load_checkpoint(model, args.fp_checkpoint, args.rnn_type, DEVICE, speech_features=frontend)
     feeds = extract_mfcc_feeds(waveform_feeds, frontend, DEVICE)
     validation = extract_mfcc_feeds(waveform_validation, frontend, DEVICE)
 
     def outputs(module):
+        """拼接验证集的分类输出，发现非有限值时中止本次评估。"""
         module.eval()
         with torch.no_grad():
             result = [module(torch.from_numpy(feed["input"]).to(DEVICE)).detach().cpu().numpy()
@@ -435,39 +450,49 @@ def _run_kws_ptq(args, run):
         return np.concatenate(result)
 
     stage_outputs = {"fp32": outputs(model)}
+    # 将函数式算子展开为可设置量化器的模块，使用真实 MFCC 形状构建 QuantSim。
     prepared = prepare_model(model.cpu()).to(DEVICE).eval()
     dummy = torch.from_numpy(feeds[0]["input"]).to(DEVICE)
     sim_options = dict(dummy_input=dummy, quant_scheme=QUANT_SCHEME,
-                       config_file=str(args.config_file), default_output_bw=DEFAULT_BW,
+                       config_file=str(args.base_config), default_output_bw=DEFAULT_BW,
                        default_param_bw=DEFAULT_BW)
     sim = quantsim.QuantizationSimModel(prepared, **sim_options)
+    # 校准前设置分位值和 JSON2 的节点例外，再确定注意力分支共享的量化器。
     sim.set_percentile_value(PERCENTILE_VALUE)
-    apply_node_override_config(sim.model, args.quant_config, verbose=True)
+    apply_node_override_config(sim.model, args.node_overrides, verbose=True)
     configure_attention_quantizers(sim.model)
     sim.model.eval()
+    # 用校准集的前向计算采集统计，建立输入、输出和参数的量化编码。
     with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
         for feed in tqdm(feeds, desc="PTQ calibration"):
             sim.model(torch.from_numpy(feed["input"]).to(DEVICE))
+    # 评估前将普通层 bias 对齐到输入步长与权重步长的乘积 Sx * Sw。
     align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
     stage_outputs["ptq"] = outputs(sim.model)
     po2_report = None
     with stage("Power-of-2 量化（可选）", {}):
+        # 目标后端要求 Po2 时，将校准得到的量化步长转换成 2 的幂。
         po2_report = apply_power_of_2_workflow(sim.model, align_bias_scale=False, verbose=True)
+        # Po2 转换后沿用同一累加规则，用新的输入和权重步长重算 bias。
         align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
         stage_outputs["po2"] = outputs(sim.model)
     checkpoint = run.checkpoints / "att_mh_rnn_kws_ptq.pth"
+    # 独立保存未经 QDQ 处理的主权重，恢复时再加载对应的量化编码。
     save_checkpoint(sim.get_original_model(sim.model, qdq_weights=False), checkpoint, args.rnn_type,
                     speech_features=frontend)
     sim.model.cpu().eval()
+    # 导出接受单条 MFCC 的静态 ONNX，并写出供编译器使用的量化编码 JSON。
     onnx_path, enc_path = export_onnx_json(
         sim, export_dir=str(run.exports), filename_prefix="att_mh_rnn_kws_ptq",
         dummy_input_shape=(1, *FEATURE_SHAPE), opset=18)
+    # 复用模型准备和量化配置，使恢复端按相同的模块名建立量化点。
     fresh = prepare_model(_new_model(args.rnn_type).eval())
     load_checkpoint(fresh, checkpoint, args.rnn_type, DEVICE, speech_features=frontend)
     restored = quantsim.QuantizationSimModel(fresh, **sim_options)
     restored.set_percentile_value(PERCENTILE_VALUE)
-    apply_node_override_config(restored.model, args.quant_config, verbose=True)
+    apply_node_override_config(restored.model, args.node_overrides, verbose=True)
     configure_attention_quantizers(restored.model)
+    # 加载所有对应的编码并锁定，直接评估导出时确定的量化网格。
     load_quantizer_encodings(restored.model, load_path=str(enc_path), skip_if_not_found=False,
                              allow_overwrite=False, verbose=True)
     stage_outputs["restored"] = outputs(restored.model)
@@ -502,6 +527,7 @@ def _run_kws_ptq(args, run):
 # 主流程：标准 RX-MET 量化 + 加载评估
 # ============================================================================
 def main(argv=None):
+    """启动 KWS 示例，按循环层类型组织配置、日志和导出产物。"""
     args = parse_args(argv)
     with execution(args.output_dir / args.rnn_type, f'kws_{args.rnn_type}') as run:
         run.note_inputs(dataset=args.data_dir)
@@ -509,6 +535,7 @@ def main(argv=None):
 
 
 def _run_kws(args, run):
+    """按运行模式选择 PTQ-only 流程或含浮点训练和 QAT 的完整流程。"""
     global DEVICE
     DEVICE = torch.device(args.device)
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -516,9 +543,9 @@ def _run_kws(args, run):
     if args.ptq_only:
         return _run_kws_ptq(args, run)
     output_dir = run.exports
-    fp_model_path = args.fp_checkpoint or run.checkpoints / "model_fp_kws.pth"
-    if not args.quant_config.is_file():
-        raise FileNotFoundError(f"量化配置不存在: {args.quant_config}")
+    fp_checkpoint = args.fp_checkpoint or run.checkpoints / "model_fp_kws.pth"
+    if not args.node_overrides.is_file():
+        raise FileNotFoundError(f"节点覆盖配置不存在: {args.node_overrides}")
     set_seed(SEED)
     timings: dict = {}
 
@@ -528,13 +555,14 @@ def _run_kws(args, run):
     print("=" * 70)
     print(f"使用设备: {DEVICE}")
     print(f"数据目录: {args.data_dir}")
-    print(f"通用配置: {args.config_file}，节点例外: {args.quant_config}")
+    print(f"基础配置: {args.base_config}，节点覆盖: {args.node_overrides}")
     print(f"输出目录: {output_dir}")
     print("默认浮点训练和 QAT 各 1 epoch，用于学习完整流程；精度需充分训练后评估。")
     print(f"特征: 外置完整 MFCC，分类网络输入 {FEATURE_SHAPE}")
 
     with stage("步骤 1: 加载数据和模型", timings):
         frontend = make_speech_features(DEVICE)
+        # 训练、校准和测试共享外置 MFCC，分类器的量化和导出都以特征为输入。
         loaders = {name: FeatureLoader(loader, frontend)
                    for name, loader in build_dataloaders(str(args.data_dir)).items()}
         model = _new_model(args.rnn_type)
@@ -548,36 +576,42 @@ def _run_kws(args, run):
 
     with stage("步骤 2: 浮点训练 + 评估", timings):
         fp_accuracy = train_floating_point(
-            model, loaders["train"], loaders["test"], DEVICE, fp_model_path, args.rnn_type,
+            model, loaders["train"], loaders["test"], DEVICE, fp_checkpoint, args.rnn_type,
             speech_features=frontend,
         )
         print(f"浮点精度: {fp_accuracy * 100:.2f}%")
 
     with stage("步骤 3: prepare_model + 创建 sim", timings):
+        # 先准备 FX 模型，函数式算子才有可供 QuantSim 和节点规则定位的模块。
         prepared_model = prepare_model(model)
         sample_input, _ = next(iter(loaders["train"]))
         dummy_input = sample_input.to(DEVICE)
 
+        # dummy_input 提供样例输入，JSON1 决定基础量化点和精度。
         sim = quantsim.QuantizationSimModel(
             prepared_model,
             dummy_input=dummy_input,
             quant_scheme=QUANT_SCHEME,
-            config_file=str(args.config_file),
+            config_file=str(args.base_config),
             default_output_bw=DEFAULT_BW,
             default_param_bw=DEFAULT_BW,
         )
+        # 校准前应用分位值和节点覆盖，使统计对应最终的量化配置。
         sim.set_percentile_value(PERCENTILE_VALUE)
-        apply_node_override_config(sim.model, args.quant_config, verbose=True)
+        apply_node_override_config(sim.model, args.node_overrides, verbose=True)
+        # 复用分数的编码，使最大分数和中心化减法的输入共用量化网格。
         configure_attention_quantizers(sim.model)
 
     with stage("步骤 4: 校准 (PTQ)", timings):
         sim.model.to(DEVICE).eval()
+        # 用校准集在推理模式下执行前向，只收集量化统计并初始化编码。
         with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
             for idx, (x, _) in enumerate(tqdm(loaders["calib"], desc="校准", total=MAX_CALIB_BATCHES)):
                 if idx >= MAX_CALIB_BATCHES:
                     break
                 sim.model(x.to(DEVICE))
 
+        # 输入和权重的步长已确定，按乘积为普通层 bias 设置累加器编码。
         align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
         ptq_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
         print(f"PTQ 量化精度: {ptq_accuracy * 100:.2f}%")
@@ -585,16 +619,19 @@ def _run_kws(args, run):
     po2_accuracy = None
     with stage("步骤 5: Power-of-2 量化（可选）", timings):
         print("按目标后端要求选用 Power-of-2；本示例执行转换演示。")
+        # 在 QAT 前转换步长，让后续冻结的量化编码对应部署格式。
         apply_power_of_2_workflow(
             sim.model,
             align_bias_scale=False,
             verbose=True,
         )
+        # 转换输入和权重的步长后更新 bias，评估转换后的完整量化设置。
         align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
         po2_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
         print(f"Power-of-2 量化精度: {po2_accuracy * 100:.2f}%")
 
     with stage("步骤 6: QAT 微调", timings):
+        # 固定量化器和 BN 的仿射参数，让其余可训练参数适应已经选定的量化网格。
         freeze_quantizer_parameters(sim.model, verbose=True, freeze_bn_affine=True)
         qat_finetune(sim, loaders["train"], DEVICE)
         qat_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
@@ -603,10 +640,11 @@ def _run_kws(args, run):
     with stage("步骤 7: 保存量化产物", timings):
         output_dir.mkdir(parents=True, exist_ok=True)
         qat_state_pth = run.checkpoints / "att_mh_rnn_kws_qat.pth"
-        # 主权重与量化参数分开保存；避免检查点依赖 QuantSim 的内部 Python 状态。
+        # 检查点保存未经 QDQ 的主权重，量化编码由导出的 JSON 单独保存。
         original_model = sim.get_original_model(sim.model, qdq_weights=False)
         save_checkpoint(original_model, qat_state_pth, args.rnn_type, speech_features=frontend)
         sim.model.cpu().eval()
+        # 将分类器及其量化编码导出为编译器配套使用的 ONNX 和 JSON。
         onnx_path, enc_path = export_onnx_json(
             sim,
             export_dir=str(output_dir),
@@ -621,6 +659,7 @@ def _run_kws(args, run):
         print(f"量化参数 (.json):  {enc_path}")
 
     with stage("步骤 8: 重新加载并评估", timings):
+        # 沿用保存时的模型准备与两份配置，按相同的名称和精度重建量化器。
         fresh_model = _new_model(args.rnn_type).eval()
         fresh_prepared = prepare_model(fresh_model)
         load_checkpoint(fresh_prepared, qat_state_pth, args.rnn_type, DEVICE, speech_features=frontend)
@@ -628,14 +667,15 @@ def _run_kws(args, run):
             fresh_prepared,
             dummy_input=dummy_input,
             quant_scheme=QUANT_SCHEME,
-            config_file=str(args.config_file),
+            config_file=str(args.base_config),
             default_output_bw=DEFAULT_BW,
             default_param_bw=DEFAULT_BW,
         )
         fresh_sim.set_percentile_value(PERCENTILE_VALUE)
-        apply_node_override_config(fresh_sim.model, args.quant_config, verbose=True)
+        apply_node_override_config(fresh_sim.model, args.node_overrides, verbose=True)
         configure_attention_quantizers(fresh_sim.model)
 
+        # 量化器都已建好，按名称装入并锁定编码，再测恢复后的精度。
         load_quantizer_encodings(
             fresh_sim.model,
             load_path=str(enc_path),

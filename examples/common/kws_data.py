@@ -58,6 +58,7 @@ MAX_ABS_INT16 = 32768.0
 
 
 def set_seed(seed: int = SEED) -> None:
+    """设置 Python、NumPy 和 Torch 随机种子，并启用 cuDNN 确定性设置。"""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -74,6 +75,7 @@ def set_seed(seed: int = SEED) -> None:
 def which_set(filename: str, validation_percentage: int, testing_percentage: int) -> str:
     """与 kws_streaming input_data_utils.which_set 相同的稳定 hash 划分。"""
     base_name = os.path.basename(filename)
+    # 去掉样本序号，让同一前缀的录音进入同一个集合，避免跨集合泄漏。
     hash_name = re.sub(r"_nohash_.*$", "", base_name)
     hashed = hashlib.sha1(hash_name.encode("utf-8")).hexdigest()
     percentage_hash = (
@@ -110,6 +112,7 @@ class SpeechCommandsKWS(Dataset):
     """
 
     def __init__(self, root: str, split: str = "train"):
+        """为指定集合建立样本索引，补充静音和未知类，并缓存可用的背景噪声。"""
         self.root = Path(root)
         assert self.root.exists(), f"Data root not found: {root}"
         self.split = split
@@ -171,6 +174,7 @@ class SpeechCommandsKWS(Dataset):
         return wav
 
     def _pad_or_crop(self, wav: torch.Tensor) -> torch.Tensor:
+        """将波形统一到固定长度，短波形右侧补零，长波形从中央截取。"""
         length = wav.shape[-1]
         if length < TARGET_LEN:
             return F.pad(wav, (0, TARGET_LEN - length))
@@ -180,6 +184,7 @@ class SpeechCommandsKWS(Dataset):
         return wav
 
     def _time_shift(self, wav: torch.Tensor) -> torch.Tensor:
+        """随机向前或向后平移定长波形，并用零填充空出的采样点。"""
         if self.time_shift_samples <= 0:
             return wav
         shift = random.randint(-self.time_shift_samples, self.time_shift_samples)
@@ -190,6 +195,7 @@ class SpeechCommandsKWS(Dataset):
         return wav
 
     def _resample_stretch(self, wav: torch.Tensor) -> torch.Tensor:
+        """通过线性插值随机伸缩训练波形，再恢复到 MFCC 前处理要求的长度。"""
         if RESAMPLE <= 0:
             return self._pad_or_crop(wav)
         factor = random.uniform(1.0 - RESAMPLE, 1.0 + RESAMPLE)
@@ -200,6 +206,7 @@ class SpeechCommandsKWS(Dataset):
         return self._pad_or_crop(stretched)
 
     def _mix_background(self, wav: torch.Tensor, is_silence: bool) -> torch.Tensor:
+        """按配置概率混入一段随机背景噪声，静音类的前景使用零波形。"""
         foreground = torch.zeros_like(wav) if is_silence else wav
         if not self.bg_noises:
             return foreground
@@ -214,6 +221,7 @@ class SpeechCommandsKWS(Dataset):
         return torch.clamp(foreground + volume * noise_seg, -1.0, 1.0)
 
     def __getitem__(self, idx: int):
+        """返回定长单声道波形和类别索引，随机增强由 train_mode 控制。"""
         path, label = self.items[idx]
         wav, sr = _load_wav(path)
         wav = self._to_mono_16k(wav, sr)
@@ -243,7 +251,10 @@ def _spectrogram_to_mel_matrix(
     lower_edge_hertz: float,
     upper_edge_hertz: float,
 ) -> np.ndarray:
-    """kws_streaming/layers/mel_table.py SpectrogramToMelMatrix。"""
+    """构造将线性频谱聚合到 Mel 频带的三角滤波权重。
+
+    对应 kws_streaming/layers/mel_table.py 的 SpectrogramToMelMatrix。
+    """
     nyquist_hertz = audio_sample_rate / 2.0
     spectrogram_bins_hertz = np.linspace(0.0, nyquist_hertz, num_spectrogram_bins)
     spectrogram_bins_mel = _hertz_to_mel(spectrogram_bins_hertz)
@@ -263,17 +274,18 @@ def _spectrogram_to_mel_matrix(
 
 
 def _hann_window(window_length: int) -> np.ndarray:
-    # kws windowing._hann_window_generator：周期 Hann，分母是 N 不是 N-1
+    """按 kws 的 _hann_window_generator 生成分母为 N 的周期 Hann 窗。"""
     arg = 2.0 * np.pi / window_length
     return (0.5 - 0.5 * np.cos(arg * np.arange(window_length))).astype(np.float32)
 
 
 def _compute_fft_size(frame_size: int) -> int:
+    """返回能容纳一帧的最小 2 的幂，作为 DFT 长度。"""
     return 2 ** int(math.ceil(math.log(frame_size) / math.log(2.0)))
 
 
 def _non_zero_mel_size(mel_weight_matrix: np.ndarray) -> int:
-    """kws MagnitudeRDFTmel._get_non_zero_mel_size。"""
+    """按 kws 的 _get_non_zero_mel_size 规则，从最后一个 Mel 滤波器确定有效频点数。"""
     non_zero_ind = mel_weight_matrix.shape[0]
     last_mel_ind = mel_weight_matrix.shape[1] - 1
     for i in reversed(range(mel_weight_matrix.shape[0])):
@@ -316,6 +328,7 @@ class DataFrame(nn.Module):
         self.unfold = nn.Unfold(kernel_size=(1, frame_size), stride=(1, frame_step))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """用滑动窗口提取完整音频帧，并把帧索引放在批维之后。"""
         framed = self.unfold(x.unsqueeze(1).unsqueeze(1))
         return framed.transpose(1, 2).contiguous()
 
@@ -326,6 +339,7 @@ class Windowing(nn.Module):
         self.register_buffer("window", torch.from_numpy(_hann_window(frame_size)))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """沿采样维给各音频帧应用预先计算的 Hann 窗。"""
         return x * self.window
 
 
@@ -340,6 +354,7 @@ class MagnitudeRDFTmel(nn.Module):
         magnitude_squared: bool = False,
         mel_non_zero_only: bool = True,
     ):
+        """预计算 DFT 和 Mel 权重，并按配置裁掉投影用不到的高频点。"""
         super().__init__()
         self.magnitude_squared = magnitude_squared
         fft_size = _compute_fft_size(frame_size)
@@ -359,6 +374,7 @@ class MagnitudeRDFTmel(nn.Module):
         self.register_buffer("mel_weight", torch.from_numpy(mel))
 
     def forward(self, frames: torch.Tensor) -> torch.Tensor:
+        """计算每帧的幅度谱或功率谱，再聚合到 Mel 频带。"""
         real_spectrum = torch.matmul(frames, self.real_dft)
         imag_spectrum = torch.matmul(frames, self.imag_dft)
         magnitude = real_spectrum * real_spectrum + imag_spectrum * imag_spectrum
@@ -375,6 +391,7 @@ class LogMax(nn.Module):
         self.log_epsilon = float(log_epsilon)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """对 Mel 频谱设置正数下限再取对数，避免零值产生负无穷。"""
         return torch.log(torch.clamp(x, min=self.log_epsilon))
 
 
@@ -384,11 +401,13 @@ class DCT(nn.Module):
         self.register_buffer("dct", torch.from_numpy(_dct_matrix(feature_size, num_features)))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """将对数 Mel 频带投影为指定数量的倒谱系数。"""
         return torch.matmul(x, self.dct)
 
 
 class Normalizer(nn.Module):
     def __init__(self, num_features: int, mean=None, stddev=None):
+        """保存逐特征归一化所需的缓冲区，缺省均值为零，标准差为一。"""
         super().__init__()
         mean_t = torch.zeros(num_features) if mean is None else torch.as_tensor(mean, dtype=torch.float32)
         std_t = torch.ones(num_features) if stddev is None else torch.as_tensor(stddev, dtype=torch.float32)
@@ -416,6 +435,7 @@ class SpeechFeatures(nn.Module):
         fft_magnitude_squared: bool = False,
         mel_non_zero_only: bool = True,
     ):
+        """按采样率、窗长和步长建立 MFCC 前处理，并计算输出的帧数。"""
         super().__init__()
         frame_size = int(round(sample_rate * window_size_ms / 1000.0))
         frame_step = int(round(sample_rate * window_stride_ms / 1000.0))
@@ -437,6 +457,7 @@ class SpeechFeatures(nn.Module):
         self.normalizer = Normalizer(num_features=dct_num_features)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """将一批波形依次分帧、提取倒谱系数并归一化，返回分类器所需的特征。"""
         x = self.data_frame(x)
         x = self.windowing(x)
         x = self.mag_rdft_mel(x)
@@ -470,6 +491,7 @@ def extract_mfcc_feeds(feeds, speech_features, device="cpu"):
 def load_ptq_feeds(directory: Path, limit=None):
     """Read the same static batch-1 feed files as the ONNX PTQ example."""
     from aimet_onnx.rx_ptq.calibration import iter_calibration_feeds
+    # 复用 rx-met 的样本校验，确保保存的波形符合批大小为 1 的约定。
     feeds = list(iter_calibration_feeds(directory, {"input": [1, TARGET_LEN]},
                  input_dtypes={"input": np.dtype("float32")}))
     files = sorted(directory.glob("*.npz")) or sorted(directory.glob("*.npy"))
@@ -482,5 +504,6 @@ def load_ptq_feeds(directory: Path, limit=None):
             by_name = dict(zip(manifest[f"{key}_files"], manifest[f"{key}_labels"], strict=True))
             if set(by_name) != {path.name for path in files}:
                 raise ValueError(f"{directory} 样本与 manifest 不一致")
+            # 按输入文件的读取顺序取标签，避免削减样本数量后精度统计错位。
             labels = [by_name[path.name] for path in files]
     return feeds[:limit], labels[:limit] if labels is not None else None

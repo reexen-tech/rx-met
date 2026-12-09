@@ -13,6 +13,9 @@ import numpy as np
 import onnx
 
 from aimet_common.compiler_artifacts import load_compiler_encodings
+from aimet_common.compiler_encoding_coverage import (
+    attach_compiler_encoding_coverage, validate_declared_encoding_coverage,
+)
 from aimet_common.compiler_graph_validation import validate_compiler_encoding_graph
 from aimet_common.defs import QuantizationDataType
 from aimet_common.evaluation import classification_accuracy, compare_output_batches, compare_outputs
@@ -346,6 +349,7 @@ def export_onnx_json(
     clean = copy.deepcopy(original_model)
     onnx.external_data_helper.convert_model_from_external_data(clean)
     attach_simulation_metadata(clean, sim, converter.reload_bindings, rules)
+    attach_compiler_encoding_coverage(clean, payload, inherited_ports=converter.propagated_ports)
     if clean.ByteSize() >= onnx.checker.MAXIMUM_PROTOBUF:
         onnx.save_model(clean, onnx_output_path, save_as_external_data=True,
                         all_tensors_to_one_file=True, location=f"{filename_prefix}.data")
@@ -395,6 +399,7 @@ def load_onnx_ptq_artifacts(
     try:
         saved_payload = load_compiler_encodings(artifacts["encodings"])
         validate_compiler_encoding_graph(model, saved_payload)
+        validate_declared_encoding_coverage(model, saved_payload)
         simulation = read_simulation_metadata(model)
     except ValueError as error:
         raise RuntimeError(f"Saved compiler encodings failed strict validation: {error}") from error

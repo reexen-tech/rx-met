@@ -34,6 +34,7 @@ class ConvActBN(nn.Module):
         self.flatten_bn_spatial = out_ch == 1
 
     def forward(self, x):
+        """执行卷积、激活与归一化，单通道分支结束后恢复空间形状。"""
         x = self.conv(x)
         if self.flatten_bn_spatial:
             # ReLU and BN preserve the single-channel spatial flattening.
@@ -51,6 +52,7 @@ class LinearAsConv2d(nn.Module):
         self.conv = nn.Conv2d(in_features, out_features, 1, bias=True)
 
     def forward(self, x):
+        """将二维批输入扩为单个空间位置，卷积后返回二维线性投影。"""
         return self.conv(x.unsqueeze(-1).unsqueeze(-1)).flatten(1)
 
 
@@ -58,6 +60,7 @@ class AttentionHead(nn.Module):
     """Stable attention pooling without dynamic MatMul or Softmax."""
 
     def __init__(self, time_steps: int):
+        """用具名算子分开表示打分、指数和归一化，供节点量化规则定位。"""
         super().__init__()
         self.time_steps = time_steps
         self.score_product = custom.Multiply()
@@ -72,6 +75,7 @@ class AttentionHead(nn.Module):
         self.normalize = custom.Divide()
 
     def forward(self, sequence, query):
+        """按查询向量为序列打分，沿时间维做数值稳定的加权池化。"""
         scores = self.score_sum(self.score_product(sequence, query), dim=2, keepdim=True)
         maximum = self.score_max(scores, dim=1, keepdim=True)
         exponentials = self.exponential(self.center_scores(scores, maximum))
@@ -103,6 +107,7 @@ class AttMHRNN(nn.Module):
         in_freq: int = N_MFCC,
         rnn_type: str = "gru",
     ):
+        """按网络宽度和循环层类型，组装卷积、双向循环层和多头注意力分类器。"""
         super().__init__()
         if rnn_type not in ("gru", "lstm"):
             raise ValueError("rnn_type 必须是 gru 或 lstm")
@@ -156,6 +161,7 @@ class AttMHRNN(nn.Module):
         self.fc = LinearAsConv2d(prev, num_classes)
 
     def forward(self, x):
+        """将外置 MFCC 转为分类 logits，用序列中间帧为各注意力头生成查询。"""
         # MFCC is computed outside this quantized/exported model.
         x = x.unsqueeze(1)
         x = self.convs(x)
@@ -179,11 +185,13 @@ class AttMHRNN(nn.Module):
 
 
 def make_model(rnn_type: str, device: str | torch.device) -> AttMHRNN:
+    """构建指定循环层类型的 KWS 分类器，并将其移到指定设备。"""
     return AttMHRNN(num_classes=NUM_CLASSES, rnn_type=rnn_type).to(device)
 
 
 def prepare_model(model):
     """Keep named attention arithmetic as explicit quantizable FX operations."""
+    # 保留手工命名的注意力模块，供节点配置和量化器共享逻辑按名称定位。
     return model_preparer.prepare_model(
         model, module_classes_to_exclude=[custom.AMax, custom.Multiply, custom.Sum,
                                          custom.Subtract, custom.Exponential,
@@ -198,6 +206,7 @@ def configure_attention_quantizers(model) -> None:
         head_name = name.rsplit(".", 1)[0]
         maximum = model.get_submodule(f"{head_name}.score_max")
         centered = model.get_submodule(f"{head_name}.center_scores")
+        # 复用同一个量化器，使最大值取自量化后的分数，中心化减法的两端共用步长。
         scores = module.output_quantizers[0]
         maximum.input_quantizers[0] = scores
         maximum.output_quantizers[0] = scores
@@ -237,6 +246,7 @@ def load_checkpoint(model, path: Path, rnn_type: str, device, speech_features=No
                   if not name.startswith("speech_features.")}
     else:
         raise ValueError(f"Unsupported checkpoint model_variant: {checkpoint['model_variant']}")
+    # 前处理单独恢复，校准和评估才能得到和训练时一致的 MFCC 特征。
     if speech_features is None:
         expected_frontend = make_speech_features()
         expected_frontend.load_state_dict(frontend_state, strict=True)
@@ -257,6 +267,7 @@ def load_checkpoint(model, path: Path, rnn_type: str, device, speech_features=No
                 if parameter == "weight":
                     if value.ndim != 2 or tuple(target[candidate].shape) != (*value.shape, 1, 1):
                         raise ValueError(f"Invalid Linear-to-Conv weight shape for {name}: {tuple(value.shape)}")
+                    # Linear 的输入输出通道顺序可直接用于 1x1 卷积，只需补上空间维度。
                     value = value.unsqueeze(-1).unsqueeze(-1)
                 target_name = candidate
         if target_name in migrated:

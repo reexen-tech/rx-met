@@ -18,7 +18,7 @@ def main(argv=None):
     parser.add_argument("--onnx", required=True, type=Path)
     parser.add_argument("--encodings", required=True, type=Path)
     parser.add_argument("--allow-affine", action="store_true", help="Permit affine scales with rounded n")
-    parser.add_argument("--allow-partial", action="store_true", help="Check declared grids without requiring all compute inputs")
+    parser.add_argument("--allow-partial", action="store_true", help="Validate supplied records without checking full coverage")
     parser.add_argument("--report", type=Path, help="Write the validation result as JSON")
     args = parser.parse_args(argv)
     if args.report and args.report.resolve() in (args.onnx.resolve(), args.encodings.resolve()):
