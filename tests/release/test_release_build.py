@@ -288,9 +288,10 @@ class ReleaseBuildPreflightTest(unittest.TestCase):
         self.assert_reaches_environment_validation('cu118')
         self.assertEqual(path.read_bytes(), b'existing archive')
 
-    def test_cpu_archive_does_not_block_default_cuda_variants(self):
+    def test_cpu_archive_conflict_depends_on_selected_targets(self):
         path = self.existing('cpu', archive=True)
-        self.assert_reaches_environment_validation()
+        self.assert_conflict_before_docker(path)
+        self.assert_reaches_environment_validation('cu118', 'cu126', 'cu130')
         self.assertEqual(path.read_bytes(), b'existing archive')
 
     def test_existing_readme_does_not_block_build(self):
@@ -387,11 +388,11 @@ class ReleaseBuildPreflightTest(unittest.TestCase):
         self.assertEqual(bake.kwargs['env']['ENV_VERSION'], '203104')
         self.assertEqual(bake.kwargs['env']['DOCKER_CONTEXT'], 'release-builder')
 
-    def test_default_build_excludes_cpu(self):
-        self.assert_selected_targets([], ['cu118', 'cu126', 'cu130'])
+    def test_default_build_selects_all_variants(self):
+        self.assert_selected_targets([], ['cpu', 'cu118', 'cu126', 'cu130'])
 
-    def test_default_build_with_environment_excludes_cpu(self):
-        self.assert_selected_targets(['--with-env'], ['cu118', 'cu126', 'cu130'])
+    def test_default_build_with_environment_selects_all_variants(self):
+        self.assert_selected_targets(['--with-env'], ['cpu', 'cu118', 'cu126', 'cu130'])
 
     def test_explicit_cpu_build_selects_only_cpu(self):
         self.assert_selected_targets(['cpu'], ['cpu'])

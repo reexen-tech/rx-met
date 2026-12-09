@@ -25,8 +25,8 @@ pip 内置的 `tomli`。
 ./scripts/release/build.sh cu126 --install-prefix .release/installed-validation
 ```
 
-省略变体时默认仅构建 `cu118`、`cu126`、`cu130`；CPU 必须显式指定 `cpu`。
-环境构建、runtime 导出及 Docker bake 默认组遵循相同规则。可同时指定 CPU/CUDA，
+省略变体时，应用包构建默认选择 `cpu`、`cu118`、`cu126`、`cu130`。
+可显式指定一个或多个变体，
 例如 `./scripts/release/build.sh cu126 cpu`。
 
 单独调用 Docker Bake 构建 wheel 时，从仓库根目录传入软件版本，例如
@@ -205,11 +205,11 @@ sha256sum -c 'rx-met-v<VERSION>-cu126-linux-amd64.tar.gz.sha256'
 
 产品交付目录可以存在，脚本只检查本次所选变体的目标应用归档是否已存在。
 未指定 `--replace` 且任一目标归档重名时，在调用 Docker、编译或导出前一次性报告所有冲突。
-不同变体可分批追加到同一产品目录，例如先构建 CPU 并附带环境，再追加默认 CUDA 包：
+不同变体可分批追加到同一产品目录。可以先构建 CPU 并附带环境，再显式指定三个 CUDA 包。
 
 ```bash
 ./scripts/release/build.sh cpu --with-env
-./scripts/release/build.sh
+./scripts/release/build.sh cu118 cu126 cu130
 ```
 
 上述命令要求本机已准备好对应的 build/runtime 镜像。第二次构建保留 CPU 归档及其校验文件，
