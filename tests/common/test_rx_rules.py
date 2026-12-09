@@ -54,6 +54,77 @@ class PublicRulesTest(unittest.TestCase):
         self.assertEqual(rules.backend["model_input"], {"is_input_quantized": "True"})
         self.assertEqual(rules.backend["model_output"], {"is_output_quantized": "True"})
 
+    def test_invalid_values_are_rejected_when_loading_json1(self):
+        cases = (
+            ({"defaults": {"activations": {"unquantized_input_dtype": "float8"}}},
+             r"defaults\.activations\.unquantized_input_dtype.*float8"),
+            ({"op_type": {"Conv": {"unquantized_output_dtype": "float8"}}},
+             r"op_type\.Conv\.unquantized_output_dtype.*float8"),
+            ({"defaults": {"activations": {"is_input_quantized": "enabled"}}},
+             r"defaults\.activations\.is_input_quantized.*enabled"),
+            ({"op_type": {"Add": {"input_bitwidth": [None, "8"]}}},
+             r"op_type\.Add\.input_bitwidth\[1\].*'8'"),
+            ({"defaults": {"params": {"weight": {"bitwidth": 33}}}},
+             r"defaults\.params\.weight\.bitwidth.*33"),
+            ({"defaults": {"activations": []}},
+             r"defaults\.activations.*expected an object"),
+            ({"model_input": {"is_input_quantized": False}},
+             r"model_input\.is_input_quantized.*only true"),
+            ({"op_type": {"Conv": {"encoding_constraints": {"min": 0, "max": 0}}}},
+             r"op_type\.Conv\.encoding_constraints.*max must exceed min"),
+            ({"defaults": {"supported_kernels": [
+                {"activation": {"bitwidth": 8, "dtype": "float8"}},
+            ]}}, r"defaults\.supported_kernels\[0\]\.activation\.dtype.*float8"),
+            ({"GRU_config": {"quantization_config": {"scale_mode": "auto"}}},
+             r"GRU_config\.quantization_config\.scale_mode.*auto"),
+            ({"LSTM_config": {"operator_config": {"weight_ih": {"granularity": "auto"}}}},
+             r"LSTM_config\.operator_config\.weight_ih\.granularity.*auto"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "base.json"
+            for config, message in cases:
+                with self.subTest(config=config):
+                    path.write_text(json.dumps(config))
+                    with self.assertRaisesRegex(ValueError, r"base\.json\." + message):
+                        QuantizationRules(path)
+
+    def test_graph_rule_lists_reject_falsy_nonlists_on_load(self):
+        for key in ("supergroups", "supergroup_pass_list"):
+            for value in ("", False, 0, {}):
+                with self.subTest(field=key, value=value):
+                    with self.assertRaisesRegex(ValueError, rf"JSON1\.{key}.*expected list"):
+                        QuantizationRules({key: value})
+            self.assertEqual(QuantizationRules({key: None}).backend[key], [])
+
+    def test_invalid_named_overrides_are_rejected_without_a_graph(self):
+        cases = (
+            ({"input_bitwidth": [None, "8"]}, r"input_bitwidth\[1\].*'8'"),
+            ({"is_output_quantized": "False"}, r"is_output_quantized.*'False'"),
+            ({"disable_quantization": True, "params": {"weight": {"is_quantized": True}}},
+             r"disable_quantization conflicts"),
+            ({"quantization_config": {"po2_method": "nearest"}},
+             r"quantization_config\.po2_method.*nearest"),
+            ({"operator_config": []}, r"operator_config.*expected an object"),
+            ({"operator_config": {"output": {"bitwidth": 0}}},
+             r"operator_config\.output\.bitwidth.*0"),
+            ({"operator_config": {"weight_hh": {"granularity": "auto"}}},
+             r"operator_config\.weight_hh\.granularity.*auto"),
+            ({"operator_config": {"output": {"is_unsigned": "False"}}},
+             r"operator_config\.output\.is_unsigned.*'False'"),
+        )
+        for rule, message in cases:
+            with self.subTest(rule=rule):
+                with self.assertRaisesRegex(ValueError, r"JSON2\.layer_name_config\.unused.*" + message):
+                    QuantizationRules(None, {"layer_name_config": {"unused": rule}})
+
+    def test_null_floating_dtype_inherits_the_global_setting(self):
+        rules = QuantizationRules({
+            "defaults": {"activations": {"unquantized_input_dtype": "bfloat16"}},
+            "op_type": {"Conv": {"unquantized_input_dtype": None}},
+        })
+        node = rules.resolve("conv", "Conv", ["data"])
+        self.assertEqual(node.inputs[0]["unquantized_dtype"], "bfloat16")
+
     def test_warning_retains_sibling_and_skips_empty_exact(self):
         with self.assertLogs("rx_met.config", "WARNING") as log:
             rules = QuantizationRules(
@@ -236,3 +307,13 @@ class PublicRulesTest(unittest.TestCase):
             path.write_text('{"op_type": {}, "op_type": {}}')
             with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
                 QuantizationRules(path)
+
+    def test_nonfinite_numbers_in_config_files_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "invalid.json"
+            for token in ("NaN", "Infinity", "-Infinity", "1e999"):
+                with self.subTest(token=token):
+                    path.write_text('{"defaults": {"activations": {"input_bitwidth": 8}}, "comment": ' + token + '}')
+                    for config in ({"base_file": path}, {"node_file": path}):
+                        with self.assertRaisesRegex(ValueError, r"invalid\.json.*Nonfinite JSON number"):
+                            QuantizationRules(**config)

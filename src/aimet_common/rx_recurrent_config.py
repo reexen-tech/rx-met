@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import copy
-import json
 import math
 
-from .rx_config import _COMMENTS, _enum, _flag, _object, _path, _unique, read_document
+from .rx_config import _COMMENTS, _enum, _flag, _object, _parse_json, _path, read_document
 
 _PARAMS = {"weight_ih", "weight_hh", "bias_ih", "bias_hh"}
 _SHARED = _PARAMS | {"input", "output", "weight_ih_linear", "weight_hh_linear"}
@@ -35,6 +34,11 @@ _GRU_ALIASES = {
     "h": "output",
 }
 _QUANTIZATION_FIELDS = {"use_quantization", "scale_mode", "po2_method", "po2_tolerance"}
+_DATA_POINT_FIELDS = {"bitwidth", "is_symmetric", "is_unsigned"}
+_GRANULARITIES = {
+    "granularity": {"per_tensor", "per_gate", "per_channel"},
+    "quantization_granularity": {"PER_TENSOR", "PER_GATE", "PER_CHANNEL"},
+}
 
 
 def merge_native(base, override, *, conflict=None, prefix=""):
@@ -57,50 +61,60 @@ def merge_native(base, override, *, conflict=None, prefix=""):
     return result
 
 
+def _point_spec(kind, key):
+    name = _GRU_ALIASES.get(key, key) if kind == "GRU" else key
+    if name not in _POINTS[kind]:
+        return name, set()
+    if name not in _PARAMS:
+        return name, _DATA_POINT_FIELDS
+    if kind == "GRU":
+        return name, _DATA_POINT_FIELDS | {"quantization_granularity"}
+    return name, {"bitwidth", "granularity"}
+
+
+def _point_value(attr, value, path):
+    if attr == "bitwidth":
+        if type(value) is not int or not 1 <= value <= 32:
+            raise ValueError(f"{path}: unsupported native bitwidth {value!r}")
+        return value
+    if attr in _GRANULARITIES:
+        return _enum(value, _GRANULARITIES[attr], path)
+    return _flag(value, path, json1=False)
+
+
+def _validate_named_points(data, path):
+    for key, attrs in _object(data, path).items():
+        allowed = _point_spec("GRU", key)[1] | _point_spec("LSTM", key)[1]
+        if not allowed:
+            continue
+        loc = _path(path, key)
+        for attr, value in _object(attrs, loc).items():
+            if attr in allowed:
+                _point_value(attr, value, _path(loc, attr))
+
+
 def _native_points(kind, data, path, diag):
     out = {}
     for key, attrs in _object(data, path).items():
         if key in _COMMENTS:
             continue
-        name = _GRU_ALIASES.get(key, key) if kind == "GRU" else key
+        name, allowed = _point_spec(kind, key)
         loc = _path(path, key)
-        if name not in _POINTS[kind]:
+        if not allowed:
             diag.warn(loc, f"unknown {kind} quantization point; inherited")
             continue
-        allowed = {"bitwidth", "is_symmetric", "is_unsigned"}
-        gran = "quantization_granularity" if kind == "GRU" else "granularity"
-        if name in _PARAMS:
-            allowed = (allowed if kind == "GRU" else {"bitwidth"}) | {gran}
         diag.keys(attrs, allowed, loc)
         item = {}
         for attr, v in attrs.items():
             if attr not in allowed:
                 continue
             at = _path(loc, attr)
-            if attr == "bitwidth":
-                if (
-                    type(v) is not int
-                    or not 1 <= v <= 32
-                    or kind == "LSTM"
-                    and name in _PARAMS
-                    and v < 2
-                ):
-                    raise ValueError(f"{at}: unsupported native bitwidth {v!r}")
-            elif attr == gran:
-                choices = {"per_tensor", "per_gate", "per_channel"}
-                if kind == "GRU":
-                    choices = {x.upper() for x in choices}
-                if not isinstance(v, str):
-                    raise ValueError(f"{at}: expected granularity string")
-                v = _enum(v, choices, at, diag)
-            else:
-                v = _flag(v, at, diag, json1=False)
-                if name in _PARAMS and attr == "is_symmetric" and v is False:
-                    raise ValueError(
-                        f"{at}: GRU weight and bias calibration requires symmetry"
-                    )
-            if v is not None:
-                item[attr] = v
+            v = _point_value(attr, v, at)
+            if attr == "bitwidth" and kind == "LSTM" and name in _PARAMS and v < 2:
+                raise ValueError(f"{at}: unsupported native bitwidth {v!r}")
+            if name in _PARAMS and attr == "is_symmetric" and v is False:
+                raise ValueError(f"{at}: GRU weight and bias calibration requires symmetry")
+            item[attr] = v
         if item:
             out[name] = merge_native(out.get(name, {}), item, conflict=(loc, loc))
     return out
@@ -114,20 +128,16 @@ def _quantization_settings(raw, path, diag):
             continue
         at = _path(path, key)
         if key == "use_quantization":
-            value = _flag(value, at, diag, json1=False)
+            value = _flag(value, at, json1=False)
         elif key in ("scale_mode", "po2_method"):
-            if not isinstance(value, str):
-                raise ValueError(f"{at}: expected a string")
             value = _enum(
                 value,
                 {"cover_range", "round"} if key == "po2_method" else {"affine", "pot2"},
                 at,
-                diag,
             )
         elif type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"{at}: invalid Po2 tolerance")
-        if value is not None:
-            settings[key] = value
+        settings[key] = value
     return settings
 
 
@@ -144,17 +154,15 @@ def _legacy_gru_settings(raw, path, diag):
         {key: config[key] for key in policy if key in config}, loc, diag
     )
     if "disable_quantization" in config:
-        disabled = _flag(config["disable_quantization"], loc + ".disable_quantization", diag, json1=False)
-        if disabled is not None:
-            settings["use_quantization"] = not disabled
+        settings["use_quantization"] = not _flag(
+            config["disable_quantization"], loc + ".disable_quantization", json1=False
+        )
     scale_path = None
     for alias in ("use_po2_scale", "use_pot2_scale"):
         if alias not in config:
             continue
         at = loc + "." + alias
-        use_po2 = _flag(config[alias], at, diag, json1=False)
-        if use_po2 is None:
-            continue
+        use_po2 = _flag(config[alias], at, json1=False)
         scale_mode = "pot2" if use_po2 else "affine"
         if scale_path is not None and settings["scale_mode"] != scale_mode:
             raise ValueError(f"Conflicting native settings: {scale_path} and {at}")
@@ -169,9 +177,7 @@ def _legacy_lstm_settings(raw, path, diag):
     if "use_quantization" in raw:
         loc = path + ".use_quantization"
         diag.warn(loc, "deprecated field location. Move to quantization_config.use_quantization")
-        enabled = _flag(raw["use_quantization"], loc, diag, json1=False)
-        if enabled is not None:
-            settings["use_quantization"] = enabled
+        settings["use_quantization"] = _flag(raw["use_quantization"], loc, json1=False)
     if "quant_config" not in raw:
         return settings, points, expanded
     loc = path + ".quant_config"
@@ -180,7 +186,7 @@ def _legacy_lstm_settings(raw, path, diag):
     if isinstance(config, str):
         if config.lstrip().startswith("{"):
             try:
-                config = json.loads(config, object_pairs_hook=_unique)
+                config = _parse_json(config)
             except ValueError as exc:
                 raise ValueError(f"{loc}: {exc}") from exc
         else:
@@ -202,10 +208,11 @@ def _legacy_lstm_settings(raw, path, diag):
     return settings, points, expanded
 
 
-def _section(kind, raw, path, diag):
+def _section(kind, raw, path, diag, *, settings=None):
     legacy = {"default_config"} if kind == "GRU" else {"use_quantization", "quant_config"}
     diag.keys(raw, {"quantization_config", "operator_config"} | legacy, path)
-    settings = _quantization_settings(raw.get("quantization_config", {}), path + ".quantization_config", diag)
+    if settings is None:
+        settings = _quantization_settings(raw.get("quantization_config", {}), path + ".quantization_config", diag)
     points = _native_points(kind, raw.get("operator_config", {}), path + ".operator_config", diag)
     if kind == "GRU":
         old_settings = _legacy_gru_settings(raw, path, diag)
@@ -248,6 +255,16 @@ class RecurrentRules:
             self.types[kind] = merge_native(*sections, conflict=sources)
             for index, section in enumerate(sections):
                 self.source_sections[index][key] = section
+        named_path = rules.node_path + ".layer_name_config"
+        self.named_settings = {}
+        for name, raw in rules.names.items():
+            loc = _path(named_path, name)
+            if "quantization_config" in raw:
+                self.named_settings[name] = _quantization_settings(
+                    raw["quantization_config"], loc + ".quantization_config", rules.diagnostics
+                )
+            if "operator_config" in raw:
+                _validate_named_points(raw["operator_config"], loc + ".operator_config")
 
     def for_node(self, kind, name):
         self.seen.add(kind)
@@ -259,6 +276,7 @@ class RecurrentRules:
                 raw,
                 _path(rules.node_path + ".layer_name_config", key),
                 rules.diagnostics,
+                settings=self.named_settings.get(key),
             )
             if expanded is not None:
                 self.named_lstm[key] = expanded

@@ -158,7 +158,6 @@ class OnnxConfigurationTest(unittest.TestCase):
         cases = [
             ('layer_type_config', {'layer_type_config': {'QuantizedLinaer': {'input_bitwidth': 8}}}, {}),
             ('weigth_bitwidth', {}, {'weigth_bitwidth': 16}),
-            ('input_symmetric', {}, {'input_symmetric': 'False'}),
         ]
         for field, extra, node in cases:
             with self.subTest(field=field), self.assertLogs('rx_met.config', level='WARNING') as logs:
@@ -168,8 +167,16 @@ class OnnxConfigurationTest(unittest.TestCase):
                 self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, 16)
                 self.assertEqual(sim.qc_quantize_op_dict['w'].bitwidth, 8)
             self.assertIn(field, '\n'.join(logs.output))
-        with self.assertRaisesRegex(ValueError, 'weight_bitwidth'):
-            self.fixture.apply_config(sim, {'layer_name_config': {'fc': {'weight_bitwidth': True}}})
+
+    def test_invalid_json2_values_are_rejected_before_applying_valid_siblings(self):
+        sim, _ = self.fixture.sim()
+        initial_width = sim.qc_quantize_op_dict['y'].bitwidth
+        for field, value in (('weight_bitwidth', True), ('input_symmetric', 'False')):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                self.fixture.apply_config(sim, {'layer_name_config': {
+                    'fc': {field: value, 'output_bitwidth': 16},
+                }})
+            self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, initial_width)
 
     def test_known_absent_types_and_integer_only_settings_can_be_reused(self):
         sim, _ = self.fixture.sim()

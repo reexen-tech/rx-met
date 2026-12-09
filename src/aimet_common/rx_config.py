@@ -75,6 +75,18 @@ def _unique(pairs):
     return result
 
 
+def _finite_json_number(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"Nonfinite JSON number: {text}")
+    return value
+
+
+def _parse_json(text):
+    return json.loads(text, object_pairs_hook=_unique, parse_float=_finite_json_number,
+                      parse_constant=_finite_json_number)
+
+
 def resolve_config_alias(value, legacy_value, name: str, legacy_name: str):
     """Resolve one preferred configuration argument and its deprecated spelling."""
     if legacy_value is None:
@@ -109,7 +121,7 @@ def read_document(source, label):
         return copy.deepcopy(source), label
     path = Path(source)
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+        doc = _parse_json(path.read_text(encoding="utf-8"))
     except (UnicodeError, ValueError) as error:
         raise ValueError(f"{path}: {error}") from error
     return _object(doc, str(path)), str(path)
@@ -179,37 +191,27 @@ class AimetConfigPath(str):
         return self.public_source
 
 
-def _enum(value, choices, path, diag):
-    if value in choices:
-        return value
-    diag.warn(
-        path,
-        f"unrecognized value {value!r}; using inherited setting (choices: {sorted(choices)})",
-    )
-    return None
+def _enum(value, choices, path):
+    if not isinstance(value, str) or value not in choices:
+        raise ValueError(f"{path}: expected one of {sorted(choices)}, got {value!r}")
+    return value
 
 
-def _flag(value, path, diag, *, json1):
+def _flag(value, path, *, json1):
     if isinstance(value, bool):
         return value
     if json1 and isinstance(value, str) and value in ("True", "False"):
         return value == "True"
-    if isinstance(value, str):
-        diag.warn(path, f"unrecognized boolean {value!r}; using inherited setting")
-        return None
-    raise ValueError(f"{path}: expected true or false")
+    raise ValueError(f"{path}: expected true or false, got {value!r}")
 
 
-def _width(value, path, diag):
-    if isinstance(value, str):
-        diag.warn(path, f"unrecognized bitwidth {value!r}; using inherited setting")
-        return None
+def _width(value, path):
     if type(value) is not int or not 2 <= value <= 32:
-        raise ValueError(f"{path}: integer bitwidth must be in [2, 32]")
+        raise ValueError(f"{path}: integer bitwidth must be in [2, 32], got {value!r}")
     return value
 
 
-def _values(obj, fields, path, diag, *, json1, vectors=False):
+def _values(obj, fields, path, *, json1, vectors=False):
     out = {}
     for key in fields:
         value = obj.get(key)
@@ -217,21 +219,19 @@ def _values(obj, fields, path, diag, *, json1, vectors=False):
             continue
         loc = _path(path, key)
         if key in _FLOAT_PORT:
-            if not isinstance(value, str):
-                raise ValueError(f"{loc}: expected floating dtype string")
-            parsed = _enum(value, _DTYPES, loc, diag)
+            parsed = _enum(value, _DTYPES, loc)
         else:
 
             def parse(v, where):
                 if v is None:
                     return None
                 if key.endswith("bitwidth"):
-                    return _width(v, where, diag)
+                    return _width(v, where)
                 if key.endswith("channel_axis"):
                     if type(v) is not int:
                         raise ValueError(f"{where}: expected an integer channel axis")
                     return v
-                return _flag(v, where, diag, json1=json1)
+                return _flag(v, where, json1=json1)
 
             if (
                 vectors
@@ -260,7 +260,7 @@ def _roles(obj, path, diag, *, node=False):
         spec = _object(spec, loc)
         fields = {"is_quantized"} if node else _PARAM
         diag.keys(spec, fields, loc)
-        values = _values(spec, sorted(fields), loc, diag, json1=not node)
+        values = _values(spec, sorted(fields), loc, json1=not node)
         if values:
             out[role] = values
     return out
@@ -294,13 +294,8 @@ def _kernels(obj, path, diag, *, default):
                 raise ValueError(
                     f"{rloc}.bitwidth: unsupported kernel bitwidth {width!r}"
                 )
-            if dtype is not None and dtype not in ("int", "float"):
-                diag.warn(
-                    f"{rloc}.dtype",
-                    f"unknown kernel dtype {dtype!r}; ignored candidate",
-                )
-                typo = True
-                dtype = None
+            if dtype is not None:
+                dtype = _enum(dtype, ("int", "float"), f"{rloc}.dtype")
             if width is None or dtype is None:
                 incomplete = True
             else:
@@ -311,7 +306,7 @@ def _kernels(obj, path, diag, *, default):
             if typo:
                 diag.warn(
                     loc,
-                    "incomplete kernel after unknown field/value; ignored candidate",
+                    "incomplete kernel after unknown field; ignored candidate",
                 )
                 continue
             raise ValueError(f"{loc}: incomplete kernel candidate")
@@ -365,7 +360,6 @@ def _parse_base(document, path, diag):
             activations,
             sorted(_PORT | _FLOAT_PORT),
             f"{dp}.activations",
-            diag,
             json1=True,
         ),
         "params": _roles(defaults.get("params", {}), f"{dp}.params", diag),
@@ -403,7 +397,7 @@ def _parse_base(document, path, diag):
             dp + ".activations",
         )
         spec = _values(
-            rule, sorted(_PORT | _FLOAT_PORT), loc, diag, json1=True, vectors=True
+            rule, sorted(_PORT | _FLOAT_PORT), loc, json1=True, vectors=True
         )
         roles = _roles(rule.get("params", {}), loc + ".params", diag)
         if roles:
@@ -436,7 +430,7 @@ def _parse_base(document, path, diag):
         diag.keys(obj, {field}, loc)
         val = obj.get(field)
         if val is not None:
-            val = _flag(val, loc + "." + field, diag, json1=True)
+            val = _flag(val, loc + "." + field, json1=True)
             if val is False:
                 raise ValueError(
                     f"{loc}.{field}: only true is supported on a model boundary"
@@ -444,10 +438,12 @@ def _parse_base(document, path, diag):
             if val:
                 backend[key][field] = "True"
     for key in ("supergroups", "supergroup_pass_list"):
-        raw = document.get(key) or []
+        backend[key] = []
+        raw = document.get(key)
+        if raw is None:
+            continue
         if not isinstance(raw, list):
             raise ValueError(f"{path}.{key}: expected list")
-        backend[key] = []
         for i, item in enumerate(raw):
             loc = f"{path}.{key}[{i}]"
             if key == "supergroup_pass_list":
@@ -535,7 +531,9 @@ class QuantizationRules:
             for n, v in self.names.items()
             if n not in _COMMENTS
         }
-        self._ordinary = {}
+        self._ordinary = {
+            name: self._parse_node_settings(name, raw) for name, raw in self.names.items()
+        }
         self._types_seen = set()
         self._roles_seen = set()
         self._type_roles_seen = set()
@@ -646,34 +644,24 @@ class QuantizationRules:
             run.message("quantization_config_match " + json.dumps(details, ensure_ascii=False, default=str),
                         console=verbose)
 
+    def _parse_node_settings(self, key, raw):
+        path = _path(self.node_path + ".layer_name_config", key)
+        rule = _values(raw, sorted(_NODE - {"params"}), path, json1=False, vectors=True)
+        roles = _roles(raw.get("params", {}), path + ".params", self.diagnostics, node=True)
+        if roles:
+            rule["params"] = roles
+        if rule.get("disable_quantization") is False:
+            rule.pop("disable_quantization")
+        if rule.get("disable_quantization") and (
+            rule.get("is_input_quantized")
+            or rule.get("is_output_quantized")
+            or any(v.get("is_quantized") for v in roles.values())
+        ):
+            raise ValueError(f"{path}: disable_quantization conflicts with an explicit enable")
+        return rule
+
     def _node_settings(self, key, raw):
-        if key not in self._ordinary:
-            path = _path(self.node_path + ".layer_name_config", key)
-            self.diagnostics.keys(raw, _NODE, path)
-            rule = _values(
-                raw,
-                sorted(_NODE - {"params"}),
-                path,
-                self.diagnostics,
-                json1=False,
-                vectors=True,
-            )
-            roles = _roles(
-                raw.get("params", {}), path + ".params", self.diagnostics, node=True
-            )
-            if roles:
-                rule["params"] = roles
-            if rule.get("disable_quantization") is False:
-                rule.pop("disable_quantization")
-            if rule.get("disable_quantization") and (
-                rule.get("is_input_quantized")
-                or rule.get("is_output_quantized")
-                or any(v.get("is_quantized") for v in roles.values())
-            ):
-                raise ValueError(
-                    f"{path}: disable_quantization conflicts with an explicit enable"
-                )
-            self._ordinary[key] = rule
+        self.diagnostics.keys(raw, _NODE, _path(self.node_path + ".layer_name_config", key))
         return self._ordinary[key]
 
     def resolve(self, name, op_type, input_roles, parameter_roles=(), *, aliases=(),
