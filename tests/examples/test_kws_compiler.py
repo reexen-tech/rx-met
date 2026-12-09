@@ -90,15 +90,16 @@ class KwsCompilerGraphTest(unittest.TestCase):
                                '--fp-checkpoint', '/models/original.pth'])
         self.assertTrue(args.ptq_only)
         self.assertEqual(args.fp_checkpoint, Path('/models/original.pth'))
-        self.assertEqual(args.quant_config, kws.NODE_OVERRIDE_CONFIG_FILE)
-        self.assertTrue(args.quant_config.is_file())
+        self.assertEqual(args.base_config, kws.BASE_CONFIG_FILE)
+        self.assertEqual(args.node_overrides, kws.NODE_OVERRIDE_CONFIG_FILE)
+        self.assertTrue(args.node_overrides.is_file())
         self.assertEqual(args.output_dir, kws.OUTPUT_DIR)
         self.assertEqual(kws.NODE_OVERRIDE_CONFIG_FILE.name, 'node_override_config.json')
         for base_flag, node_flag in (('--base-config', '--node-override-config'),
                                      ('--config-file', '--quant-config')):
             configs = kws.parse_args(['--ptq-only', '--fp-checkpoint', '/models/original.pth',
                                       base_flag, 'base.json', node_flag, 'nodes.json'])
-            self.assertEqual((configs.config_file, configs.quant_config),
+            self.assertEqual((configs.base_config, configs.node_overrides),
                              (Path('base.json'), Path('nodes.json')))
         with self.assertRaises(SystemExit):
             kws.parse_args(['--device', 'cpu'])

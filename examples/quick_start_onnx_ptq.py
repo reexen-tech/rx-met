@@ -85,6 +85,7 @@ CALIB_LIMIT = None
 # 辅助：provider / 阶段计时 / 结果打印
 # ============================================================================
 def choose_providers(device=None) -> tuple[str, ...]:
+    """按设备确定 ONNX Runtime provider 的顺序，CUDA 路径允许单个算子用 CPU 回退。"""
     device = DEVICE if device is None else device
     if device == "cpu":
         return ("CPUExecutionProvider",)
@@ -133,6 +134,7 @@ def stage(name: str, timings: dict | None = None):
 
 
 def print_compare_report(title: str, report: list[dict]) -> None:
+    """逐个输出张量展示形状、均方根误差和最大绝对误差。"""
     print(f"{title}:")
     for item in report:
         print(
@@ -142,6 +144,7 @@ def print_compare_report(title: str, report: list[dict]) -> None:
 
 
 def print_accuracy_report(title: str, report: dict) -> None:
+    """评估报告含分类结果时，打印 Top-1 准确率和对应样本数。"""
     if "top1_accuracy" in report:
         print(f"{title}: Top-1 {report['top1_accuracy'] * 100:.2f}% ({report['sample_count']} samples)")
 
@@ -168,8 +171,10 @@ def print_stage_timings(timings: dict) -> None:
 # 命令行参数与模型、样本的准备
 # ============================================================================
 def parse_args(argv=None):
+    """读取 ONNX PTQ 选项，并校验数据目录的组合和样本数量限制。"""
     parser = argparse.ArgumentParser(description="对静态 ONNX 执行 CPU/CUDA PTQ、可选 Po2、导出和恢复。")
-    parser.add_argument("--model", type=Path, help="默认使用最近一次成功的 KWS 导出")
+    parser.add_argument("--model", type=Path,
+                        help="输入 ONNX 模型路径，默认使用最近一次成功的 KWS 导出")
     parser.add_argument("--rnn-type", choices=("gru", "lstm"), default="gru",
                         help="自动选择的 KWS ONNX 循环层类型，默认 gru")
     parser.add_argument("--data-dir", type=Path,
@@ -180,10 +185,10 @@ def parse_args(argv=None):
     parser.add_argument("--validation-dir", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default=DEVICE)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
-    parser.add_argument("--prefix")
-    parser.add_argument("--base-config", "--config-file", dest="config_file", type=Path,
+    parser.add_argument("--prefix", help="导出文件名前缀")
+    parser.add_argument("--base-config", "--config-file", type=Path,
                         default=BASE_CONFIG_FILE, help="基础配置 JSON1")
-    parser.add_argument("--node-override-config", "--quant-config", dest="quant_config", type=Path,
+    parser.add_argument("--node-override-config", "--quant-config", dest="node_overrides", type=Path,
                         default=NODE_OVERRIDE_CONFIG_FILE, help="节点覆盖配置 JSON2")
     parser.add_argument("--calib-limit", type=int, default=CALIB_LIMIT)
     parser.add_argument("--validation-limit", type=int)
@@ -198,6 +203,7 @@ def parse_args(argv=None):
 
 
 def resolve_model_path(args) -> Path:
+    """使用显式模型路径，或按循环层类型查找最近一次成功的 KWS 导出。"""
     if args.model is not None:
         return args.model
     root = Path.cwd() / "output" / "quick_start_kws" / args.rnn_type
@@ -230,11 +236,12 @@ def resolve_model_path(args) -> Path:
 
 
 def prepare_kws_inputs(model_path, data_dir, output_dir, samples_per_class):
-    """Prepare deterministic MFCC feeds from the supplied audio dataset."""
+    """按类固定采样并保存 MFCC、标签及样本来源，返回校准和验证目录。"""
     import onnx
     from aimet_onnx.rx_ptq import inspect_model_inputs, inspect_model_input_dtypes
 
     model = onnx.load(str(model_path))
+    # 先核对模型的输入签名，确认它接受内置前处理生成的 MFCC 特征。
     shapes = inspect_model_inputs(model)
     dtypes = inspect_model_input_dtypes(model)
     if shapes != {"input": [1, 49, 20]} or dtypes != {"input": np.dtype("float32")}:
@@ -281,19 +288,19 @@ def prepare_kws_inputs(model_path, data_dir, output_dir, samples_per_class):
 
 
 def main(argv=None) -> None:
+    """启动 ONNX PTQ，将输入、配置、日志和产物归到同一次运行。"""
     args = parse_args(argv)
     with execution(args.output_dir, 'onnx_ptq') as run:
         _run_onnx_ptq(run, args)
 
 
 def _run_onnx_ptq(run, args) -> None:
+    """依次完成浮点对照、PTQ、Po2、模型导出和重载评估。"""
     model_path = resolve_model_path(args)
     calib_dir = args.calib_dir
-    filename_prefix = args.prefix or f"{model_path.stem}_ptq"
+    prefix = args.prefix or f"{model_path.stem}_ptq"
     run.note_inputs(model=model_path)
     providers = choose_providers(args.device)
-    base_config_file = args.config_file
-    node_override_config_file = args.quant_config
     timings: dict = {}
 
     print("=" * 70)
@@ -301,8 +308,8 @@ def _run_onnx_ptq(run, args) -> None:
     print("=" * 70)
     print(f"model:      {model_path}")
     print(f"calib:      {calib_dir or args.data_dir}")
-    print(f"base config:   {base_config_file}")
-    print(f"node overrides: {node_override_config_file}")
+    print(f"base config:   {args.base_config}")
+    print(f"node overrides: {args.node_overrides}")
     print(f"providers:  {providers}")
     print(
         f"scheme:     {QUANT_SCHEME}={PERCENTILE_VALUE}  "
@@ -315,18 +322,20 @@ def _run_onnx_ptq(run, args) -> None:
     #   每份校准或验证样本提供模型执行一次前向所需的全部输入。
     # ------------------------------------------------------------------
     with stage("步骤 1: 加载数据和模型", timings):
-        if not base_config_file.is_file():
-            raise FileNotFoundError(f"基础配置不存在: {base_config_file}")
+        if not args.base_config.is_file():
+            raise FileNotFoundError(f"基础配置不存在: {args.base_config}")
         if calib_dir is None:
             run.note_inputs(dataset=args.data_dir)
             calib_dir, _ = prepare_kws_inputs(
                 model_path, args.data_dir, run.root / "mfcc_feeds", args.samples_per_class)
         run.note_inputs(calibration=calib_dir)
+        # 按 ONNX 的输入名、形状和类型读取样本，及早发现前处理与模型的输入不匹配。
         original_model, input_shapes, feeds = load_onnx_ptq_inputs(
             model_path, calib_dir, args.calib_limit
         )
         validation_dir = args.validation_dir or calib_dir.parent / "val"
         if validation_dir.is_dir() or args.validation_dir is not None:
+            # 各量化阶段复用相同的验证样本和标签，保证输出误差和精度可以比较。
             evaluation_feeds, validation_labels = load_onnx_validation_inputs(original_model, validation_dir)
             evaluation_feeds = evaluation_feeds[:args.validation_limit]
             if validation_labels is not None:
@@ -358,12 +367,13 @@ def _run_onnx_ptq(run, args) -> None:
     # ------------------------------------------------------------------
     with stage("步骤 3: 创建 sim", timings):
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        if not node_override_config_file.is_file():
-            raise FileNotFoundError(f"节点覆盖配置不存在: {node_override_config_file}")
+        if not args.node_overrides.is_file():
+            raise FileNotFoundError(f"节点覆盖配置不存在: {args.node_overrides}")
+        # 首份样本提供建图输入，JSON1 定义仿真量化器的基础设置。
         sim = create_onnx_ptq_sim(
             original_model,
             feeds[0],
-            base_config_file=base_config_file,
+            base_config_file=args.base_config,
             param_type=PARAM_TYPE,
             activation_type=ACTIVATION_TYPE,
             quant_scheme=QUANT_SCHEME,
@@ -372,8 +382,10 @@ def _run_onnx_ptq(run, args) -> None:
             work_dir=run.work / "aimet",
         )
         require_active_cuda_session(sim.session, args.device)
-        apply_node_override_config(sim, node_override_config_file, verbose=True)
+        # 校准前应用 JSON2，随后补齐默认的 I/O 量化点，保留显式禁用的端口。
+        apply_node_override_config(sim, args.node_overrides, verbose=True)
         force_model_io_quantizers(sim, original_model)
+        # 部分普通层 bias 延后到校准后对齐，共享百分位分析器继续按配置采集。
         disabled_biases = disable_onnx_bias_quantizers(
             sim, preserve_shared_percentile=True)
         print(f"quantizer 数量: {len(sim.qc_quantize_op_dict)}")
@@ -383,10 +395,11 @@ def _run_onnx_ptq(run, args) -> None:
 
     # ------------------------------------------------------------------
     # 步骤 4: 校准 (PTQ)
-    #   所有普通层 bias 在评估前按实际输入、权重 scale 对齐；不依赖 Po2。
     # ------------------------------------------------------------------
     with stage("步骤 4: 校准 (PTQ)", timings):
+        # 用校准样本的前向计算收集统计，为后续量化推理生成编码。
         sim.compute_encodings(feeds)
+        # 普通层 bias 按 Sx * Sw 对齐到乘加累加器的尺度，供下一步评估使用。
         bias_report = align_onnx_bias_scale(sim, bias_bitwidth=BIAS_BITWIDTH)
         _, ptq_evaluation = evaluate_onnx_dataset(
             sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
@@ -412,6 +425,7 @@ def _run_onnx_ptq(run, args) -> None:
             align_bias_scale=False,
             verbose=True,
         )
+        # Po2 改变了输入和权重的步长，用转换后的尺度和指定的位宽重新生成 bias 编码。
         po2_bias_report = align_onnx_bias_scale(sim, bias_bitwidth=BIAS_BITWIDTH)
         _, po2_evaluation = evaluate_onnx_dataset(
             sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
@@ -431,11 +445,11 @@ def _run_onnx_ptq(run, args) -> None:
 
     # ------------------------------------------------------------------
     # 步骤 6: 保存量化产物
-    #   导出配套的 clean ONNX 和编译器 JSON。
+    #   导出供编译器使用的 ONNX，量化参数由配套的编码 JSON 提供。
     # ------------------------------------------------------------------
     with stage("步骤 6: 保存量化产物", timings):
         artifacts = export_onnx_json(
-            sim, original_model, run.exports, filename_prefix
+            sim, original_model, run.exports, prefix
         )
         print("最终产物请配套使用 .onnx 模型和 .json 量化参数：")
         print(f"ONNX 模型 (.onnx): {artifacts['onnx']}")
@@ -443,7 +457,7 @@ def _run_onnx_ptq(run, args) -> None:
 
     # ------------------------------------------------------------------
     # 步骤 7: 重新加载并评估
-    #   使用导出接口返回的产物加载模型，再用相同验证集评估任务精度。
+    #   从导出产物重建会话并恢复编码，再用同一批评估样本验证产物可以推理。
     # ------------------------------------------------------------------
     with stage("步骤 7: 重新加载并评估", timings):
         restored = load_onnx_ptq_artifacts(artifacts, evaluation_feeds[0], providers=providers)
@@ -453,9 +467,10 @@ def _run_onnx_ptq(run, args) -> None:
         print(f"重新加载后完成 {reload_evaluation['feed_count']} 份样本推理")
         print_accuracy_report("重新加载后的模型", reload_evaluation)
 
+    # 保存样本摘要、实际生效的配置和评估结果，便于对照不同量化实验。
     metadata_path = write_onnx_ptq_metadata(
         run.exports,
-        filename_prefix,
+        prefix,
         {
             "device": args.device,
             "model": str(model_path),
