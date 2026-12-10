@@ -8,5 +8,4 @@
 - `../schemas/lstm_quant_params_bundle.schema.json` 校验 C++ 内部 canonical bundle。
 - `../schemas/lstm_pytorch*_quant_params.schema.json` 校验公共参数交换文档。
 
-Schema 和默认文件发生变化时，需要同步更新
-[配置参考](../docs/configuration.md)、对应测试和[根目录 CHANGELOG](../../../CHANGELOG.md)。
+Schema 和默认文件发生变化时，需要同步更新[配置参考](../docs/configuration.md)和对应测试。

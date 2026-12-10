@@ -4,11 +4,6 @@ QuantLSTM 提供 PyTorch LSTM（长短期记忆网络）的量化实现，支持
 训练后量化（PTQ）、CUDA 浮点训练与量化感知训练（QAT），以及 ONNX 导出。
 模型参数命名与支持范围内的单层 `torch.nn.LSTM` 对齐。
 
-通过 rx-met 应用包安装的用户已经具备对应 wheel。整模型量化从
-[PyTorch 模型量化](../../docs/PyTorch_quantization.md)开始，循环层替换与统一校准见
-[循环算子接入](../../docs/QuantLSTM_integration.md)。本文的安装、配置和独立校准流程
-面向单独使用 QuantLSTM 或维护算子源码的读者。
-
 ## 支持范围
 
 - 浮点和量化两种模式，通过 `use_quantization` 切换；量化模式需要先校准或加载量化参数。
@@ -33,15 +28,14 @@ UINT32 会在配置阶段被拒绝。
 
 ## 环境与安装
 
-本仓库提供源码构建、Python wheel 和 CMake package，环境与 Docker 使用说明见
-[安装指南](docs/installation.md)。
+Python wheel 和 CMake package 的构建与安装步骤见[安装指南](docs/installation.md)。
 
 源码构建需要 C++17 编译器、CMake 3.24 及以上版本、`nlohmann_json` 3.11.2 及以上
 版本及目标设备对应的 PyTorch。CUDA 构建另需 CUDA Toolkit。Python 需要开发头文件、
 `pip`、`setuptools` 和 `wheel`，编译工具链与 PyTorch 保持兼容。
 
-默认构建 Release CUDA 库，测试和示例默认关闭。本文命令从本 README 所在的算子
-根目录执行，在 rx-met 中为 `operators/quant-lstm/`：
+默认构建 Release CUDA 库，测试和示例默认关闭。本文命令从本 README 所在的
+QuantLSTM 目录执行。
 
 ```bash
 cmake -S . -B build
@@ -112,7 +106,6 @@ lstm.use_quantization = True
 调用 `lstm.enable_po2(method="cover_range", tolerance=0.02)` 转换已有网格；
 默认策略为 `cover_range`，容差为 2%。转换会同时重算非对称 zero point 和实数范围，
 见[Po2 转换约定](docs/aimet_integration.md#已校准参数的-po2-转换)。
-整模型使用 rx-met 的 `apply_power_of_2_workflow()` 统一控制普通层和原生循环层。
 
 QAT 在 PTQ 评估后使用 `lstm.train()` 和常规 PyTorch 训练循环。
 **scale、zero point 和位宽沿用首次 PTQ 校准结果，不按 epoch 重新校准**；浮点主权重
@@ -120,9 +113,8 @@ QAT 在 PTQ 评估后使用 `lstm.train()` 和常规 PyTorch 训练循环。
 微调期间保持 `calibrating=False`、`use_quantization=True`，不要重置校准或修改配置。
 完整评估流程见[Speech Commands 真实网络测试](tests/real_network/README.md)。
 
-输入和循环 bias 采用带训练余量的独立网格，普通层的 INT32 乘积 scale 对齐不会
-覆盖这些网格。校准规则、数值例子和部署约束见
-[Bias 编码差异](../../docs/QuantLSTM_integration.md#bias-编码差异)。
+输入和循环 bias 采用带训练余量的独立网格。校准规则与数值例子见
+[Bias 校准规格](docs/quantized-execution-spec.md#55-bias-校准与训练余量)。
 
 ## 保存与重载
 
@@ -142,9 +134,9 @@ restored.use_quantization = True
 ```
 
 重建实例沿用原模型的形状、方向和 bias 配置，并用相同输入比较保存前后的输出。
-模型权重与量化文件按同次导出结果配套使用。这里的原生 JSON 保留模型与执行信息；
-rx-met 提供给编译器的文件由 `export_onnx_json()` 生成，使用与 QuantGRU 一致的
-公共 encoding 结构，格式区别见[集成接口](docs/aimet_integration.md#编码与-onnx)。
+模型权重与量化文件按同次导出结果配套使用。这里的原生 JSON 保留模型与执行信息。
+部署编码通过 `export_quant_params_to_aimet_format()` 导出，见
+[集成接口](docs/aimet_integration.md#编码与-onnx)。
 
 ## ONNX 导出
 
@@ -216,12 +208,7 @@ CUDA 测试需要可用 GPU，真实网络测试还需要 Speech Commands v0.02 
 | [example/](example/README.md)                                                                | C++ 浮点与 int32 reference 示例     |
 | `include/`、`src/`                                                                            | C++/CUDA 计算、校准和量化实现            |
 | `pytorch/`                                                                                   | Python 模块、autograd 和扩展 binding |
-| [根目录 CHANGELOG.md](../../CHANGELOG.md)                                                    | 集成功能变化与迁移记录                  |
-
 
 完整入口见[文档导航](docs/README.md)。
-
-rx-met 的 QuantSim、配置、校准和整模型导出流程见
-[循环算子接入](../../docs/QuantLSTM_integration.md)。
 
 算子自身提供的通用接口见 [LSTM 集成接口与编码参考](docs/aimet_integration.md)。

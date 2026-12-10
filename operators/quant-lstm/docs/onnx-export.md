@@ -94,21 +94,19 @@ B_onnx = concat(bW_i, bW_o, bW_f, bW_g,
 forward、reverse。`bias=False` 省略 ONNX 的可选 B 输入，也不生成 bias 参数编码。
 `bias=True` 时即使参数值全部为零，也会保留 B 及其编码。
 
-## 4. rx-met 的配套编码
+## 4. 配套部署编码
 
-上述独立导出示例生成浮点 ONNX。rx-met 用户使用工具包的 `export_onnx_json()`
-生成 ONNX 与 `.json` 配对文件：每个 QuantLSTM 仍对应一个标准 `LSTM` 节点，
-内部激活量化点放在 `activation_encodings`，W/R/B 对应编码放在 `param_encodings`。
-层名称、参数名称和 IOFC 门顺序由算子导出接口与工具包共同对齐。
+上述示例生成浮点 ONNX。生成配套部署编码时，先将图中 LSTM 节点命名为对应的
+PyTorch 模块路径（例如 `encoder.lstm`），并将 W/R 和存在的 B 折叠为 initializer。
+调用 `normalize_quant_lstm_onnx(onnx_path)` 对齐参数名称。
+
+在已校准的模块上调用
+`export_quant_params_to_aimet_format({}, module_name="encoder.lstm", for_onnx=True)`。
+返回字典按 ONNX 的 IOFC 门顺序记录参数，内部激活写入 `activation_encodings`，
+W/R/B 对应编码写入 `param_encodings`。
 
 h0/h 使用各方向的 `output` 网格，c0/c 使用 `cell_state` 网格，均为 `PER_TENSOR`。
-关闭量化的模块保留浮点 ONNX 节点，其 activation / parameter encoding 不写入配套
-文件；即使模块此前已经校准，也按当前量化开关处理。
-
-算子独立的 `export_quant_params()` 生成原生参数检查点，包含模型和执行信息。
-编译器使用 rx-met 导出的公共 `.json`；AIMET 原始 `.encodings` 是导出中间文件。
-具体字段、参数打包和回读规则见
-[循环算子集成接口](aimet_integration.md#编码与-onnx)。
+具体字段、参数打包和回读规则见[集成接口与编码参考](aimet_integration.md#编码与-onnx)。
 
 ## 5. 验收
 

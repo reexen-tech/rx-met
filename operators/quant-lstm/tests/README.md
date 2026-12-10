@@ -17,8 +17,7 @@
 
 ## 按改动范围验证
 
-以下命令从算子根目录执行（rx-met 中为 `operators/quant-lstm/`）。开发环境与 Docker 用法见
-[安装指南](../docs/installation.md)。提交前至少运行与改动范围对应的验证：
+以下命令从算子根目录执行。开发环境见[安装指南](../docs/installation.md)。
 
 CPU CTest 的 Python 契约检查需要 `jsonschema` 和 `referencing`；CUDA 端到端脚本
 另需 CUDA-enabled PyTorch、`onnx` 和 `onnxruntime`，并在启动时检查这些依赖及

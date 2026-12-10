@@ -8,7 +8,6 @@
 
 | 当前任务 | 推荐顺序 |
 | --- | --- |
-| 通过 rx-met 应用包使用 LSTM | [PyTorch 模型量化](../../../docs/PyTorch_quantization.md) → [循环层接入](../../../docs/QuantLSTM_integration.md)；应用已提供 wheel，无需独立安装 |
 | 单独使用 Python 或 C++ 算子 | [安装](installation.md) → [最小示例](../README.md#最小示例) → [配置与校准](configuration.md) → [导出](onnx-export.md) |
 | 集成其他量化工具或消费编码 | [集成接口](aimet_integration.md) → [量化执行规格](quantized-execution-spec.md) |
 | 修改数值实现或验证性能 | [系统架构](architecture.md) → [执行规格](quantized-execution-spec.md)与[公式推导](lstm-quantization-formula-derivation.md) → [测试说明](../tests/README.md) |
@@ -17,7 +16,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [安装指南](installation.md) | Python、C++、CPU-only 和 Docker 安装 |
+| [安装指南](installation.md) | Python 模块和 C++ package 的 CPU/CUDA 构建与安装 |
 | [配置与校准](configuration.md) | 配置字段、默认值、校准和参数导入导出 |
 | [ONNX 导出](onnx-export.md) | 标准 ONNX `LSTM` 导出方式和配套编码 |
 
@@ -40,7 +39,7 @@
 
 ## 开发约定
 
-开发环境与 Docker 用法见[安装指南](installation.md)，提交前按
+开发依赖见[安装指南](installation.md)。提交前按
 [测试说明](../tests/README.md#按改动范围验证)运行对应验证。
 
 - 运算逻辑位于 C++/CUDA 核心；Python 层负责公共模块接口、配置传递、布局整理和
@@ -52,8 +51,7 @@
   `fix(calibration): handle degenerate POT2 ranges`。
 - 功能实现和测试可以拆分提交，但每个提交都应保持可构建，并明确对应行为。
 - 用户可见行为、配置、依赖、命令、制品、量化公式或测试阈值变化时，同步更新
-  对应权威文档和[仓库根目录 CHANGELOG](../../../CHANGELOG.md)。根 README 只保留摘要和入口，
-  完整内容写入专题文档。
+  对应专题文档。根 README 只保留摘要和入口。
 
 提交文档前运行 `git diff --check`，并检查 Markdown 相对链接、代码围栏、
 JSON/Python/Shell 示例、公开路径和敏感信息。性能或精度结论必须包含可复现条件，

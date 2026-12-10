@@ -34,13 +34,15 @@ class BuildPyWithResources(build_py):
         shutil.copy2(DEFAULT_CONFIG, destination / DEFAULT_CONFIG.name)
 
 
-onnx_headers = Path(os.environ.get("QUANT_LSTM_ONNXRUNTIME_INCLUDE",
-    HERE.parents[2] / "docker/environment/third_party/onnxruntime/include"))
+onnx_headers = os.environ.get("QUANT_LSTM_ONNXRUNTIME_INCLUDE")
+onnx_root = os.environ.get("RX_MET_ONNXRUNTIME_ROOT")
+if onnx_headers is None and onnx_root:
+    onnx_headers = str(Path(onnx_root) / "include")
 onnx_extensions = []
-if (onnx_headers / "onnxruntime_cxx_api.h").is_file():
+if onnx_headers and (Path(onnx_headers) / "onnxruntime_cxx_api.h").is_file():
     onnx_extensions.append(CppExtension(
         name="quant_lstm_onnx_runtime", sources=[str(HERE / "lib/lstm_onnx_runtime.cc")],
-        include_dirs=[str(onnx_headers)], extra_compile_args=["-std=c++17", "-O2"],
+        include_dirs=[onnx_headers], extra_compile_args=["-std=c++17", "-O2"],
     ))
 
 

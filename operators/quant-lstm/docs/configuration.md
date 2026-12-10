@@ -61,9 +61,8 @@ LSTM 接口会为底层 override 填写版本。旧的外层 `use_quantization` 
 未知字段、重复 JSON key、`null`、错误类型和非法枚举会直接失败。resolver 不忽略
 无法识别的配置。
 
-新建实例使用 affine 网格。独立算子通过
-`module.enable_po2(method="cover_range", tolerance=0.02)` 选择 Po2 策略；
-整模型通过 rx-met 的 `apply_power_of_2_workflow()` 统一控制。
+新建实例使用 affine 网格。通过
+`module.enable_po2(method="cover_range", tolerance=0.02)` 选择 Po2 策略。
 
 `cover_range` 通常将 scale 向上取到最近的 2 的整数次幂；范围距离最近幂次的
 相对误差严格小于 `tolerance` 时改用最近舍入。容差必须是有限非负数，`0` 关闭该分支。
@@ -268,8 +267,8 @@ restored.use_quantization = True
 量化参数文件不包含模型主权重。跨进程恢复时，从同次保存的 `state_dict` 加载权重；
 完整保存和重载示例见[算子 README](../README.md#保存与重载)。
 
-算子独立的原生检查点使用 schema v1。下列字段不写入 rx-met 提供给编译器的
-encodings；rx-met 的导出和回读格式见 [通用循环算子集成接口](aimet_integration.md)。
+原生检查点使用 schema v1。部署编码的导出和回读格式见
+[集成接口与编码参考](aimet_integration.md)。
 
 - 单向 schema：`schemas/lstm_pytorch_quant_params.schema.json`。
 - 双向 schema：`schemas/lstm_pytorch_bidirectional_quant_params.schema.json`。

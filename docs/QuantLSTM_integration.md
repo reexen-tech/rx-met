@@ -106,9 +106,9 @@ model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn)
 6. CPU 路径直接评估和导出；CUDA 路径可冻结量化参数后执行 QAT，沿用已校准网格。
 7. 配套保存主权重和编码，重建模型后比较相同输入的输出及任务指标。
 
-GRU 与 LSTM 的配置接口并不相同。LSTM 使用原生 sparse override，已校准后改变
-配置需要先显式 `reset_calibration()`；GRU 已有参数时会跳过位宽配置加载。
-完整方法语义见 [GRU 配置](../operators/quant-gru/pytorch/config/README.md)和
+整模型配置在校准前应用。对于已校准或锁定的 GRU 和 LSTM，重复应用相同配置仍可保留
+当前网格，改变位宽、缩放策略或量化开关会报错。单独使用算子时，配置方法见
+[GRU 配置](../operators/quant-gru/pytorch/config/README.md)和
 [LSTM 集成接口](../operators/quant-lstm/docs/aimet_integration.md)。
 
 ## 导出和恢复约定
@@ -118,10 +118,14 @@ GRU 与 LSTM 的配置接口并不相同。LSTM 使用原生 sparse override，�
 内部量化点。编码文件不保存主权重，也不等同于算子独立的原生参数检查点。
 
 整模型保存、检查点类型和严格恢复步骤见[导出与恢复](Export_and_reload.md)。
-循环层的端口编码、双向参数排列、h/c 状态网格、bias 合并和原生格式区别集中在
-[循环算子编码接口](../operators/quant-lstm/docs/aimet_integration.md#编码与-onnx)；
-开关筛选和 `allow_overwrite=False` 的锁定语义见
-[量化开关与阶段恢复](../operators/quant-lstm/docs/aimet_integration.md#量化开关与阶段恢复)。
+循环层的端口编码、双向参数排列、h/c 状态网格、bias 合并和原生格式区别见
+[循环算子编码接口](../operators/quant-lstm/docs/aimet_integration.md#编码与-onnx)。
+
+`save_quantizer_encodings()` 和 `export_onnx_json()` 按层的量化开关筛选编码。
+关闭量化的层保留标准浮点 ONNX 节点。启用量化的层须校准或加载有效参数后才能导出。
+`load_quantizer_encodings()` 在 `skip_if_not_found=False` 时要求每个启用层有对应编码。
+加载有效编码会启用该层量化。传入 `allow_overwrite=False` 会同时锁定参数，
+供后续校准跳过该层。
 
 恢复时沿用相同的模型结构、准备方式和配置。若保存阶段的某个循环层使用浮点，需在
 创建整数 QuantSim 后、加载编码前重新应用该层的禁用配置，或显式设置其

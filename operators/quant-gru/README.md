@@ -3,11 +3,6 @@
 QuantGRU 提供 PyTorch GRU(门控循环单元) 的量化实现，基于原生 C++、CUDA 和 PyTorch，包含浮点计算、PTQ、QAT、
 整数输入输出和 ONNX 导出。模型参数命名与单层 `torch.nn.GRU` 对齐。
 
-通过 rx-met 应用包安装的用户已经具备对应 wheel。整模型量化从
-[PyTorch 模型量化](../../docs/PyTorch_quantization.md)开始，循环层替换与统一校准见
-[循环算子接入](../../docs/QuantLSTM_integration.md)。本文的构建和独立校准流程面向
-单独使用 QuantGRU 或维护算子源码的读者。
-
 ## 支持范围
 
 - 支持浮点和量化两种模式；CUDA 包支持训练与推理，CPU 包支持校准和 PTQ 推理。
@@ -24,13 +19,11 @@ QuantGRU 提供 PyTorch GRU(门控循环单元) 的量化实现，基于原生 C
 
 ## 环境与安装
 
-以下命令均从 rx-met 的 `operators/quant-gru` 目录执行。发布环境与镜像说明见
-[rx-met Docker 文档](../../docker/README.md)。
+以下命令均从本 README 所在的 QuantGRU 目录执行。
 
 两种 Python 模块均在 Linux 上构建，需要 C++17 编译器、CMake 3.18 及以上版本、
 OpenMP，以及已安装 `pip`、`setuptools`、`wheel` 和对应 PyTorch 的 Python 环境。
-rx-met 的 wheel 构建流程使用 Python 3.10 至 3.12。CUDA 构建另需 CUDA Toolkit
-和 CUDA 版 PyTorch，两者的 CUDA 版本须兼容。
+CUDA 构建另需 CUDA Toolkit 和 CUDA 版 PyTorch，两者的 CUDA 版本须兼容。
 
 CPU 发布包支持浮点推理、MinMax/SQNR/Percentile 校准、PTQ、整数输入输出和 ONNX
 适配，不支持浮点训练或 QAT。使用 CPU 版 PyTorch 构建：
@@ -68,14 +61,13 @@ CMake 生成 `pytorch/lib/libgru_quant_shared.so` 和 `build/gru_example`，pip 
 切换后须用相同设置重新编译共享库和 Python 扩展，例如：
 
 ```bash
-RX_MET_USE_REAL_ACTIVATION=1 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUSE_REAL_ACTIVATION=ON
 cmake --build build --parallel 2
 RX_MET_USE_REAL_ACTIVATION=1 python3 -m pip install ./pytorch --no-deps --no-build-isolation
 ```
 
-CMake 也接受 `-DUSE_REAL_ACTIVATION=ON/OFF`；Python 扩展和 wheel 构建使用上述环境变量。
-显式 CMake 选项和已有构建缓存优先；环境变量仅在首次配置且未设置该选项时提供默认值。
-关闭时不向 C++ 编译器传入该宏，不能用 `-DUSE_REAL_ACTIVATION=0` 代替取消定义。
+CMake 的 `-DUSE_REAL_ACTIVATION=OFF` 与 Python 构建的 `RX_MET_USE_REAL_ACTIVATION=0`
+配套使用。环境变量仅为未设置该选项的 CMake 构建目录提供初始值。
 
 ## 最小示例
 
@@ -133,12 +125,11 @@ gru.use_quantization = True
 正在收集校准数据时同样拒绝策略变更；先结束当前校准，再调整策略。
 `validate_po2(method=..., tolerance=...)` 可在整网转换前进行无副作用预检。
 独立编码保存格式在 `model_info` 中记录策略，公共编译器编码结构保持不变。
-整模型使用 rx-met 的 `apply_power_of_2_workflow()` 统一控制普通层和原生循环层。
 位宽、粒度等配置见[配置说明](pytorch/config/README.md)。
 
-输入和循环 bias 采用带训练余量的独立网格，普通层的 INT32 乘积 scale 对齐不会
-覆盖这些网格。校准规则、数值例子和部署约束见
-[Bias 编码差异](../../docs/QuantLSTM_integration.md#bias-编码差异)。
+输入和循环 bias 分别校准。MinMax、Percentile 和 SQNR 均按各自粒度的观测范围计算
+`max(2 * max_abs_bias, 0.01) / qmax`，Po2 模式再向上取到 2 的幂。已加载的
+编码和 QAT 期间的固定编码沿用原网格。
 
 CUDA QAT 在校准后使用 `gru.train()` 和 PyTorch 训练循环。量化前向记录截断 mask，
 反向传播使用浮点梯度。候选门输入或输出发生截断时，其 reset gate 上游路径也按同一个
@@ -175,12 +166,9 @@ carrier 逐位一致；性能和任务精度应在目标模型、设备与激活
 参数的校准。更改位宽、scale 模式或校准统计后，先调用 `finalize_calibration()`，
 再读取元数据和准备整数输入；已锁定的参数需先解锁才能重新计算。
 
-公共 AIMET 编码重载根据所有标准 scale 是否为精确 2 的幂恢复 Po2/affine 执行模式，
-与 LSTM 的重载约定一致；不向编译器编码添加执行元数据。锁定前会完成尚未执行的网格
-更新（例如 affine 切换 Po2），避免冻结旧 scale 与新执行模式的混合状态；若缺少用于
-推导新网格的校准数据则报错，保持未锁定。验证见
-rx-met 的 `tests/recurrent/test_gru_storage.py`，分别验证 carrier 的输出、缓存、mask、
-梯度和单向/双向重载。
+公共 AIMET 编码重载根据所有标准 scale 是否为精确 2 的幂恢复 Po2 或 affine 执行模式。
+锁定前会完成待处理的网格更新。缺少推导新网格所需的校准数据时，锁定请求会报错，
+模块保持未锁定。
 
 ## 保存与重载
 
@@ -241,18 +229,11 @@ W/R/B 和输入输出布局，直接调用 QuantGRU 的校准、量化前向、P
 不实现门计算。CUDA 包的桥接经主机缓冲区调用原生 CUDA 算子，存在额外数据拷贝；
 CPU 包直接使用 CPU 原生算子。
 
-RX-MET 的 `create_onnx_ptq_sim` 自动接入此能力，读取相同的 `GRU_config`。
-导出保存标准 GRU，双向参数编码按方向组合，内部编码沿用原生 schema。
-当前支持范围和验证见 [ONNX PTQ 指南](../../docs/ONNX_PTQ_COMPILER.md)和
-[原生 GRU 测试](../../tests/onnx/test_native_gru.py)。
-
 `quant_gru_onnx_runtime` 扩展在注册时请求构建头文件的 `ORT_API_VERSION`，运行时
 必须提供该 API。构建时优先使用 `QUANT_GRU_ONNXRUNTIME_INCLUDE` 指定的头文件目录，
-其次使用 `$RX_MET_ONNXRUNTIME_ROOT/include`，最后使用 rx-met 仓库内的
-`docker/environment/third_party/onnxruntime/include`。rx-met 发布构建通过
-`RX_MET_ONNXRUNTIME_ROOT` 使用变体对应的头文件。独立构建时可显式指定与目标
-运行时兼容的头文件。缺少 `onnxruntime_cxx_api.h` 时仍可构建 PyTorch wheel，
-但不会包含 ONNX 输入校准所需的适配扩展。
+其次使用 `$RX_MET_ONNXRUNTIME_ROOT/include`。需要 ONNX 输入校准时，选用与目标运行时
+兼容的头文件，在上文的 pip 构建命令前设置对应环境变量。缺少
+`onnxruntime_cxx_api.h` 时，构建只生成 PyTorch 模块。
 
 ## 接口与验证
 
@@ -297,7 +278,6 @@ python3 -m pytest -q tests/test_cpu_ptq.py
 | [quant-gru-cpu-only/](quant-gru-cpu-only/README.md) | 独立的 C++ CPU 定点参考实现 |
 | `include/`、`src/` | 主 C++/CUDA 计算、校准和 LUT 实现 |
 | `pytorch/` | Python 模块、扩展 binding 与使用示例 |
-| [根目录 CHANGELOG.md](../../CHANGELOG.md) | 集成版本与迁移记录 |
 
 项目使用的 GRU 实现源自 [Haste](https://github.com/lmnt-com/haste)，并与
 [PyTorch GRU 接口](https://pytorch.org/docs/stable/generated/torch.nn.GRU.html) 集成。

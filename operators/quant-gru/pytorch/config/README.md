@@ -63,7 +63,7 @@
 | `is_unsigned` | `true` 使用无符号范围，`false` 使用有符号范围 | 两个 sigmoid 门输出取 `true`，其余算子取 `false` |
 | `quantization_granularity` | 权重、偏置的 scale 粒度 | `PER_CHANNEL` |
 
-独立调用 `load_bitwidth_config()` 时采用以下规则。接入 RX 时，节点省略的字段逐项继承类型规则和实例初值。
+`load_bitwidth_config()` 按以下规则填充算子配置。
 
 - 省略整个算子条目时，实例保留该算子的当前配置。
 - 算子条目存在时，加载器按上表补齐省略的属性。

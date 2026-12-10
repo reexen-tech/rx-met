@@ -23,8 +23,8 @@ Python 层不实现生产 LSTM 公式。CPU 构建要求 `eval()`，普通前向
 ONNX PTQ 支持 FP32 常量权重、单向/双向、layout 0/1、可选 bias 和初始 h/c。
 sequence_lens、peephole、反向单独运行、自定义激活、clip 和耦合 input_forget 会显式报错。
 部署仍导出标准 ONNX LSTM 与 encodings，运行桥接仅用于仿真；使用所构建的 CPU 或 CUDA backend。
-构建时从仓库公共环境目录读取 ORT 头文件，也可用 `QUANT_LSTM_ONNXRUNTIME_INCLUDE`
-指定头文件目录；更新后需重建 QuantLSTM wheel。
+构建所需的头文件和环境变量见
+[ONNX Runtime PTQ Bridge](../docs/installation.md#22-onnx-runtime-ptq-bridge)。
 
 正确性 E2E 包含 `tests.test_qat_independent`：从 master 参数和 standard scale/zp
 独立编码 rescale、计算完整前向轨迹与所有 Clamp mask，再通过 PyTorch autograd
@@ -36,7 +36,7 @@ sequence_lens、peephole、反向单独运行、自定义激活、clip 和耦合
 饱和输入、有无 bias，以及多次前向后反向、非连续 tensor、分段状态和非默认 stream。
 这些数值测试不能代替 Speech Commands 的训练质量门禁。
 
-AIMET/rx-met 接入方法与编码约定见 [循环算子集成接口](../docs/aimet_integration.md)。
+AIMET 接入方法与编码约定见[集成接口与编码参考](../docs/aimet_integration.md)。
 
 ### 已校准参数的 Po2 转换
 
@@ -44,7 +44,7 @@ AIMET/rx-met 接入方法与编码约定见 [循环算子集成接口](../docs/a
 `real_min` / `real_max`。校准后转换使用内存中保留的校准下界，并按最近偶数取整、
 限制 zero point 在该位宽的整数范围内；深拷贝保留这些校准信息。
 从文件加载的 encoding 不包含原始校准统计，转换时使用其当前量化网格的下界。
-这些内存诊断信息不会写入原生参数文件或 AIMET/rx-met 的公共 encodings。
+这些校准诊断信息保存在内存中。
 转换时机、参数锁及示例见[Po2 转换约定](../docs/aimet_integration.md#已校准参数的-po2-转换)。
 更新本模块时需配套重建 `_quant_lstm` extension，命令见
 [升级已有安装](../docs/installation.md#21-升级已有安装)。

@@ -439,9 +439,11 @@ LSTM 需要包含 `quant_lstm_onnx` 和 `quant_lstm_onnx_runtime` 的 QuantLSTM 
 含这些循环层的模型还要求设备与算子 wheel 匹配：CPU PTQ 使用 CPU wheel，CUDA PTQ
 使用 CUDA wheel；CUDA binding 不提供 CPU 回退。仅切换 `--device` 或 provider
 不能替代安装匹配的算子。
-桥接扩展还需使用运行时支持的 ORT API；当前 cu118 默认 LSTM 构建的头文件不匹配，
-需按 [LSTM 安装说明](../operators/quant-lstm/docs/installation.md#22-onnx-runtime-ptq-bridge)
-显式选择匹配头文件并重建。
+桥接扩展注册时请求构建头文件的 ORT API。应用包构建会使用当前变体的 ORT 头文件。
+直接运行算子 wheel 构建脚本时，可设置 `RX_MET_ONNXRUNTIME_ROOT` 选择与目标运行时
+匹配的头文件。目录结构和算子级覆盖项见
+[GRU 安装说明](../operators/quant-gru/README.md#onnx-输入校准)和
+[LSTM 安装说明](../operators/quant-lstm/docs/installation.md#22-onnx-runtime-ptq-bridge)。
 桥接节点用于仿真。导出的 ONNX 保存标准 GRU/LSTM、权重和张量名称。编译器 JSON
 包含 `is_GRU`、`is_LSTM`、门内和方向编码及原生参数编码。重载时从该 JSON
 恢复原生状态，缺少必要的门内、参数或方向编码会报错。
@@ -450,7 +452,7 @@ LSTM 需要包含 `quant_lstm_onnx` 和 `quant_lstm_onnx_runtime` 的 QuantLSTM 
 以及可选初始状态。GRU 要求常量 W/R/B、`linear_before_reset=1` 和默认 Sigmoid/Tanh，
 不支持无 bias。LSTM 要求常量 W/R、可选常量 B 和默认 Sigmoid/Tanh/Tanh，支持无 bias，
 `initial_h` / `initial_c` 可以独立省略，cell state 使用自己的量化网格。
-变长 `sequence_lens`、自定义激活及其参数、clip、反向单向、可覆盖或共享的权重均不支持；
+显式提供 `sequence_lens` 输入、自定义激活及其参数、clip、反向单向、可覆盖或共享的权重均不支持；
 LSTM 还不支持 peephole 和耦合输入遗忘门（`input_forget=1`）。这些情况在校准前报错。
 桥接使用主机缓冲区与对应设备的原生算子交换数据，CUDA 路径会产生额外设备拷贝。
 

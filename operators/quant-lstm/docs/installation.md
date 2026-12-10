@@ -34,8 +34,7 @@ CUDA Toolkit、驱动和 CUDA-enabled PyTorch 需要按照目标 GPU 和 PyTorch
 
 ## 2. 安装 PyTorch CUDA 模块
 
-Python package 支持普通环境安装和 wheel 安装。本文构建命令均从算子根目录执行
-（rx-met 中为 `operators/quant-lstm/`），
+Python package 支持普通环境安装和 wheel 安装。本文构建命令均从算子根目录执行。
 原生核心默认从 `build/` 目录链接 `libquant_lstm.a`，可通过
 `RX_MET_QUANT_LSTM_BUILD_DIR` 指定其他构建目录。
 
@@ -113,8 +112,6 @@ RX_MET_ENABLE_CUDA=0 RX_MET_QUANT_LSTM_BUILD_DIR="$PWD/build_cpu" \
 调用 `eval()` 执行校准和 PTQ。
 普通前向无需额外关闭梯度，推荐使用 `torch.no_grad()` 或 `torch.inference_mode()`
 减少推理开销。CPU 不提供训练 checkpoint、反向传播或 QAT；实际跨算子的反向传播会明确报错。
-构建 rx-met 发布包时使用 `cpu` 变体，三个
-wheel 的版本与 CPU PyTorch / ONNX Runtime 锁文件配套。
 
 ### 验证 CUDA 安装
 
@@ -146,9 +143,6 @@ extension、CUDA Runtime 和 native FP32 forward 已正确加载。该检查使�
 python -m pip uninstall quant-lstm
 ```
 
-单独使用 QuantLSTM 时可以按照本节命令构建 wheel。通过 rx-met 应用包安装时，
-应用包已提供配套 wheel。
-
 ### 2.1 升级已有安装
 
 Python 模块和 `_quant_lstm` extension 必须来自同一版本。Po2 修复增加了校准
@@ -161,7 +155,6 @@ python -m pip install ./pytorch --force-reinstall --no-deps --no-build-isolation
 ```
 
 重新生成分发 wheel 时使用上文的 `pip wheel` 命令，并在兼容环境中安装新制品。
-rx-met 中的副本由工具包发布流程构建；同步源码后也应更新配套算子 wheel 或镜像。
 升级后可从算子根目录执行接口回归，验证校准 binding、Po2 转换和编码回读。
 完整测试需要 CUDA 模块、可见 GPU 和 `onnx`：
 
@@ -171,20 +164,14 @@ rx-met 中的副本由工具包发布流程构建；同步源码后也应更新�
 
 ### 2.2 ONNX Runtime PTQ Bridge
 
-可选的 `quant_lstm_onnx_runtime` bridge 在构建时读取 rx-met 公共目录
-`docker/environment/third_party/onnxruntime/include`。独立仓库构建时，通过
-`QUANT_LSTM_ONNXRUNTIME_INCLUDE` 指向包含 `onnxruntime_cxx_api.h` 的目录后重建
-wheel。未提供头文件时不构建 bridge；普通 PyTorch 执行和标准 ONNX 导出不依赖它。
+ONNX 输入校准需要可选的 `quant_lstm_onnx_runtime` 扩展。构建时优先使用
+`QUANT_LSTM_ONNXRUNTIME_INCLUDE` 指定的头文件目录，其次使用
+`$RX_MET_ONNXRUNTIME_ROOT/include`。在上文的 pip 命令前设置相应变量，指向包含
+`onnxruntime_cxx_api.h` 的 ONNX Runtime 头文件目录。
 
-bridge 注册时请求构建头文件中的 `ORT_API_VERSION`，运行时必须支持该 API。
-仓库默认头文件为 ORT 1.23.2（API 23）。目标运行时只支持较低的 API 时，
-需要设置 `QUANT_LSTM_ONNXRUNTIME_INCLUDE` 并重建 wheel；
-`RX_MET_ONNXRUNTIME_ROOT` 不会切换本算子的头文件。rx-met 的 cu118 默认构建链
-未传入此覆盖项，使用 ORT 1.20.1（API 20）执行 ONNX LSTM PTQ 时会注册失败。
-在 cu118 builder 中重建 LSTM wheel 时，设置
-`QUANT_LSTM_ONNXRUNTIME_INCLUDE=/opt/rx-quant-env/onnxruntime/include`，
-使用已准备好的匹配头文件。rx-met 的版本锁文件和各环境变体见
-[共享环境说明](../../../docs/Shared_environment.md)。
+扩展注册时请求头文件中的 `ORT_API_VERSION`，目标运行时必须支持该 API。
+如果更换到只支持较低 API 的运行时，使用匹配的头文件重新构建 wheel。
+缺少头文件时，wheel 仍支持 PyTorch 执行和标准 ONNX 导出。
 
 ## 3. 安装 CUDA C++ package
 
@@ -264,23 +251,7 @@ tools/run_cpu_only_package_check.sh
 该脚本会配置独立构建树、运行 CTest、安装到构建树内的独立 prefix、构建外部
 `find_package()` consumer，并确认 consumer 没有链接 CUDA 动态库。
 
-## 5. 使用 Docker 构建环境
-
-独立 quant-lstm 仓库的 `docker/` 提供 CUDA、PyTorch、CMake 和测试依赖的开发镜像。
-rx-met 的 `operators/quant-lstm/` 副本不包含 `docker/` 和 `.github/`，使用 rx-met
-自身的镜像与构建流程。以下命令仅从包含 `docker/Dockerfile` 的独立仓库根目录执行：
-
-```bash
-docker build -f docker/Dockerfile -t quant-lstm:cuda .
-docker run --rm -it --gpus all \
-  -v "$PWD:/workspace" \
-  quant-lstm:cuda
-```
-
-容器进入 `/workspace`。挂载目录后，按照第 2 节执行 CMake 构建和普通环境安装。
-宿主机需要 NVIDIA Container Toolkit，且驱动需要支持镜像内 CUDA Runtime。
-
-## 6. 常见安装错误
+## 5. 常见安装错误
 
 | 错误 | 原因与处理 |
 | --- | --- |

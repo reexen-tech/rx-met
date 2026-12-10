@@ -1,13 +1,10 @@
 # QuantLSTM 集成接口与编码参考
 
 本文定义 QuantLSTM 的集成方法、配置生命周期和部署编码协议，面向算子集成与维护。
-在 rx-met 中使用整模型量化时，从[循环算子接入](../../../docs/QuantLSTM_integration.md)
-进入统一流程；独立使用的前向、校准和保存示例见[算子 README](../README.md)。
+前向、校准和保存示例见[算子 README](../README.md)。
 
-QuantLSTM 的集成逻辑在本算子目录维护，`pytorch/lstm_aimet.py` 通过 mixin 提供
-QuantGRU 同名的公共方法。安装 AIMET 时可选用其运行日志；独立 wheel 无需 AIMET，
-缺少日志模块时使用本地回退。工具包只需注册类、ONNX 类型和导出 hook，遍历模块
-后调用公共方法，不解析 LSTM 内部量化点。
+`pytorch/lstm_aimet.py` 通过 mixin 提供下列方法。安装 AIMET 时可选用其运行日志，
+其余环境使用本地日志。
 
 | 接口 | 职责 |
 | --- | --- |
@@ -29,22 +26,22 @@ QuantGRU 同名的公共方法。安装 AIMET 时可选用其运行日志；独�
 ```json
 {
   "LSTM_config": {
-    "use_quantization": true,
-    "quant_config": {
-      "schema_version": 1,
-      "operators": {
-        "cell_state": {"bitwidth": 16},
-        "weight_ih": {"bitwidth": 8, "granularity": "per_gate"}
-      }
+    "quantization_config": {
+      "use_quantization": true
+    },
+    "operator_config": {
+      "cell_state": {"bitwidth": 16},
+      "weight_ih": {"bitwidth": 8, "granularity": "per_gate"}
     }
   }
 }
 ```
 
-未提供 `LSTM_config` 时不改变模块设置。`quant_config` 采用原生 sparse override
-格式，相同配置可重复加载；改变已校准配置前必须显式 `reset_calibration()`。
-该操作同时清除锁。需要 Po2 时，在共享校准后、参数锁定和 QAT 前调用
-rx-met 的 `apply_power_of_2_workflow()`；原生配置默认值见[配置与校准](configuration.md)。
+未提供 `LSTM_config` 时不改变模块设置。`quantization_config` 设置量化开关和缩放策略，
+`operator_config` 覆盖指定量化点。相同配置可重复加载。改变已校准配置前调用
+`reset_calibration()`，
+该操作同时清除锁。需要 Po2 时通过 `enable_po2()` 配置策略，见
+[已校准参数的 Po2 转换](#已校准参数的-po2-转换)。
 QAT 沿用已校准参数，不应在每个训练迭代重新进入校准上下文。
 
 以下片段接续已加载浮点权重的 `module`；`restored` 是相同结构、设备和 FP32 dtype
@@ -66,24 +63,9 @@ restored.set_quant_params_locked(True)
 `use_quantization=False` 控制普通前向使用浮点计算。进入 `calibration_context()`
 仍可收集参数，因此“已经校准”和“启用量化”是两个独立状态。
 
-rx-met 的 `save_quantizer_encodings()` 和 `export_onnx_json()` 按量化开关处理：
-
-| 当前模块状态 | 阶段保存 / 部署 encoding | ONNX |
-| --- | --- | --- |
-| 已关闭量化，无论是否校准 | 不写入该层的 activation / parameter encoding | 保留标准浮点 LSTM 节点 |
-| 已启用量化且完成校准 | 写入公共 encoding | 保留标准 LSTM 节点，与 encoding 配套使用 |
-| 已启用量化但未校准 | 尚无可保存参数，部署导出报错 | 校准或加载有效参数后再导出 |
-
-恢复阶段文件时，先创建相同结构、应用相同阶段配置并加载配套权重，再调用
-`load_quantizer_encodings()`。关闭量化且文件中没有该层 encoding 时保持浮点状态；
-`skip_if_not_found=False` 仍会拒绝已启用层缺少 encoding 的情况。
-显式加载文件中已有的有效 encoding 会启用该层量化；传入 `allow_overwrite=False`
-还会锁定加载的参数，使后续共享校准跳过该层。
-
-上述开关策略由 rx-met 公共流程负责。直接调用算子的
-`export_quant_params_to_aimet_format()` 仍可导出已校准但关闭量化的模块；
-`load_quant_params_from_aimet_format()` 只恢复参数，不改变 `use_quantization`。
-算子自身的原生参数接口也保留这种显式导入导出能力。
+`export_quant_params_to_aimet_format()` 可从已校准的模块导出编码，量化开关可以
+处于任意状态。用 `load_quant_params_from_aimet_format()` 恢复网格后，设置
+`use_quantization=True` 启用量化前向。原生参数接口也支持独立导入导出网格。
 
 ## 已校准参数的 Po2 转换
 
@@ -97,11 +79,11 @@ rx-met 的 `save_quantizer_encodings()` 和 `export_onnx_json()` 按量化开关
 方法均保留对应来源，深拷贝和 pickle 也保留。导入的 Po2 参数文件仅包含最终网格，
 缺少原始来源时更改策略会明确要求重新校准；同策略调用仍是幂等操作。
 
-`set_quant_params_locked(True)` 后只能重复应用原策略；模式或策略变化会在修改
-前失败。`validate_po2()` 提供无副作用预检，供 rx-met 在统一修改所有层前检查。
+`set_quant_params_locked(True)` 后只能重复应用原策略。可调用
+`validate_po2()` 预检请求，该调用不修改模块状态。
+正在收集校准数据时也只能重复应用当前策略。变更策略前须结束当前收集。
 `method` 支持 `"cover_range"` 和 `"round"`，`tolerance` 为有限非负数，设为 `0`
-关闭近幂次容差分支。整模型使用 `apply_power_of_2_workflow()` 统一传入这两个参数；
-取值公式见[量化执行规格](quantized-execution-spec.md#62-pot2)。
+关闭近幂次容差分支。取值公式见[量化执行规格](quantized-execution-spec.md#62-pot2)。
 
 转换得到新 scale 后，对称量化保持 `zero_point=0`；非对称量化重新计算：
 
@@ -125,20 +107,17 @@ zero point 为 `-103`。默认 Po2 转换后 scale 为 `0.0625`、zero point 为
 
 ## 编码与 ONNX
 
-部署编码与 QuantGRU / rx-met `export_onnx_json()` 使用相同的记录结构：
+部署编码使用以下记录结构。
 
-- 直接向空字典导出时，算子沿用 QuantGRU 的 `schema_version: 3`、
-  `activation_encodings` 和 `param_encodings`。rx-met 的 `export_onnx_json()`
-  最终输出公共编译器格式 `schema_version: 4` 的 `.json`，合并原生编码时保留该版本。
-  rx-met 导出器中的 `version: "1.0.0"` 来自 AIMET；算子不新增或改写该字段，
-  不新增 LSTM 专有顶层区段。
+- 向空字典导出时，算子写入 `schema_version: 3`、`activation_encodings` 和
+  `param_encodings`。合并到已有字典时保留原有的 `schema_version` 和 `version` 字段。
 - 每条编码包含 `dtype`、整数 `bitwidth`、字符串 `is_symmetric`（`"True"` / `"False"`）、
   `enc_type`、`scale`、`n`、`zero_point`、`real_min`、`real_max`；不输出原生 `symmetric` 字段。
   `n = round(-log2(scale))` 与 scale 保持相同标量或数组形状；加载时校验已提供的 n。
 - `real_min = (qmin-zero_point)*scale`、`real_max = (qmax-zero_point)*scale`，
-  signed 使用完整 INT8 `[-128,127]` / INT16 `[-32768,32767]`，与 GRU 一致；
+  signed 使用完整 INT8 `[-128,127]` / INT16 `[-32768,32767]`。
   signed symmetric 校准仍按 `max_abs/qmax` 计算 scale，不减少负端可表示值。
-- `activation_encodings[模块路径]` 标记 `is_LSTM`。与 GRU 一致，`input` 和 `output`
+- `activation_encodings[模块路径]` 标记 `is_LSTM`。`input` 和 `output`
   各为仅包含端口 `"0"` 的编码字典，分别取正向 `input`、`output` 的 `PER_TENSOR` 标量编码；
   它们不枚举 ONNX 或模块的全部输入输出端口。
   加载器仍接受旧版单元素编码列表。
@@ -152,8 +131,8 @@ zero point 为 `-103`。默认 Po2 转换后 scale 为 `0.0625`、zero point 为
   W/R 的四个数值字段长度为 `directions * 4 * hidden_size`，B 为
   `directions * 8 * hidden_size`；方向内 B 的顺序为 bias_ih、bias_hh。
   原生 per-gate 文档已按通道展开，导出时直接重排，per-tensor 标量才需要展开。
-- ONNX 的 B 合并 bias_ih/bias_hh，要求两者 dtype、symmetric 一致。与 GRU 相同，
-  阶段保存和 ONNX 导出使用相同布局，`for_onnx=False` 也适用这一约束。需要保存
+- ONNX 的 B 合并 bias_ih/bias_hh，要求两者 dtype、symmetric 一致。
+  阶段保存使用相同布局，`for_onnx=False` 也适用这一约束。需要保存
   不同 bias 位宽时，使用算子独立的原生 `export_quant_params()` 接口。
   `bias=False` 时 ONNX 省略可选 B 输入，`param_encodings` 不写 bias；真实存在且全零的
   bias 仍需要编码。
@@ -197,11 +176,10 @@ bias，将 ONNX 的 IOFC 顺序还原为 IFGO，结合 `internal_ops` / `interna
 
 算子自身的 `export_quant_params()` / `load_quant_params()` 是独立的原生检查点接口，
 用于保留模型信息、执行配置和原始分组。其 `schema_version: 1`、boolean `symmetric`
-及 `execution_metadata` 等字段仅属于原生格式，不写入 rx-met 的部署 encodings。
-编译器应使用 `export_onnx_json()` 生成的 ONNX 和公共 encodings 配对文件。
+及 `execution_metadata` 等字段属于原生格式。
 
 标准 ONNX 图表达浮点计算，整数部署需要消费配套编码，并支持 LSTM 的量化点和
-各方向的状态网格。与 GRU 对齐的是编码结构，不是两个算子的内部计算语义。
+各方向的状态网格。
 编码文件不包含模型主权重，必须与同次保存的权重配套恢复。
 
 ## 验证
@@ -211,8 +189,4 @@ bias，将 ONNX 的 IOFC 顺序还原为 IFGO，结合 `internal_ops` / `interna
 h/c 网格、公共编码直接回读、非法记录拒绝及共享 ONNX initializer。Po2 回归包含
 8/16 位有符号/无符号、三种校准方法、双向与深拷贝、文件加载后的舍入及 zero point
 限幅；保留 signed symmetric 校准跨度和完整负端范围的回归。
-该测试也已加入 `tools/run_end_to_end_test.sh`。rx-met 中的
-`tests/recurrent/test_state.py` 另行覆盖 GRU/LSTM 关闭量化、混合启用状态、阶段
-恢复、严格加载、ONNX 配套编码及 GRU 非对称 Po2 对照。
-导出回归比较 GRU/LSTM 的公共顶层字段，检查各层级没有原生元数据、参数数组与
-ONNX W/R/B 尺寸一致，并从公共编码直接验证恢复后的输出。
+该测试也已加入 `tools/run_end_to_end_test.sh`。
