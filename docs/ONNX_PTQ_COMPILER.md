@@ -5,7 +5,8 @@
 可直接按下文量化，标准 KWS 模型也可使用[内置 MFCC 前处理](#复用-kws-onnx)。
 
 Po2 是按目标后端要求选用的可选转换，PTQ 本身不要求 scale 必须为 2 的幂。
-标准流程在校准后先对齐普通层 bias，再评估 PTQ；执行 Po2 后重新对齐 bias，再评估。
+PTQ 按配置校准启用的 bias。需要累加器 bias 网格的后端可以在校准后执行对齐。
+当 Po2 转换改变输入和权重的 scale 时，已有的累加器 bias 需要重新对齐。
 示例保留独立的 Po2 演示块，可整块注释后继续导出和恢复；`run_onnx_ptq()` 默认执行 Po2，
 传入 `enable_po2=False` 使用 affine PTQ。示例日志将 Po2 标为“可选”阶段。
 导出和恢复接口支持一般 affine 编码，不强制要求 Po2；Po2 工作流仍验证转换是否满足幂次约束。
@@ -20,8 +21,8 @@ Po2 是按目标后端要求选用的可选转换，PTQ 本身不要求 scale �
 - **数据清单**：ONNX 示例自动准备 KWS 数据时在 `manifest.json` 记录抽样和前处理信息，
   并将验证文件名与标签配对。使用自备数据校准时不要求提供该文件。
 - **Po2 scale**：通过 `cover_range` 规则选择并实际写入量化器的 `1/2^n` scale。
-- **Bias scale**：标准流程中普通 Conv/ConvTranspose、Gemm 和带 bias 的 MatMul 使用
-  `Sb = Sx * Sw`，默认采用 INT32 位宽；bias 对齐不要求 scale 为 Po2。
+- **Bias scale**：普通 Conv/ConvTranspose、Gemm 和带 bias 的 MatMul 执行累加器对齐时使用
+  `Sb = Sx * Sw`，默认采用 INT32 位宽，支持 affine 和 Po2 scale。
 - **编译器覆盖率**：所有已启用的量化器都映射到编译器 encodings 的节点输入、
   节点输出或参数条目，每个 encoding 键都对应模型图中的对象。
 
@@ -161,9 +162,8 @@ ONNX 输出顺序包含 NumPy 数组。回调应只读使用这些数组，自�
 会传给调用方。CPU/CUDA 验证工具通过该接口保存自己的阶段输出，使用方式见
 [制品对照说明](../scripts/README.md#cpu-与-gpu-制品对照)。
 库函数未指定 `validation_dir` 时使用校准数据评估；它不会自动查找同级 `val/`。
-`run_onnx_ptq(..., enable_po2=False)` 保留校准后的 bias 对齐，导出一般 affine 编码并正常恢复。
-兼容参数 `align_bias_scale` 保留，但标准端到端流程要求它为 `True`；传入 `False` 会在读取
-模型前抛出 `ValueError`。底层导出与恢复接口继续支持合法的 affine 网格。
+`run_onnx_ptq()` 先按自身配置校准启用的 bias，再默认执行累加器对齐。目标后端采用独立的
+bias 网格时，传入 `align_bias_scale=False`。另传 `enable_po2=False` 可直接导出校准得到的 affine 编码。
 PyTorch 同名导出入口及其元组返回值见[导出与重载](Export_and_reload.md)。
 
 需要数值回归时，可使用 `verify_onnx_ptq_artifacts()` 比较重载输出与给定参考，或使用
@@ -310,22 +310,23 @@ python3 scripts/verify_compiler_artifacts.py \
 
 ## 默认配置与校准行为
 
-ONNX 和 KWS 示例省略配置选项时，共用下列配置文件。
+ONNX 和 KWS 示例默认使用同一份基础配置和节点例外配置。
 
 - [基础量化配置](../examples/config/base_config.json)。
-- [节点例外配置](../examples/config/node_override_config.json)。普通与原生节点均通过 `layer_name_config` 按名称覆盖。整类 GRU/LSTM 的 `GRU_config`、`LSTM_config` 在基础配置中设置。规则零命中时会提示。
+- [节点例外配置](../examples/config/node_override_config.json)用来演示可选的覆盖步骤。可通过 `--node-override-config` 指定其他 JSON2。`layer_name_config` 按名称覆盖普通与原生节点，整类 GRU/LSTM 的设置写在基础配置的 `GRU_config`、`LSTM_config`。规则零命中时会提示。
 
 调用库函数 `create_onnx_ptq_sim()` 或 `run_onnx_ptq()` 时，省略 `base_config_file` 或传
-`None` 都使用 RX 内置基础规则，指定文件路径时读取对应 JSON1。用可选的
-`node_override_config_file` 传入节点例外。仿真模型创建后再校准、对齐 bias，并按需执行 Po2。 [配置参考](Quant_config.md)
+`None` 都使用 RX 内置基础规则，指定文件路径时读取对应 JSON1。逐步编写 PTQ 时，创建
+QuantSim 后按需调用 `apply_node_override_config(sim, ...)`，再用 `sim.compute_encodings(feeds)` 校准。
+两个库入口也可通过 `node_override_config_file` 接收节点例外。 [配置参考](Quant_config.md)
 
 示例的默认规则：
 
 - 在 `compute_encodings` 前设置 `percentile=99.99`。Torch 和 ONNX 共用 `aimet_common.percentile` 的 2048 桶动态直方图、样本计数和百分位取点；后续批次超出范围时扩容并合并历史统计。设为 100 时保留完整观测范围。
-- 激活和权重使用对称量化。校准后调用 `align_onnx_bias_scale()`，将已启用的普通层 bias 按 `Sb = Sx * Sw` 对齐，标准示例使用 INT32，然后评估 PTQ。Percentile 的 bias 统计不决定最终乘积 scale；旧统计路径暂时关闭的 bias 也在该步骤恢复对齐，显式禁用的 bias 保持禁用。
+- 激活和权重使用对称量化。启用的 bias 参与校准。示例在校准后调用 `align_onnx_bias_scale()`，用 `Sb = Sx * Sw` 演示 INT32 累加器编码。目标后端使用独立 bias 网格时，可省略源码中标记为可选的对齐和重算调用。
 - 默认整数类型固定为 INT；可通过 JSON2 `*_signed=false` 选择 UINT。整数符号与 `*_symmetric` 独立，UINT 对称模式将负值截为零，不自动退回 INT。
 - 启用 Power-of-2 时，使用与 `src/aimet_torch/power_of_2_quantization.py` 相同的 `cover_range`（容差 2%）。
-- 标准流程调用 `apply_power_of_2_workflow(..., align_bias_scale=False)`，再独立调用 `align_onnx_bias_scale()`，按转换后的输入和权重 scale 更新 bias 后评估。底层 Po2 接口仍兼容原来的 `align_bias_scale=True` 合并调用方式。
+- 示例独立调用 Po2 和 bias 对齐。启用对齐时，用转换后的输入和权重 scale 重算 bias，再评估。Po2 接口也支持 `align_bias_scale=True` 的合并调用。
 - 权重默认 per-channel；Gemm 保持 per-channel；无 Conv+Relu supergroup
 
 JSON2 的激活位宽和启停独立控制。例如 JSON1 关闭了某普通算子的独立输出量化点，

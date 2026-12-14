@@ -2,9 +2,9 @@
 
 将 PTQ 接入自己的项目时，可参照下方示例从 aimet_onnx.rx_ptq 导入各阶段接口。
 用模型自己的前处理准备校准样本。每份 feed 是按 ONNX 输入名组织的 NumPy 数组字典，
-包含一次前向所需的全部输入。用首份 feed 创建 QuantSim，应用混合精度配置后将
-校准 feeds 交给 sim.compute_encodings。校准后对齐 bias，比较浮点和量化输出。
-示例还演示了后端要求 Power-of-2 时如何转换 scale、重新对齐 bias。
+包含一次前向所需的全部输入。用首份 feed 创建 QuantSim，按需应用节点级量化覆盖，再将
+校准 feeds 交给 sim.compute_encodings，为启用的量化器生成编码并比较浮点和量化输出。
+示例展示了按目标后端选用的累加器 bias 对齐和 Power-of-2 转换。
 export_onnx_json 导出产物，load_onnx_ptq_artifacts 加载后可继续推理和评估任务精度。
 已有 ONNX 和校准目录的项目也可直接调用 aimet_onnx.rx_ptq.run_onnx_ptq。
 
@@ -48,7 +48,6 @@ from aimet_onnx.rx_ptq import (
     apply_node_override_config,
     apply_power_of_2_workflow,
     create_onnx_ptq_sim,
-    disable_onnx_bias_quantizers,
     evaluate_onnx_dataset,
     export_onnx_json,
     force_model_io_quantizers,
@@ -189,7 +188,7 @@ def parse_args(argv=None):
     parser.add_argument("--base-config", "--config-file", type=Path,
                         default=BASE_CONFIG_FILE, help="基础配置 JSON1")
     parser.add_argument("--node-override-config", "--quant-config", dest="node_overrides", type=Path,
-                        default=NODE_OVERRIDE_CONFIG_FILE, help="节点覆盖配置 JSON2")
+                        default=NODE_OVERRIDE_CONFIG_FILE, help="节点级量化覆盖 JSON2，默认使用随附示例")
     parser.add_argument("--calib-limit", type=int, default=CALIB_LIMIT)
     parser.add_argument("--validation-limit", type=int)
     args = parser.parse_args(argv)
@@ -296,6 +295,9 @@ def main(argv=None) -> None:
 
 def _run_onnx_ptq(run, args) -> None:
     """依次完成浮点对照、PTQ、Po2、模型导出和重载评估。"""
+    # 只使用 JSON1 时，可随节点覆盖步骤一起省略此检查。
+    if not args.node_overrides.is_file():
+        raise FileNotFoundError(f"节点覆盖配置不存在: {args.node_overrides}")
     model_path = resolve_model_path(args)
     calib_dir = args.calib_dir
     prefix = args.prefix or f"{model_path.stem}_ptq"
@@ -314,7 +316,7 @@ def _run_onnx_ptq(run, args) -> None:
     print(
         f"scheme:     {QUANT_SCHEME}={PERCENTILE_VALUE}  "
         f"W={PARAM_TYPE} A={ACTIVATION_TYPE}  "
-        f"po2={PO2_METHOD}  bias={BIAS_BITWIDTH}"
+        f"po2={PO2_METHOD}"
     )
 
     # ------------------------------------------------------------------
@@ -367,8 +369,6 @@ def _run_onnx_ptq(run, args) -> None:
     # ------------------------------------------------------------------
     with stage("步骤 3: 创建 sim", timings):
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        if not args.node_overrides.is_file():
-            raise FileNotFoundError(f"节点覆盖配置不存在: {args.node_overrides}")
         # 首份样本提供建图输入，JSON1 定义仿真量化器的基础设置。
         sim = create_onnx_ptq_sim(
             original_model,
@@ -382,31 +382,29 @@ def _run_onnx_ptq(run, args) -> None:
             work_dir=run.work / "aimet",
         )
         require_active_cuda_session(sim.session, args.device)
-        # 校准前应用 JSON2，随后补齐默认的 I/O 量化点，保留显式禁用的端口。
+
+    # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时可省略此步骤。
+    with stage("节点级量化覆盖（可选）", timings):
         apply_node_override_config(sim, args.node_overrides, verbose=True)
-        force_model_io_quantizers(sim, original_model)
-        # 部分普通层 bias 延后到校准后对齐，共享百分位分析器继续按配置采集。
-        disabled_biases = disable_onnx_bias_quantizers(
-            sim, preserve_shared_percentile=True)
-        print(f"quantizer 数量: {len(sim.qc_quantize_op_dict)}")
-        print(
-            f"延后至校准后对齐的 bias quantizer: {len(disabled_biases)}"
-        )
+    force_model_io_quantizers(sim, original_model)
+    print(f"quantizer 数量: {len(sim.qc_quantize_op_dict)}")
 
     # ------------------------------------------------------------------
     # 步骤 4: 校准 (PTQ)
     # ------------------------------------------------------------------
     with stage("步骤 4: 校准 (PTQ)", timings):
-        # 用校准样本的前向计算收集统计，为后续量化推理生成编码。
+        # 为已启用的输入、输出和参数量化器采集统计并生成编码。
         sim.compute_encodings(feeds)
-        # 普通层 bias 按 Sx * Sw 对齐到乘加累加器的尺度，供下一步评估使用。
-        bias_report = align_onnx_bias_scale(sim, bias_bitwidth=BIAS_BITWIDTH)
-        _, ptq_evaluation = evaluate_onnx_dataset(
-            sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
-        )
-        ptq_report = ptq_evaluation["comparison"]
-        print_compare_report("PTQ vs FP32", ptq_report)
-        print_accuracy_report("PTQ 验证", ptq_evaluation)
+    bias_reports = {}
+    # 目标后端需要累加器 bias 网格时执行。使用独立 bias 网格时，省略此步骤和 Po2 后的重算。
+    with stage("累加器 bias 对齐（可选）", timings):
+        bias_reports["ptq"] = align_onnx_bias_scale(sim, bias_bitwidth=BIAS_BITWIDTH)
+    _, ptq_evaluation = evaluate_onnx_dataset(
+        sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
+    )
+    ptq_report = ptq_evaluation["comparison"]
+    print_compare_report("PTQ vs FP32", ptq_report)
+    print_accuracy_report("PTQ 验证", ptq_evaluation)
 
     po2_report = None
     po2_metadata = {}
@@ -425,8 +423,8 @@ def _run_onnx_ptq(run, args) -> None:
             align_bias_scale=False,
             verbose=True,
         )
-        # Po2 改变了输入和权重的步长，用转换后的尺度和指定的位宽重新生成 bias 编码。
-        po2_bias_report = align_onnx_bias_scale(sim, bias_bitwidth=BIAS_BITWIDTH)
+        # 可选。选用了累加器对齐时，用转换后的输入和权重 scale 重算 bias。
+        bias_reports["po2"] = align_onnx_bias_scale(sim, bias_bitwidth=BIAS_BITWIDTH)
         _, po2_evaluation = evaluate_onnx_dataset(
             sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
         )
@@ -438,7 +436,7 @@ def _run_onnx_ptq(run, args) -> None:
             "po2_method": PO2_METHOD,
             "po2_tolerance": PO2_TOLERANCE,
             "po2_vs_fp32": po2_eval,
-            "po2_bias_align": po2_bias_report,
+            "po2_bias_align": bias_reports.get("po2"),
             "po2_changes": po2_report["po2_changes"],
             "all_power_of_2": po2_report["all_power_of_2"],
         }
@@ -490,10 +488,10 @@ def _run_onnx_ptq(run, args) -> None:
             "evaluation": evaluations,
             "quant_scheme": QUANT_SCHEME,
             "percentile_value": PERCENTILE_VALUE,
-            "align_bias_scale": True,
+            "align_bias_scale": bool(bias_reports),
             "bias_bitwidth": BIAS_BITWIDTH,
             "ptq_vs_fp32": ptq_report,
-            "bias_align": bias_report,
+            "bias_align": bias_reports.get("ptq"),
             **po2_metadata,
             "onnx": str(artifacts["onnx"]),
             "compiler_encodings": str(artifacts["encodings"]),

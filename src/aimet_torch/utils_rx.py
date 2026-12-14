@@ -367,6 +367,7 @@ def apply_power_of_2_workflow(sim_model, method: str = "cover_range", tolerance:
         raise ValueError("tolerance must be finite and nonnegative")
     if align_bias_scale:
         validate_bias_bitwidth(bias_bitwidth)
+        _bias_alignment_candidates(sim_model)
     generic_targets = list(named_generic_quantizers(sim_model))
     for name, quantizer in generic_targets:
         if not quantizer.is_initialized():
@@ -1211,6 +1212,41 @@ def check_bn_params_status(model, verbose: bool = True) -> Dict[str, Any]:
     }
 
 
+def _bias_alignment_candidates(model):
+    import torch.nn as nn
+    from aimet_torch.v2.nn import QuantizationMixin
+    from aimet_torch.v2.quantization.affine.quantizer import AffineQuantizerBase
+    from aimet_common.power_of_2 import bias_alignment_issues, raise_bias_alignment_errors
+
+    stats = {'total_conv': 0, 'modified_conv': 0, 'skipped': [], 'scale_changes': []}
+    conv_types = (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.ConvTranspose1d,
+                  nn.ConvTranspose2d, nn.ConvTranspose3d, nn.Linear)
+    candidates, errors = [], []
+    for name, module in model.named_modules():
+        if not isinstance(module, conv_types):
+            continue
+        stats['total_conv'] += 1
+        if module.bias is None or not isinstance(module, QuantizationMixin):
+            stats['skipped'].append((name, 'no bias or not quantized'))
+            continue
+        bias_q = module.param_quantizers['bias']
+        if not isinstance(bias_q, AffineQuantizerBase) or not getattr(bias_q, 'enabled', True):
+            stats['skipped'].append((name, 'bias quantization disabled or not integer'))
+            continue
+        weight_q = module.param_quantizers['weight']
+        input_q = module.input_quantizers[0] if module.input_quantizers else None
+        issues = bias_alignment_issues(
+            (('input', input_q), ('weight', weight_q), ('bias', bias_q)),
+            lambda quantizer: isinstance(quantizer, AffineQuantizerBase),
+        )
+        if issues:
+            errors.append(f"{name or '<root>'}: {', '.join(issues)}")
+            continue
+        candidates.append((name, module, input_q, weight_q, bias_q))
+    raise_bias_alignment_errors(errors)
+    return candidates, stats
+
+
 def _align_conv_bias_scale(model, verbose: bool = True, bias_bitwidth: int = 32) -> Dict[str, Any]:
     """Align Conv/Linear bias to the accumulator grid, rejecting unrepresentable values.
 
@@ -1219,29 +1255,13 @@ def _align_conv_bias_scale(model, verbose: bool = True, bias_bitwidth: int = 32)
     """
     import copy
     import torch
-    import torch.nn as nn
-    from aimet_torch.v2.nn import QuantizationMixin
     from aimet_common.power_of_2 import validate_bias_bitwidth, validate_bias_values
 
     validate_bias_bitwidth(bias_bitwidth)
-    stats = {'total_conv': 0, 'modified_conv': 0, 'skipped': [], 'scale_changes': []}
-    conv_types = (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.ConvTranspose1d,
-                  nn.ConvTranspose2d, nn.ConvTranspose3d, nn.Linear)
-    pending = []
-    for name, module in model.named_modules():
-        if not isinstance(module, conv_types):
-            continue
-        stats['total_conv'] += 1
-        if module.bias is None or not isinstance(module, QuantizationMixin):
-            stats['skipped'].append((name, 'no bias or not quantized'))
-            continue
-        weight_q = module.param_quantizers['weight']
-        bias_q = module.param_quantizers['bias']
-        input_q = module.input_quantizers[0] if module.input_quantizers else None
-        if any(q is None or not q.is_initialized() for q in (weight_q, bias_q, input_q)):
-            stats['skipped'].append((name, 'input/weight/bias quantizer not initialized'))
-            continue
+    candidates, stats = _bias_alignment_candidates(model)
 
+    pending = []
+    for name, module, input_q, weight_q, bias_q in candidates:
         sx = input_q.get_scale().detach()
         sw = weight_q.get_scale().detach()
         if sx.numel() != 1 or sw.numel() not in (1, module.bias.numel()):

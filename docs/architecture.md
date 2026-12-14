@@ -71,13 +71,15 @@ flowchart LR
     FP[浮点 PyTorch 模型] --> Prepare[prepare_model]
     Prepare --> Sim[QuantizationSimModel]
     Base[QuantSim 基础配置] --> Sim
-    Sim --> Mixed[应用节点覆盖配置]
+    Sim -->|可选| Mixed[节点级量化覆盖]
     Mixed --> Calibrate[compute_encodings 校准]
-    Calibrate --> Bias[INT32 bias 对齐]
+    Sim --> Calibrate
+    Calibrate -->|按需| Bias[INT32 bias 对齐]
     Bias --> PTQEval[PTQ 评估]
+    Calibrate --> PTQEval
     PTQEval -->|可选| Po2[Power-of-2 转换]
     PTQEval -->|保留 affine 网格| Ready[选定量化网格]
-    Po2 --> ReAlign[bias 重新对齐并评估]
+    Po2 --> ReAlign[按需重新对齐 bias，再评估]
     ReAlign --> Ready
     Ready -->|仅 PTQ| Quantized[量化模型]
     Ready -->|CUDA QAT| QAT[冻结量化参数并微调]
@@ -91,10 +93,10 @@ flowchart LR
 流程接口遵循以下约束：
 
 1. `prepare_model` 在 QuantSim 创建前完成模型图规范化。
-2. 基础配置在创建 QuantSim 时加载，节点覆盖配置在校准前应用。
+2. 基础配置在创建 QuantSim 时加载，需要节点覆盖时在校准前应用。
 3. `compute_encodings` 使用代表性数据收集激活范围，参数编码从模型权重和偏置计算。
-4. 校准后独立调用 `align_bias_scale()`，将普通 Conv/Linear bias 按 INT32、`Sb = Sx * Sw` 对齐，再评估 PTQ。
-5. Power-of-2 按目标后端要求选用。标准流程传入 `align_bias_scale=False` 转换 scale，随后独立重新对齐 bias 再评估；省略该块时沿用已对齐的 affine PTQ 网格。
+4. 目标后端需要累加器编码时，校准后调用 `align_bias_scale()`，将普通 Conv/Linear bias 按 INT32、`Sb = Sx * Sw` 对齐，再评估 PTQ。
+5. Power-of-2 按目标后端要求选用。转换后按需重新对齐 bias，再评估。省略转换时沿用 affine PTQ 网格。
 6. KWS 的 QAT 阶段冻结最终选定的量化参数和 BatchNorm 状态；只做 PTQ 时直接导出。
 7. KWS 在导出前将 QuantSim 模型切换到 CPU 和 eval 模式，导出器以 CPU 上的浮点模型生成 ONNX 图。
 8. 重载流程使用相同的模型准备参数、配置文件、默认位宽和量化方案。
@@ -133,12 +135,14 @@ flowchart LR
     Data[NPY / NPZ 校准样本] --> Inputs
     Inputs --> Sim[创建 ONNX QuantSim]
     BaseConfig[QuantSim 基础配置] --> Sim
-    Sim --> MixedConfig[应用节点覆盖配置]
+    Sim -->|可选| MixedConfig[节点级量化覆盖]
     MixedConfig --> Calibration[校准]
-    Calibration --> Bias[INT32 bias 对齐]
+    Sim --> Calibration
+    Calibration -->|按需| Bias[INT32 bias 对齐]
     Bias --> PTQEval[PTQ 评估]
+    Calibration --> PTQEval
     PTQEval -->|可选| Po2[Power-of-2 转换]
-    Po2 --> ReAlign[bias 重新对齐并评估]
+    Po2 --> ReAlign[按需重新对齐 bias，再评估]
     PTQEval -->|保留 affine 网格| Final[最终量化状态]
     ReAlign --> Final
     Final --> Clean[Clean ONNX]
@@ -148,10 +152,9 @@ flowchart LR
     Restore --> Meta[评估报告]
 ```
 
-`run_onnx_ptq()` 提供端到端接口，始终独立对齐普通 bias。兼容参数 `align_bias_scale=False`
-会在读取输入前抛出 `ValueError`；需要 affine PTQ 时使用 `enable_po2=False`。
-低层 Po2 接口仍兼容合并 bias 对齐，标准流程不依赖它。metadata 只记录实际执行的评估阶段，
-恢复验证比较导出前最终量化状态的输出。
+`run_onnx_ptq()` 提供端到端接口，先校准启用的 bias，默认随后执行累加器对齐。目标后端采用独立
+bias 网格时传入 `align_bias_scale=False`，需要 affine PTQ 时传入 `enable_po2=False`。
+metadata 只记录实际执行的评估阶段，恢复验证比较导出前最终量化状态的输出。
 
 `CompilerEncodingConverter` 把已启用量化器映射到
 节点输入、节点输出或参数条目，并输出 `schema_version: 4`，统一使用

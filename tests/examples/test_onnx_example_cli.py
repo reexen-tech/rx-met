@@ -35,7 +35,7 @@ class OnnxExampleCliTest(unittest.TestCase):
             np.save(calibration / f'{index}.npy', fixture.feed['x'] + offset)
             np.save(validation / f'{index}.npy', fixture.feed['x'] + offset * .75)
         mixed = fixture.path / 'mixed.json'
-        mixed.write_text('{}')
+        mixed.write_text(json.dumps({'layer_name_config': {'fc': {'output_bitwidth': 16}}}))
         output = fixture.path / 'output'
         exported_artifacts = {}
         expected = []
@@ -56,6 +56,11 @@ class OnnxExampleCliTest(unittest.TestCase):
         metadata_path, = output.glob('*/exports/gemm.meta.json')
         metadata = json.loads(metadata_path.read_text())
         self.assertEqual(metadata['evaluation']['reloaded']['feed_count'], 2)
+        self.assertTrue(metadata['align_bias_scale'])
+        self.assertEqual(metadata['bias_align']['modified'], 1)
+        payload = json.loads((metadata_path.parent / 'gemm.json').read_text())
+        self.assertEqual(payload['activation_encodings']['fc']['output']['0']['bitwidth'], 16)
+        self.assertEqual(payload['param_encodings']['b']['bitwidth'], 32)
         report = pipeline.verify_onnx_ptq_artifacts(exported_artifacts, feeds[0], expected[0],
             base_config_file=fixture.config, quant_scheme=example.QUANT_SCHEME,
             percentile_value=example.PERCENTILE_VALUE, validation_feeds=feeds,
@@ -154,6 +159,7 @@ class OnnxExampleCliTest(unittest.TestCase):
         self.assertEqual(args.calib_dir, Path("/shared/calib"))
         self.assertEqual(args.device, "cpu")
         self.assertEqual(args.prefix, "kws_ptq")
+        self.assertEqual(args.node_overrides, example.NODE_OVERRIDE_CONFIG_FILE)
         self.assertEqual(args.calib_limit, 2)
         self.assertEqual(args.validation_limit, 3)
 

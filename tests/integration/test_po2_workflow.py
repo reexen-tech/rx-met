@@ -612,6 +612,37 @@ class BiasedLayer(nn.Module):
         return self.layer(x)
 
 
+class BiasAlignmentDiagnosticsTest(unittest.TestCase):
+    def test_reports_missing_and_uncalibrated_grids_before_replacing_biases(self):
+        x = torch.tensor([[.1, -.1, .5, -1.]])
+        model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4), nn.Linear(4, 2)).eval()
+        sim = QuantizationSimModel(prepare_model(model), x, quant_scheme='tf',
+                                    config_file=str(BASE_CONFIG))
+        first, second, third = (sim.model.get_submodule(str(index)) for index in range(3))
+        uncalibrated = copy.deepcopy(third.param_quantizers['weight'])
+        with torch.no_grad(), compute_encodings(sim.model):
+            sim.model(x)
+        second.input_quantizers[0] = None
+        third.param_quantizers['weight'] = uncalibrated
+        bias = first.param_quantizers['bias']
+        weight = first.param_quantizers['weight']
+        weight_scale = weight.get_scale().detach().clone()
+
+        calls = (
+            lambda: align_bias_scale(sim.model, verbose=False),
+            lambda: apply_power_of_2_workflow(sim.model, align_bias_scale=True, verbose=False),
+        )
+        for call in calls:
+            with self.assertRaises(ValueError) as raised:
+                call()
+            self.assertIn('1: input quantization is disabled or unavailable', str(raised.exception))
+            self.assertIn('2: weight quantizer is enabled but not calibrated', str(raised.exception))
+        self.assertIs(first.param_quantizers['weight'], weight)
+        torch.testing.assert_close(weight.get_scale(), weight_scale, rtol=0, atol=0)
+        self.assertIs(first.param_quantizers['bias'], bias)
+        self.assertEqual(bias.bitwidth, 8)
+
+
 @unittest.skipUnless(torch.cuda.is_available(),'CUDA is required')
 class BiasAlignmentRangeTest(unittest.TestCase):
     def calibrated(self,convolution=False):

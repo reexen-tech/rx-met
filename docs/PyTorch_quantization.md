@@ -163,13 +163,14 @@ with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
     for inputs, _ in calibration_loader:
         sim.model(inputs.to(device))
 
+# 可选。目标后端需要累加器 bias 编码时执行。
 align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
 print("PTQ:", evaluate(sim.model))
 ```
 
-同一次前向校准普通层与原生 QuantGRU/QuantLSTM 内部量化点。
-校准后，`align_bias_scale()` 将已校准普通 Conv/Linear 的 bias 设为 INT32，
-使用 `Sb = Sx * Sw`，再评估 PTQ；该步骤独立于 Po2。
+同一次前向校准普通层和原生 QuantGRU/QuantLSTM 的量化点，包括已启用的 bias。
+目标后端需要累加器编码时，校准后用 `align_bias_scale()` 将普通 Conv/Linear 的 bias 对齐为
+INT32、`Sb = Sx * Sw`，再评估 PTQ。此步骤可独立于 Po2 执行。
 只被某些输入触发的分支也需要校准覆盖；启用但未校准的量化点可能在导出时被拒绝。
 修改位宽、对称性、前处理或图结构后，应重新校准并评估；原生算子的配置重置限制见
 [循环算子接入](QuantLSTM_integration.md#使用与配置)。
@@ -189,13 +190,14 @@ if do_po2:
         align_bias_scale=False,
         verbose=True,
     )
+    # 可选。此前选用累加器对齐时，在 Po2 转换后重算 bias。
     align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
     print("Po2:", evaluate(sim.model))
 ```
 
-Po2 改变输入和权重 scale 后，再独立调用 `align_bias_scale()` 更新普通层的乘积 bias scale，
-然后评估。设 `do_po2 = False` 时，沿用第 3 节已经对齐的 affine PTQ 网格，后续 QAT、
-导出和恢复顺序相同。参数范围与检查规则见[校准和 Power-of-2](Quant_config.md#校准和-power-of-2)。
+选用了累加器 bias 时，在 Po2 改变输入和权重 scale 后重新对齐，再评估。
+设 `do_po2 = False` 时，沿用第 3 节的 affine PTQ 网格，随后按需执行 QAT、导出和恢复。
+参数范围与检查规则见[校准和 Power-of-2](Quant_config.md#校准和-power-of-2)。
 原生 GRU/LSTM 使用自己的 bias 编码与重缩放规则，普通层的对齐不改变循环层内部 bias。
 `method` 和 `tolerance` 统一控制普通层与原生 GRU/LSTM；例如 `tolerance=0.0`
 关闭 `cover_range` 的容差分支。比较不同策略时，每次从同一份 Po2 前的校准状态开始，

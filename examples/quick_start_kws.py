@@ -2,8 +2,8 @@
 PyTorch 量化脚本参考实现：用 RX-MET 量化 kws_streaming 的 att_mh_rnn 关键词分类器。
 
 编写自己的脚本时，先读 _run_kws()。它从浮点训练开始，创建 QuantizationSimModel，
-设置位宽，在 compute_encodings() 中校准，再对齐 INT32 bias（Sb = Sx * Sw）。
-示例随后演示按部署要求选用的 Power-of-2 转换和 QAT 微调，保存主权重、导出
+按需应用节点级量化覆盖，再在 compute_encodings() 中校准所有启用的量化器。
+示例演示累加器 bias 对齐、Power-of-2 转换和 QAT 微调，保存主权重、导出
 ONNX 和配套编码 JSON，并重建 QuantSim 加载权重和编码、评估任务精度。已有浮点检查点、
 只做 PTQ 时，读 _run_kws_ptq()。源码仓库中的 docs/PyTorch_quantization.md 提供自有模型的接入模板。
 
@@ -30,7 +30,8 @@ v0.02 使用 12 类（10 个关键词、_silence_、_unknown_），按文件名 
     python3 examples/quick_start_kws.py --rnn-type gru --data-dir /datasets/speech_commands_v0.02
 
 将 --rnn-type 改为 lstm 即可运行 LSTM 示例。两种模式从 examples/config/base_config.json
-读取 GRU_config / LSTM_config，node_override_config.json 设置具体节点的例外。默认浮点训练与 QAT 各 1 epoch。输出写入当前目录下的
+读取 GRU_config / LSTM_config。有节点例外时，可传入 node_override_config.json。
+默认浮点训练与 QAT 各 1 epoch。输出写入当前目录下的
 output/quick_start_kws/gru/ 或 lstm/。运行条件与产物说明见 examples/README.md。
 """
 
@@ -355,7 +356,7 @@ def parse_args(argv=None):
                         help="全模型通用规则 JSON1")
     parser.add_argument("--node-override-config", "--quant-config", dest="node_overrides",
                         type=Path, default=NODE_OVERRIDE_CONFIG_FILE,
-                        help="按节点名覆盖的 JSON2 配置")
+                        help="节点级量化覆盖 JSON2，默认使用随附示例")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--ptq-only", action="store_true",
                         help="加载浮点检查点，执行校准、可选 Po2、导出和恢复；不训练")
@@ -457,23 +458,25 @@ def _run_kws_ptq(args, run):
                        config_file=str(args.base_config), default_output_bw=DEFAULT_BW,
                        default_param_bw=DEFAULT_BW)
     sim = quantsim.QuantizationSimModel(prepared, **sim_options)
-    # 校准前设置分位值和 JSON2 的节点例外，再确定注意力分支共享的量化器。
     sim.set_percentile_value(PERCENTILE_VALUE)
-    apply_node_override_config(sim.model, args.node_overrides, verbose=True)
+    # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时，省略此步骤和重载处的对应调用。
+    with stage("节点级量化覆盖（可选）", {}):
+        apply_node_override_config(sim.model, args.node_overrides, verbose=True)
     configure_attention_quantizers(sim.model)
     sim.model.eval()
     # 用校准集的前向计算采集统计，建立输入、输出和参数的量化编码。
     with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
         for feed in tqdm(feeds, desc="PTQ calibration"):
             sim.model(torch.from_numpy(feed["input"]).to(DEVICE))
-    # 评估前将普通层 bias 对齐到输入步长与权重步长的乘积 Sx * Sw。
-    align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
+    # 目标后端需要累加器 bias 网格时执行。使用独立 bias 网格时，省略此步骤和 Po2 后的重算。
+    with stage("累加器 bias 对齐（可选）", {}):
+        align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
     stage_outputs["ptq"] = outputs(sim.model)
     po2_report = None
     with stage("Power-of-2 量化（可选）", {}):
         # 目标后端要求 Po2 时，将校准得到的量化步长转换成 2 的幂。
         po2_report = apply_power_of_2_workflow(sim.model, align_bias_scale=False, verbose=True)
-        # Po2 转换后沿用同一累加规则，用新的输入和权重步长重算 bias。
+        # 可选。选用了累加器对齐时，用转换后的输入和权重 scale 重算 bias。
         align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
         stage_outputs["po2"] = outputs(sim.model)
     checkpoint = run.checkpoints / "att_mh_rnn_kws_ptq.pth"
@@ -490,6 +493,7 @@ def _run_kws_ptq(args, run):
     load_checkpoint(fresh, checkpoint, args.rnn_type, DEVICE, speech_features=frontend)
     restored = quantsim.QuantizationSimModel(fresh, **sim_options)
     restored.set_percentile_value(PERCENTILE_VALUE)
+    # 保存侧应用过节点级覆盖时，重载前应用相同的 JSON2。
     apply_node_override_config(restored.model, args.node_overrides, verbose=True)
     configure_attention_quantizers(restored.model)
     # 加载所有对应的编码并锁定，直接评估导出时确定的量化网格。
@@ -540,12 +544,13 @@ def _run_kws(args, run):
     DEVICE = torch.device(args.device)
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("此示例需要 CUDA GPU，请在 rx-met GPU 镜像中使用 --gpus 启动容器")
+    # 只使用 JSON1 时，可随节点覆盖步骤一起省略此检查。
+    if not args.node_overrides.is_file():
+        raise FileNotFoundError(f"节点覆盖配置不存在: {args.node_overrides}")
     if args.ptq_only:
         return _run_kws_ptq(args, run)
     output_dir = run.exports
     fp_checkpoint = args.fp_checkpoint or run.checkpoints / "model_fp_kws.pth"
-    if not args.node_overrides.is_file():
-        raise FileNotFoundError(f"节点覆盖配置不存在: {args.node_overrides}")
     set_seed(SEED)
     timings: dict = {}
 
@@ -555,7 +560,7 @@ def _run_kws(args, run):
     print("=" * 70)
     print(f"使用设备: {DEVICE}")
     print(f"数据目录: {args.data_dir}")
-    print(f"基础配置: {args.base_config}，节点覆盖: {args.node_overrides}")
+    print(f"基础配置: {args.base_config}")
     print(f"输出目录: {output_dir}")
     print("默认浮点训练和 QAT 各 1 epoch，用于学习完整流程；精度需充分训练后评估。")
     print(f"特征: 外置完整 MFCC，分类网络输入 {FEATURE_SHAPE}")
@@ -596,11 +601,12 @@ def _run_kws(args, run):
             default_output_bw=DEFAULT_BW,
             default_param_bw=DEFAULT_BW,
         )
-        # 校准前应用分位值和节点覆盖，使统计对应最终的量化配置。
         sim.set_percentile_value(PERCENTILE_VALUE)
+
+    # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时，省略此步骤和重载处的对应调用。
+    with stage("节点级量化覆盖（可选）", timings):
         apply_node_override_config(sim.model, args.node_overrides, verbose=True)
-        # 复用分数的编码，使最大分数和中心化减法的输入共用量化网格。
-        configure_attention_quantizers(sim.model)
+    configure_attention_quantizers(sim.model)
 
     with stage("步骤 4: 校准 (PTQ)", timings):
         sim.model.to(DEVICE).eval()
@@ -611,10 +617,11 @@ def _run_kws(args, run):
                     break
                 sim.model(x.to(DEVICE))
 
-        # 输入和权重的步长已确定，按乘积为普通层 bias 设置累加器编码。
+    # 目标后端需要累加器 bias 网格时执行。使用独立 bias 网格时，省略此步骤和 Po2 后的重算。
+    with stage("累加器 bias 对齐（可选）", timings):
         align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
-        ptq_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
-        print(f"PTQ 量化精度: {ptq_accuracy * 100:.2f}%")
+    ptq_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
+    print(f"PTQ 量化精度: {ptq_accuracy * 100:.2f}%")
 
     po2_accuracy = None
     with stage("步骤 5: Power-of-2 量化（可选）", timings):
@@ -625,7 +632,7 @@ def _run_kws(args, run):
             align_bias_scale=False,
             verbose=True,
         )
-        # 转换输入和权重的步长后更新 bias，评估转换后的完整量化设置。
+        # 可选。选用了累加器对齐时，用转换后的输入和权重 scale 重算 bias。
         align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
         po2_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
         print(f"Power-of-2 量化精度: {po2_accuracy * 100:.2f}%")
@@ -659,7 +666,7 @@ def _run_kws(args, run):
         print(f"量化参数 (.json):  {enc_path}")
 
     with stage("步骤 8: 重新加载并评估", timings):
-        # 沿用保存时的模型准备与两份配置，按相同的名称和精度重建量化器。
+        # 沿用保存时的模型准备与配置，按相同的名称和精度重建量化器。
         fresh_model = _new_model(args.rnn_type).eval()
         fresh_prepared = prepare_model(fresh_model)
         load_checkpoint(fresh_prepared, qat_state_pth, args.rnn_type, DEVICE, speech_features=frontend)
@@ -672,6 +679,7 @@ def _run_kws(args, run):
             default_param_bw=DEFAULT_BW,
         )
         fresh_sim.set_percentile_value(PERCENTILE_VALUE)
+        # 保存侧应用过节点级覆盖时，重载前应用相同的 JSON2。
         apply_node_override_config(fresh_sim.model, args.node_overrides, verbose=True)
         configure_attention_quantizers(fresh_sim.model)
 

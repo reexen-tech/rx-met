@@ -11,7 +11,7 @@ rx-met 通过 Python API 提供量化功能。PyTorch v2 和 ONNX PTQ 使用同�
 
 PyTorch 在创建 `QuantizationSimModel(..., config_file=...)` 时加载 JSON1，通过 `apply_node_override_config(sim.model, node_override_config_file=...)` 应用 JSON2。ONNX 的 `create_onnx_ptq_sim()` 和 `run_onnx_ptq()` 均以 `base_config_file` 接收 JSON1，以 `node_override_config_file` 接收 JSON2。省略 JSON1 路径或传 `None` 会使用 RX 内置基础规则。省略 JSON2 或传入空规则会沿用基础配置。相对路径以当前工作目录为准。 [Python 调用示例](#节点覆盖配置)
 
-从终端运行 `quick_start_kws.py` 或 `quick_start_onnx_ptq.py` 时，两个示例脚本都可用 `--base-config` 指定 JSON1、用 `--node-override-config` 指定 JSON2。两个参数分别默认指向上表的示例文件。需要跳过 JSON2 覆盖时，将脚本的 `--node-override-config` 指向内容为 `{}` 的 JSON 文件。 [示例流程](../examples/README.md)
+两个示例默认使用上表的两份配置，在校准前展示节点级量化覆盖。所有节点采用基础规则时，可省略源码中的覆盖步骤。已有的 `--base-config` 和 `--node-override-config` 分别用于指定其他 JSON1 和 JSON2 文件。 [示例流程](../examples/README.md)
 
 普通量化按字段继承，优先级从低到高依次是前端初值、JSON1 的 `defaults`、JSON1 的 `op_type`、JSON2 命中的规则。省略字段或写 `null` 时，保留该字段的上一级值。普通参数在同一角色内继承。显式位宽会覆盖构造初值，例如示例 JSON1 中的 A8W8 会覆盖构造时指定的 A16W8。希望位宽跟随构造参数时，省略对应位宽或设为 `null`。
 
@@ -92,7 +92,7 @@ PyTorch 在创建 `QuantizationSimModel(..., config_file=...)` 时加载 JSON1�
 }
 ```
 
-标准流程在校准后按运行参数 `bias_bitwidth` 对齐已启用的普通 bias，默认使用有符号对称 INT32。JSON 中的 bias 位宽、符号和对称性用于对齐前的配置。对齐需要有效的输入和权重整数 scale。权重有多个通道 scale 时，bias 网格须能容纳对应的通道 scale，通常设置为逐通道。ONNX 的普通 bias 缺少这些网格或粒度不匹配时，对齐报错。
+已启用的普通 bias 按 JSON 中的位宽、符号和对称性校准。目标后端要求累加器 bias 网格时，可在校准后按 `bias_bitwidth` 对齐，默认采用有符号对称 INT32。对齐需要有效的输入和权重整数 scale。权重有多个通道 scale 时，bias 网格须能容纳对应的通道 scale，通常设置为逐通道。缺少量化器或标定结果时，Torch 和 ONNX 都会在写入编码前报告受影响的节点及原因。
 
 ### 普通激活粒度
 
@@ -165,20 +165,20 @@ sim = QuantizationSimModel(model, dummy_input, config_file="examples/config/base
 apply_node_override_config(sim.model, node_override_config_file="examples/config/node_override_config.json")
 ```
 
-ONNX 入口可直接传入两份文件。`onnx_model` 是已加载的 ONNX 模型，`dummy_input` 按模型输入名提供 NumPy 数组。
+ONNX 的步骤相同。用已加载的 `onnx_model` 和按输入名组织的 NumPy 样本创建 QuantSim，需要节点例外时再应用 JSON2。
 
 ```python
-from aimet_onnx.rx_ptq import create_onnx_ptq_sim
+from aimet_onnx.rx_ptq import apply_node_override_config, create_onnx_ptq_sim
 
 sim = create_onnx_ptq_sim(
     onnx_model,
     dummy_input,
     base_config_file="examples/config/base_config.json",
-    node_override_config_file="examples/config/node_override_config.json",
 )
+apply_node_override_config(sim, node_override_config_file="examples/config/node_override_config.json")
 ```
 
-已有 ONNX QuantSim 时，也可从 `aimet_onnx.rx_ptq` 导入 `apply_node_override_config`，在校准前通过 `apply_node_override_config(sim, node_override_config_file=...)` 应用 JSON2。
+`create_onnx_ptq_sim()` 和 `run_onnx_ptq()` 也可通过可选的 `node_override_config_file` 接收 JSON2。
 
 ### 使用通配符
 
@@ -361,7 +361,6 @@ JSON1 的 `op_type` 使用归一化后的算子类型。Torch 静态 MatMul 转�
 ```python
 import torch
 import aimet_torch.v2 as aimet
-from aimet_torch.utils_rx import align_bias_scale
 
 sim.model.eval()
 with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
@@ -369,17 +368,15 @@ with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
         if index >= 100:
             break
         sim.model(inputs.to(device))
-
-align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
 ```
 
-普通层 bias 对齐独立于 Power-of-2：校准后先以 INT32、`Sb = Sx * Sw` 对齐，再评估 PTQ。
-`align_bias_scale()` 接收 PyTorch 的 `sim.model`；传入 ONNX QuantSim 时分发到
-`align_onnx_bias_scale()`。它只调整普通层 bias，不改变其他量化网格。
+目标后端需要累加器网格时，在校准后调用 `align_bias_scale(sim.model, bias_bitwidth=32)`，
+以 `Sb = Sx * Sw` 计算普通层 bias 的 INT32 编码。传入 ONNX QuantSim 时，该函数会调用
+`align_onnx_bias_scale()`。随后用验证集评估 PTQ。
 
 Power-of-2 是按目标后端要求选用的阶段，PTQ 和 QAT 本身不要求执行此转换。
-需要 Po2 时，在上述对齐后把 scale 调整为 2 的幂，再按新的输入、权重 scale 重新对齐 bias，
-然后评估。KWS 和 ONNX 示例保留独立的可选转换块；以下为 PyTorch 侧调用片段：
+需要 Po2 时，用以下接口调整 scale。若此前已执行 bias 累加器对齐，转换后再次调用对齐函数，
+使 bias 使用新的输入和权重 scale。KWS 和 ONNX 示例都展示了独立的 Po2 转换步骤。
 
 ```python
 from aimet_torch.utils_rx import apply_power_of_2_workflow
@@ -391,12 +388,10 @@ apply_power_of_2_workflow(
     align_bias_scale=False,
     verbose=True,
 )
-align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
 ```
 
-不需要 Po2 时省略上面整段，保留校准后的 bias 对齐，直接进入评估、可选 QAT 和导出。
-底层 `apply_power_of_2_workflow(..., align_bias_scale=True, bias_bitwidth=32)` 保留原有的
-合并调用方式；标准流程使用独立 helper，使 bias 对齐不依赖可选的 Po2 阶段。
+选择了目标后端所需的转换后，即可评估、按需做 QAT 并导出。底层
+`apply_power_of_2_workflow(..., align_bias_scale=True, bias_bitwidth=32)` 也支持转换后对齐 bias。
 
 `apply_power_of_2_workflow()` 的 `method`、`tolerance` 同时传给普通量化器和原生
 QuantGRU / QuantLSTM，默认分别为 `"cover_range"`、`0.02`。这两个参数控制
@@ -429,8 +424,8 @@ Po2 转换，不改变此前选择的 MinMax、SQNR 或 Percentile 校准方法�
 PyTorch 工作流分别处理普通 AIMET 量化器与原生 QuantGRU/QuantLSTM。模型只有原生
 循环层时，普通量化器列表可以为空，仍会执行原生 Po2，并同步、验证实际生效的编码。
 校准缺失、非法 scale 或算子参数锁阻止转换时会抛出异常；FX 图中明确为非 Tensor
-常量的输入槽不要求校准。Po2 工作流验证普通量化器和原生编码并生成比较报告；
-标准流程随后独立对齐普通 bias，再评估或导出。
+常量的输入槽不要求校准。Po2 工作流验证普通量化器和原生编码并生成比较报告。
+已选用累加器 bias 网格时，转换后重新对齐，再评估或导出。
 
 返回值保留原有统计字段，并增加 `verification`：`generic` 记录普通量化器数量，
 `native` 记录原生模块数量和编码验证结果。各分支的 `status` 为 `verified` 或
@@ -444,8 +439,9 @@ PyTorch 工作流分别处理普通 AIMET 量化器与原生 QuantGRU/QuantLSTM�
 `align_bias_scale(sim.model, bias_bitwidth=32)` 在 PyTorch 中
 实际将已校准 Conv/Linear 的 bias 量化器设为指定的有符号位宽（默认 32），并使用精确的
 `Sb = Sx * Sw`。对齐前逐通道检查当前 bias 的整数码是否可表示。显式请求 16 位但范围
-不足、32 位仍溢出、scale 小于量化器下限或通道布局不兼容时抛出 `ValueError`，不再静默
-截断或吞掉错误。普通未校准/未量化层仍报告为 skipped，需在使用部署结果前检查统计。
+不足、32 位仍溢出、scale 小于量化器下限或通道布局不兼容时抛出 `ValueError`。
+两端跳过关闭 bias 量化的层。对已启用整数 bias 的层，若输入或权重量化关闭、网格不是整数型，
+或所需量化器尚未校准，对齐会在修改任何 bias 前列出受影响的节点和原因。
 
 支持标量输入 scale，以及逐张量或与输出通道一一对应的权重/bias scale。目标后端需要支持
 所选 bias 位宽；不能仅修改元数据而让部署继续按 bias16 执行。对齐只检查当前参数，QAT
@@ -467,7 +463,7 @@ freeze_quantizer_parameters(sim.model, freeze_bn_affine=True)
 set_train_mode_freeze_bn(sim.model)
 ```
 
-冻结和创建训练 optimizer 应在校准、bias 对齐及所选的 Po2 转换与重新对齐后执行；
+冻结和创建训练 optimizer 应在校准及所选的 bias 对齐和 Po2 转换后执行。
 恢复已有编码时，在编码加载完成后执行。CPU 只支持校准
 和 PTQ；浮点训练与 QAT 使用 CUDA。
 
@@ -492,7 +488,7 @@ QuantSim、应用相同配置并加载编码；完整 QuantSim `state_dict` 则�
 - 基础配置在创建 QuantSim 时加载。节点覆盖配置在校准前应用。
 - 百分位参数在 `compute_encodings` 前设置。
 - 校准数据与部署输入的名称、形状、类型和分布一致。
-- 普通层 bias 在校准后对齐到乘积 scale，再评估 PTQ；执行 Po2 后重新对齐再评估。
+- 校准包含所有启用的 bias。目标要求累加器编码时，在校准和 Po2 转换后按当前输入与权重 scale 对齐 bias。
 - QuantGRU / QuantLSTM 配置在校准前加载，并使用共享校准过程。
 - QAT 前冻结量化参数和 BatchNorm。
 - 重建模型使用与训练侧相同的模型预处理和量化配置。

@@ -9,8 +9,10 @@ import onnx
 from aimet_common import libpymo
 from aimet_common.defs import QuantizationDataType
 from aimet_common.power_of_2 import (
+    bias_alignment_issues,
     compute_aligned_bias_range,
     find_closest_power_of_2_scale,
+    raise_bias_alignment_errors,
     recompute_min_max_for_new_scale,
     validate_bias_bitwidth,
     validate_bias_values,
@@ -26,14 +28,10 @@ _ANALYTIC_BIAS_OPS = frozenset({"Conv", "ConvTranspose", "Gemm", "MatMul"})
 
 
 def disable_onnx_bias_quantizers(sim: Any, *, preserve_shared_percentile: bool = False) -> List[str]:
-    """Turn off Conv/Gemm/MatMul bias fake-quant before activation calibration.
+    """Defer bias encoding until alignment for legacy callers that opt in.
 
-    AIMET ONNX per-channel INT8/INT32 bias encodings use ``scale = max/qmax``.
-    A near-zero bias channel gets ``scale=0``, and fake-quant then injects Inf
-    into the rest of the graph.  RX bias encodings are not statistically
-    calibrated by that legacy path; ``align_onnx_bias_scale`` writes ``Sb = Sx * Sw`` afterwards.
-    With ``preserve_shared_percentile``, the shared statistical analyzer keeps
-    bias enabled at its configured PTQ precision, including zero-only channels.
+    The standard PTQ workflow calibrates bias with the enabled quantizers.
+    Callers using this helper must align the deferred biases before export.
     """
     disabled: List[str] = []
     pending = set(getattr(sim, "_rx_calibration_bias_quantizers", ()))
@@ -168,25 +166,14 @@ def _align_quantizer(
     return [item["scale"] for item in aligned]
 
 
-def _scalar_scale(encodings: Sequence[Any]) -> float:
+def _scalar_scale(encodings: Sequence[Any], name: str) -> float:
     scales = [float(encoding.delta) for encoding in encodings or ()]
     if len(scales) != 1:
-        raise ValueError("bias alignment requires a scalar input scale")
+        raise ValueError(f"{name}: bias alignment requires a scalar input scale")
     return scales[0]
 
 
-def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int = 32) -> Dict[str, Any]:
-    """Set Conv/Gemm/MatMul bias encodings to ``Sb = Sx * Sw``.
-
-    This mirrors ``aimet_torch.utils_rx._align_conv_bias_scale`` plus the RX
-    mixed-precision default ``bias_bitwidth=32``.  Official INT32 concretize is
-    not used; the scale comes from the live input/weight encodings, whether
-    affine or Po2. Run this after calibration and again after changing input or
-    weight scales, before evaluating or exporting the quantized model.
-
-    Only biases temporarily disabled for calibration are re-enabled. All
-    candidate grids are validated before any bias quantizer is modified.
-    """
+def _bias_alignment_candidates(sim, temporarily_disabled):
     report: Dict[str, Any] = {
         "total": 0,
         "modified": 0,
@@ -198,10 +185,7 @@ def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int = 32) -> Dict[str, Any
     if get_weight_and_bias is None or get_input_quantizer is None:
         raise RuntimeError("当前 aimet_onnx QuantizationSimModel 缺少 bias 对齐接口")
 
-    validate_bias_bitwidth(bias_bitwidth)
-    temporarily_disabled = set(getattr(sim, "_rx_calibration_bias_quantizers", ()))
-    pending = []
-    shared_biases = {}
+    candidates, errors = [], []
     for op in sim.connected_graph.get_all_ops().values():
         if op.type not in _ANALYTIC_BIAS_OPS:
             continue
@@ -216,27 +200,39 @@ def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int = 32) -> Dict[str, Any
         if not bias_quantizer.enabled and bias.name not in temporarily_disabled:
             report["skipped"].append((bias.name, "bias quantizer explicitly disabled"))
             continue
-        if weight is None:
-            raise ValueError(f"{bias.name}: bias alignment requires a weight")
-        weight_quantizer = sim.qc_quantize_op_dict.get(weight.name)
-        if (
-            weight_quantizer is None
-            or not weight_quantizer.enabled
-            or not weight_quantizer.is_initialized()
-        ):
-            raise ValueError(f"{bias.name}: weight quantizer missing or uninitialized")
+        weight_quantizer = sim.qc_quantize_op_dict.get(weight.name) if weight is not None else None
         try:
             input_q = input_quantizer(sim, op, 0)
         except KeyError:
             input_q = None
-        if (
-            input_q is None
-            or not input_q.enabled
-            or not input_q.is_initialized()
-        ):
-            raise ValueError(f"{bias.name}: input quantizer missing or uninitialized")
+        issues = bias_alignment_issues(
+            (("input", input_q), ("weight", weight_quantizer)),
+            lambda q: q.data_type == QuantizationDataType.int,
+        )
+        if issues:
+            errors.append(f"{op.name or op.type} ({bias.name}): {', '.join(issues)}")
+            continue
+        candidates.append((op, bias, bias_quantizer, input_q, weight_quantizer))
+    raise_bias_alignment_errors(errors)
+    return candidates, report
 
-        input_scale = _scalar_scale(input_q.get_encodings())
+
+def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int = 32) -> Dict[str, Any]:
+    """Set Conv/Gemm/MatMul bias encodings to ``Sb = Sx * Sw``.
+
+    The scale comes from live input and weight encodings, whether affine or Po2.
+    Run after calibration and again after changing the input or weight scale.
+    Only biases temporarily disabled for calibration are re-enabled. All
+    candidate grids are validated before any bias quantizer is modified.
+    """
+    validate_bias_bitwidth(bias_bitwidth)
+    temporarily_disabled = set(getattr(sim, "_rx_calibration_bias_quantizers", ()))
+    candidates, report = _bias_alignment_candidates(sim, temporarily_disabled)
+
+    pending = []
+    shared_biases = {}
+    for op, bias, bias_quantizer, input_q, weight_quantizer in candidates:
+        input_scale = _scalar_scale(input_q.get_encodings(), bias.name)
         weight_encodings = weight_quantizer.get_encodings()
         if not weight_encodings:
             raise ValueError(f"{bias.name}: weight encodings empty")
@@ -318,6 +314,12 @@ def align_sim_encodings_to_po2(
     1. Align every enabled integer quantizer with ``cover_range`` / ``round``.
     2. Optionally overwrite Conv/Gemm/MatMul bias with ``Sb = Sx * Sw``.
     """
+    temporarily_disabled = set(getattr(sim, "_rx_calibration_bias_quantizers", ()))
+    if temporarily_disabled and not align_bias_scale:
+        raise RuntimeError("Temporarily disabled bias quantizers require bias-scale alignment")
+    if align_bias_scale:
+        validate_bias_bitwidth(bias_bitwidth)
+        _bias_alignment_candidates(sim, temporarily_disabled)
     validate_quantizer_state(sim, allow_pending_bias=True)
     for adapter in getattr(sim, "_rx_native_recurrent", {}).values():
         if adapter.module.use_quantization:
@@ -325,11 +327,6 @@ def align_sim_encodings_to_po2(
             if enable_po2 is None:
                 enable_po2 = adapter.module.enable_pot2
             enable_po2(method=method, tolerance=tolerance)
-    temporarily_disabled = set(getattr(sim, "_rx_calibration_bias_quantizers", ()))
-    if temporarily_disabled and not align_bias_scale:
-        raise RuntimeError("Temporarily disabled bias quantizers require bias-scale alignment")
-    if align_bias_scale:
-        validate_bias_bitwidth(bias_bitwidth)
     bias_names = set()
     if align_bias_scale:
         for op in sim.connected_graph.get_all_ops().values():
@@ -411,8 +408,8 @@ def apply_power_of_2_workflow(
 ) -> Dict[str, Any]:
     """Convert ONNX encodings to Po2, retaining optional legacy bias alignment.
 
-    Standard PTQ calls ``align_onnx_bias_scale`` independently before and after
-    this conversion, with ``align_bias_scale=False`` here.
+    Workflows can pass ``align_bias_scale=False`` to convert the independent grids or
+    call ``align_onnx_bias_scale`` separately after conversion.
     """
     report = align_sim_encodings_to_po2(
         sim,

@@ -96,10 +96,10 @@ model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn)
    `layer_name_config`。 [量化配置](Quant_config.md) · [示例配置](../examples/config/README.md)
 4. 使用同一次 `compute_encodings` 前向校准整模型。量化方案和 Percentile 值传入
    原生收集器，已锁定参数跳过收集，异常时恢复校准标志。新建原生循环层默认使用
-   affine 网格。随后调用 `align_bias_scale(sim.model, bias_bitwidth=32)`，对齐普通层 bias 后评估 PTQ；
-   原生循环层内部 bias 继续使用自身网格和累加域重缩放。
+   affine 网格。目标后端需要普通层的累加器 bias 网格时，调用
+   `align_bias_scale(sim.model, bias_bitwidth=32)`，再评估 PTQ。原生循环层内部 bias 使用自身网格和累加域重缩放。
 5. 如需统一转换到 Po2，调用 `apply_power_of_2_workflow(..., align_bias_scale=False)`，
-   再独立对齐普通 bias 并评估，在冻结参数和 QAT 前完成。
+   已选用累加器 bias 的流程在转换后重新对齐。Po2 转换与评估在冻结参数和 QAT 前完成。
    该入口分别处理普通量化器与原生循环层；模型只有循环层时仍执行并验证原生 Po2。
    `method`、`tolerance` 对两类目标统一生效，并覆盖循环层的初始 Po2 策略。
    默认 `"cover_range"`、`0.02` 保持不变；可设 `tolerance=0.0` 关闭容差分支。
@@ -195,11 +195,11 @@ QuantLSTM 的 `load_quant_config()`、`percentile_value`、量化参数锁和安
 | bias 编码 scale | 对齐后为 `Sx * Sw` | 根据 bias 自身范围独立计算 `Sb` |
 | bias 量化位宽 | 对齐后默认有符号 32 位，可显式指定并检查范围 | 由算子配置控制的有符号 2–32 位；当前 KWS 示例两种 RNN 均配置为 8 位 |
 | 加入累加器前 | 同一 scale，可直接相加 | 先将 bias 从 `Sb` 重缩放到 `Sacc` |
-| 校准后与 Po2 转换后 | 独立调用 bias 对齐，再评估；Po2 本身可省略 | bias 始终重缩放到对应分支累加域；Po2 调用算子自身的 `enable_po2()`，不改为 INT32 或乘积 bias scale |
+| 校准后与 Po2 转换后 | 使用累加器网格时，在校准及 Po2 转换后调用 bias 对齐 | bias 始终重缩放到对应分支累加域。Po2 调用算子自身的 `enable_po2()`，沿用独立的 bias 网格 |
 
-标准流程在校准后独立调用 `align_bias_scale()`（Torch）或 `align_onnx_bias_scale()`（ONNX），
-默认将普通层 bias 对齐为 INT32、`Sb = Sx * Sw`，之后才评估 PTQ；执行 Po2 后再次对齐。
-低层 Po2 接口保留 `align_bias_scale=True` 的兼容方式，标准流程传入 `False`，由独立 helper 完成对齐。
+目标后端需要累加器网格时，在校准后调用 `align_bias_scale()`（Torch）或 `align_onnx_bias_scale()`（ONNX），
+默认将普通层 bias 对齐为 INT32、`Sb = Sx * Sw`。若再执行 Po2，需要用更新后的 scale 重新对齐。
+Po2 接口也支持用 `align_bias_scale=True` 在转换后对齐。
 PyTorch 的该对齐覆盖 Conv/Linear，ONNX 的对应路径覆盖带 bias 的
 Conv/ConvTranspose/Gemm/MatMul，不覆盖原生 GRU/LSTM 内部 bias。
 

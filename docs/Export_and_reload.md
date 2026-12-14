@@ -100,12 +100,12 @@ metadata 和重载验证见 [ONNX PTQ 编译器制品](ONNX_PTQ_COMPILER.md)。
 
 ## 导出前提与校验
 
-标准流程在校准后先对齐普通层 bias，再评估 PTQ；若执行 Po2，转换后重新对齐并评估，
-之后才进行可选 QAT 和保存。PyTorch 使用 `align_bias_scale()`，ONNX 使用
-`align_onnx_bias_scale()`；默认以 INT32、`Sb = Sx * Sw` 对齐，不改变原生 GRU/LSTM 的独立 bias 网格。
-省略 Po2 不影响合法 affine 编码的导出与恢复。
+先校准所有启用的量化器，包括普通层 bias。需要累加器 bias 网格的目标后端可以在校准后
+执行对齐，再评估 PTQ。已选用累加器对齐且转换了输入和权重的 Po2 scale 时，需重新对齐。PyTorch 使用
+`align_bias_scale()`，ONNX 使用 `align_onnx_bias_scale()`，默认以 INT32、`Sb = Sx * Sw` 对齐
+普通层 bias。原生 GRU/LSTM 使用各自的 bias 网格。导出和恢复支持合法的 affine 编码。
 
-PyTorch 导出前应完成模型准备、配置、校准、bias 对齐及所需的 Po2/QAT，并将 `sim.model`
+PyTorch 导出前应完成模型准备、配置、校准及目标后端所需的 bias 对齐和 Po2，再按需完成 QAT，并将 `sim.model`
 切换到 CPU 和 eval 模式。QuantGRU 当前要求 `bias=True` 才能导出，关闭量化也不豁免；
 QuantLSTM 支持 `bias=False`。无 bias GRU 的接入选择见[循环层约束](QuantLSTM_integration.md#使用与配置)。
 Torch 与 ONNX PTQ 导出都以实际启用的量化器为基准校验制品。两条路径都将应有的
@@ -188,7 +188,8 @@ KWS 在保存前调用 `sim.get_original_model(sim.model, qdq_weights=False)`，
 `load_checkpoint()` 校验网络类型、前处理和兼容迁移，并严格加载权重。
 
 自有模型可以采用相同的分离方式。以下是接续量化流程的 API 片段，`build_model()`
-须创建保存时对应的模型，`sim_options` 须包含相同的 dummy input、配置和量化方案：
+须创建保存时对应的模型，`sim_options` 须包含相同的 dummy input、配置和量化方案。
+`node_override_config` 使用保存侧的节点覆盖配置。保存侧省略 JSON2 时，省略对应的覆盖调用。
 
 ```python
 import torch
@@ -210,6 +211,7 @@ state = torch.load("output/master_weights.pth", map_location="cpu", weights_only
 master_model.load_state_dict(state, strict=True)
 fresh_sim = quantsim.QuantizationSimModel(master_model, **sim_options)
 fresh_sim.set_percentile_value(99.99)  # 使用 Percentile 时沿用保存侧的设置
+# 保存侧应用过 JSON2 时，重载前应用同一份配置。
 apply_node_override_config(fresh_sim.model, node_override_config_file=node_override_config)
 load_quantizer_encodings(
     fresh_sim.model,
@@ -240,8 +242,8 @@ fresh_sim.model.eval()
 
 比较保存前和恢复后的同批输入输出及任务指标，记录容差和设备。KWS 按
 `atol=1e-5`、`rtol=1e-4` 比较输出，并对比测试精度；这些阈值不是所有模型的精度保证。
-KWS `--ptq-only` 和 `run_onnx_ptq()` 以导出前的最终量化输出为基准做比较。
-跳过 Po2 时比较 affine PTQ，执行 Po2 时比较重新对齐 bias 后的结果。
+KWS `--ptq-only` 和 `run_onnx_ptq()` 以导出前最后实际执行的量化阶段为基准，
+使用该阶段的 bias 网格。
 ONNX PTQ 示例报告重载后的推理样本数及可用的任务精度。输出归档只记录实际执行的阶段。
 名称错位通常来自模型准备、配置或默认位宽差异。固定编码后再创建训练 optimizer，
 需要继续 QAT 时按 [QAT 冻结要求](Quant_config.md#qat-和重新加载)设置量化器和 BatchNorm。

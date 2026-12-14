@@ -33,7 +33,7 @@ from .mixed_precision import validate_linear_quantizer_config
 from .linear import (
     linear_groups, normalize_linear_graph, validate_legacy_linear_boundaries,
 )
-from .po2 import align_onnx_bias_scale, apply_power_of_2_workflow, disable_onnx_bias_quantizers
+from .po2 import align_onnx_bias_scale, apply_power_of_2_workflow
 from .execution import ptq_execution_providers
 from .validation import validate_quantizer_state
 from .gemm import normalize_gemm_coefficients, validate_gemm_coefficients
@@ -561,19 +561,18 @@ def run_onnx_ptq(
     config_file: str | Path | None = None,
     bitwidth_config_file: str | Path | dict | None = None,
 ) -> Dict[str, Path]:
-    """Run PTQ with accumulator bias alignment and optional Po2 conversion.
+    """Run PTQ with optional accumulator bias alignment and Po2 conversion.
 
     Pass JSON1 as ``base_config_file`` and JSON2 as ``node_override_config_file``.
-    ``align_bias_scale`` remains for call compatibility; the standard workflow
-    requires it to be true. Use ``enable_po2=False`` to export affine encodings.
+    All enabled quantizers, including bias, are calibrated first. Set
+    ``align_bias_scale=False`` to use independent bias grids and
+    ``enable_po2=False`` to export affine encodings.
 
     ``on_evaluation(stage, batches)`` receives evaluation outputs after each
     executed ``fp32``, ``ptq`` and ``po2`` stage. Each batch contains the model
     outputs in ONNX order. Callbacks should treat the arrays as read-only.
     Callback exceptions propagate to the caller.
     """
-    if not align_bias_scale:
-        raise ValueError("run_onnx_ptq requires align_bias_scale=True for accumulator bias alignment")
     base_config_file = resolve_config_alias(base_config_file, config_file, "base_config_file", "config_file")
     base_config_file = resolve_json1_path(base_config_file, argument_name="base_config_file")
     node_override_config_file = resolve_config_alias(
@@ -634,9 +633,8 @@ def run_onnx_ptq(
         active = sim.session.get_providers()
         if not active or active[0] != "CUDAExecutionProvider":
             raise RuntimeError(f"ONNX PTQ requested CUDAExecutionProvider but initialized {active}")
-    disable_onnx_bias_quantizers(sim, preserve_shared_percentile=True)
     sim.compute_encodings(feeds)
-    bias_report = align_onnx_bias_scale(sim, bias_bitwidth=bias_bitwidth)
+    bias_report = align_onnx_bias_scale(sim, bias_bitwidth=bias_bitwidth) if align_bias_scale else None
     ptq_batches, ptq_evaluation = evaluate_onnx_dataset(
         sim, evaluation_feeds, reference=reference_batches, labels=validation_labels, providers=providers
     )
@@ -654,7 +652,7 @@ def run_onnx_ptq(
             align_bias_scale=False,
             verbose=False,
         )
-        po2_bias_report = align_onnx_bias_scale(sim, bias_bitwidth=bias_bitwidth)
+        po2_bias_report = align_onnx_bias_scale(sim, bias_bitwidth=bias_bitwidth) if align_bias_scale else None
         po2_batches, po2_evaluation = evaluate_onnx_dataset(
             sim, evaluation_feeds, reference=reference_batches, labels=validation_labels, providers=providers
         )

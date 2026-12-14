@@ -115,20 +115,22 @@ CPU runtime 的 CUDA 版本打印为 `None`。runtime 提供第三方依赖，�
 内部量化和编码要求、替换方法及支持限制见[循环算子接入](QuantLSTM_integration.md#使用与配置)。
 
 ```
-已有浮点模型与权重 → prepare_model → QuantizationSimModel + 混合精度位宽
+已有浮点模型与权重 → prepare_model → QuantizationSimModel
+  → 可选：节点级量化覆盖
   → compute_encodings 校准 (PTQ)
-  → 普通层 INT32 bias 对齐 (Sb = Sx * Sw) → PTQ 评估
-  → 可选：apply_power_of_2_workflow → bias 重新对齐 → Po2 评估
+  → 可选：普通层 INT32 bias 对齐 (Sb = Sx * Sw)
+  → PTQ 评估
+  → 可选：apply_power_of_2_workflow → 按需重新对齐 bias → Po2 评估
   → 可选：freeze_quantizer_parameters + CUDA QAT 微调
   → 分别保存主权重检查点、ONNX 和 .json 编码文件
   → 重建并加载主权重 → 创建 sim → load_quantizer_encodings → 精度对比
 ```
 
 已有权重可直接进行 PTQ；浮点训练不是量化前必须重复执行的步骤。KWS 完整示例同时演示
-浮点训练与 QAT，CPU 模式使用已有检查点，只执行校准、bias 对齐、PTQ、可选 Po2、导出与恢复。
+浮点训练与 QAT，CPU 模式使用已有检查点，执行校准、PTQ、导出与恢复。
 Po2 是按目标后端要求选用的阶段，PTQ 或 QAT 本身不要求 scale 必须为 2 的幂。
-KWS 和 ONNX 示例默认执行 Po2 演示；可整块注释其可选调用块，保留校准后的 bias 对齐，
-继续导出和恢复。日志与归档只记录实际执行的阶段。原生 GRU/LSTM 的 bias 通过独立网格
+KWS 和 ONNX 示例直接演示 Po2 和累加器 bias 对齐。目标后端采用独立 bias 网格时，
+在源码中省略校准后的对齐步骤和 Po2 后的重算。原生 GRU/LSTM 的 bias 通过独立网格
 重缩放到累加域，不由普通层对齐步骤改为 INT32。
 按[自有模型接入教程](PyTorch_quantization.md)准备模型、数据和评估函数，
 再根据[配置参考](Quant_config.md)调整量化设置。
@@ -179,10 +181,12 @@ PyTorch 和 ONNX 共用两份配置。下表以 PyTorch 库调用为例。 [配�
 ```
 加载 ONNX + 真实校准样本
   → QuantizationSimModel
+  → 可选：节点级量化覆盖
   → set_percentile_value(99.99)
   → compute_encodings
-  → 普通层 INT32 bias 对齐 (Sb = Sx * Sw) → PTQ 评估
-  → 可选：cover_range Po2 → bias 重新对齐 → Po2 评估
+  → 可选：普通层 INT32 bias 对齐 (Sb = Sx * Sw)
+  → PTQ 评估
+  → 可选：cover_range Po2 → 按需重新对齐 bias → Po2 评估
   → clean ONNX + compiler encodings
 ```
 

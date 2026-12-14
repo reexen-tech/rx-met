@@ -28,7 +28,7 @@
         "per_channel_quantization": true
       },
       "bias": {
-        "comment": "已启用且具备输入和权重 scale 的普通 bias 在标准流程中对齐到累加器网格，默认使用 INT32。",
+        "comment": "按自身配置校准已启用的 bias。目标后端需要对齐到累加器网格时，可在校准后对齐到输入和权重 scale 的乘积。",
         "is_quantized": true,
         "bitwidth": 8,
         "signed": true,

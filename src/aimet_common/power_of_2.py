@@ -187,6 +187,29 @@ def validate_bias_bitwidth(bitwidth: int) -> Tuple[int, int]:
     return -(2 ** (bitwidth - 1)), 2 ** (bitwidth - 1) - 1
 
 
+def bias_alignment_issues(quantizers, is_integer):
+    issues = []
+    for role, quantizer in quantizers:
+        if quantizer is None or not getattr(quantizer, "enabled", True):
+            issues.append(f"{role} quantization is disabled or unavailable")
+        elif not is_integer(quantizer):
+            issues.append(f"{role} quantizer has no integer scale")
+        elif not quantizer.is_initialized():
+            issues.append(f"{role} quantizer is enabled but not calibrated")
+    return issues
+
+
+def raise_bias_alignment_errors(errors):
+    if errors:
+        raise ValueError(
+            "Cannot align enabled integer biases to Sx * Sw:\n"
+            + "\n".join(f"  - {error}" for error in errors)
+            + "\nEnable the required input and weight quantization and calibrate the enabled quantizers. "
+            "Set params.bias.is_quantized=false to keep the affected bias floating, or omit bias alignment "
+            "when the target supports independently calibrated biases."
+        )
+
+
 def validate_bias_values(bias_values, scales, bitwidth: int, *, name: str = "bias") -> None:
     """Reject bias values that cannot be represented on the accumulator grid."""
     import numpy as np

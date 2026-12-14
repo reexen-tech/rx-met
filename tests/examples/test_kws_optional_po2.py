@@ -22,8 +22,8 @@ from aimet_torch.v2.nn import QuantizationMixin
 from examples import quick_start_kws as kws
 
 
-def load_example(test, function_name, *, skip_po2):
-    """Compile the user's edit: remove the complete optional with-stage block."""
+def load_example(test, function_name, *, skip_po2, align_bias):
+    """Compile the example with the selected optional source steps removed."""
     tree = ast.parse(Path(kws.__file__).read_text())
     removed = []
 
@@ -38,14 +38,24 @@ def load_example(test, function_name, *, skip_po2):
                 call = item.context_expr
                 if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
                         and call.func.id == 'stage' and call.args
-                        and isinstance(call.args[0], ast.Constant)
-                        and 'Power-of-2' in str(call.args[0].value)):
-                    removed.append(node)
-                    return None
+                        and isinstance(call.args[0], ast.Constant)):
+                    label = str(call.args[0].value)
+                    if skip_po2 and 'Power-of-2' in label:
+                        removed.append(node)
+                        return None
+                    if not align_bias and '累加器 bias 对齐' in label:
+                        return None
             return self.generic_visit(node)
 
+        def visit_Expr(self, node):
+            call = node.value
+            if (not align_bias and isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name) and call.func.id == 'align_bias_scale'):
+                return None
+            return node
+
+    tree = RemoveStage().visit(tree)
     if skip_po2:
-        tree = RemoveStage().visit(tree)
         test.assertEqual(len(removed), 1, f'{function_name} must have one removable Po2 stage')
     name = 'examples._kws_without_po2'
     module = types.ModuleType(name)
@@ -69,7 +79,7 @@ class KwsOptionalPo2Test(unittest.TestCase):
         self.addCleanup(runtime.configure_output)
         torch.manual_seed(67)
 
-    def assert_bias_grid(self, model, *, rtol=1e-6):
+    def assert_bias_grid(self, model, *, aligned, rtol=1e-6):
         count = 0
         for name, module in model.named_modules():
             if not isinstance(module, (nn.Conv2d, nn.Linear)) or not isinstance(module, QuantizationMixin):
@@ -78,7 +88,10 @@ class KwsOptionalPo2Test(unittest.TestCase):
                 continue
             count += 1
             bias = module.param_quantizers['bias']
-            self.assertEqual(bias.bitwidth, 32, name)
+            self.assertEqual(bias.bitwidth, 32 if aligned else kws.DEFAULT_BW, name)
+            self.assertTrue(bias.is_initialized(), name)
+            if not aligned:
+                continue
             self.assertTrue(bias.signed, name)
             self.assertTrue(bias.symmetric, name)
             expected = (module.input_quantizers[0].get_scale().reshape(())
@@ -88,10 +101,11 @@ class KwsOptionalPo2Test(unittest.TestCase):
                                        msg=lambda message: f'{name}: {message}')
         self.assertGreater(count, 0)
 
-    def check_workflow(self, *, ptq_only, skip_po2=True):
+    def check_workflow(self, *, ptq_only, skip_po2=True, align_bias=True):
         if not ptq_only and self.device.type != 'cuda':
             self.skipTest('Floating-point training and QAT require the CUDA recurrent wheel')
-        example = load_example(self, '_run_kws_ptq' if ptq_only else '_run_kws', skip_po2=skip_po2)
+        example = load_example(self, '_run_kws_ptq' if ptq_only else '_run_kws',
+                               skip_po2=skip_po2, align_bias=align_bias)
         original_export = example.export_onnx_json
         original_evaluate = example.evaluate
         original_load = example.load_quantizer_encodings
@@ -110,13 +124,14 @@ class KwsOptionalPo2Test(unittest.TestCase):
 
         def evaluate(model, *args, **kwargs):
             if any(isinstance(module, QuantizationMixin) for module in model.modules()):
-                self.assert_bias_grid(model, rtol=1e-6 if id(model) in restored_models else 0)
+                self.assert_bias_grid(model, aligned=align_bias,
+                                      rtol=1e-6 if id(model) in restored_models else 0)
             return original_evaluate(model, *args, **kwargs)
 
         def load(model, *args, **kwargs):
             report = original_load(model, *args, **kwargs)
             restored_models.add(id(model))
-            self.assert_bias_grid(model)
+            self.assert_bias_grid(model, aligned=align_bias)
             model.eval()
             with torch.no_grad():
                 actual = model(probe.to(next(model.parameters()).device)).detach().cpu()
@@ -126,7 +141,7 @@ class KwsOptionalPo2Test(unittest.TestCase):
         exported = []
 
         def export(sim, *args, **kwargs):
-            self.assert_bias_grid(sim.model)
+            self.assert_bias_grid(sim.model, aligned=align_bias)
             original_device = next(sim.model.parameters()).device
             try:
                 sim.model.to(self.device)
@@ -205,7 +220,9 @@ class KwsOptionalPo2Test(unittest.TestCase):
         self.check_workflow(ptq_only=False)
 
     def test_ptq_only_with_optional_po2_exports_and_restores(self):
-        self.check_workflow(ptq_only=True, skip_po2=False)
+        for align_bias in (False, True):
+            with self.subTest(align_bias=align_bias):
+                self.check_workflow(ptq_only=True, skip_po2=False, align_bias=align_bias)
 
 
 if __name__ == '__main__':

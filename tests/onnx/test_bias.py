@@ -50,6 +50,35 @@ class OnnxBiasTest(unittest.TestCase):
         self.assertFalse(sim.qc_quantize_op_dict['b'].enabled)
         self.assertTrue(sim.qc_quantize_op_dict['b2'].enabled)
 
+    def test_alignment_reports_all_ineligible_biases_without_changes(self):
+        sim, _ = self.fixture.sim(second_layer=True)
+        self.fixture.apply_config(sim, {'layer_name_config': {
+            'fc': {'is_input_quantized': False},
+        }})
+        sim.compute_encodings([self.feed])
+        sim.qc_quantize_op_dict['w2'].reset_encoding_stats()
+        weight_scale = [enc.delta for enc in sim.qc_quantize_op_dict['w'].get_encodings()]
+        for call in (align_onnx_bias_scale, apply_power_of_2_workflow):
+            with self.subTest(call=call.__name__), self.assertRaises(ValueError) as raised:
+                call(sim)
+            self.assertIn('fc (b): input quantization is disabled or unavailable', str(raised.exception))
+            self.assertIn('fc2 (b2): weight quantizer is enabled but not calibrated', str(raised.exception))
+        self.assertEqual([enc.delta for enc in sim.qc_quantize_op_dict['w'].get_encodings()], weight_scale)
+        for name in ('b', 'b2'):
+            self.assertTrue(sim.qc_quantize_op_dict[name].enabled)
+            self.assertEqual(sim.qc_quantize_op_dict[name].bitwidth, 8)
+
+    def test_alignment_can_derive_bias_encoding_from_input_and_weight(self):
+        sim, _ = self.fixture.sim()
+        sim.compute_encodings([self.feed])
+        bias = sim.qc_quantize_op_dict['b']
+        bias.reset_encoding_stats()
+        self.assertTrue(bias.enabled)
+        self.assertFalse(bias.is_initialized())
+        self.assertEqual(align_onnx_bias_scale(sim)['modified'], 1)
+        self.assertTrue(bias.is_initialized())
+        self.assertEqual(bias.bitwidth, 32)
+
     def test_json1_disabled_bias_is_preserved_through_export(self):
         config = json.loads(self.config.read_text())
         config['defaults']['params']['bias']['is_quantized'] = 'False'
