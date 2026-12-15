@@ -19,6 +19,21 @@ PyTorch 在创建 `QuantizationSimModel(..., config_file=...)` 时加载 JSON1�
 
 两份文件都可在文件或具体规则对象中写说明字段。`description` 描述用途，`comment` 补充配置说明，`examples` 存放供人查看的示例。读取规则时会跳过这些说明。
 
+## 校准与转换设置
+
+在 [base_config.json](../examples/config/base_config.json) 的顶层填写校准、Po2 和对齐选项。显式传给 API 的参数优先，字段省略时使用各 API 原有的默认值。
+
+| JSON1 字段 | 读取时机与用途 |
+| --- | --- |
+| `calibration.scheme` | 创建 QuantSim 时选择校准方案。可用 `percentile`、`min_max`、`tf` 和 `tf_enhanced`，其中 `tf` 是 `min_max` 的别名。 |
+| `calibration.percentile_value` | Percentile 校准的百分位，范围为 50 到 100。 |
+| `power_of_2.method`、`power_of_2.tolerance` | 调用 Po2 转换时使用的方法和近幂次容差。方法可选 `cover_range` 或 `round`，容差为非负有限数值。 |
+| `bias_alignment.bitwidth` | 调用累加器 bias 对齐时使用的有符号位宽，范围为 2 到 32，默认 32。校准时的 bias 位宽仍由普通参数规则设置。 |
+
+示例源码展示调用 Po2 转换和累加器对齐的顺序。根据后端要求选用这些步骤，JSON1 提供执行时使用的值。
+旧 JSON1 省略这些字段时，Torch 默认使用 `min_max`，ONNX PTQ 默认使用 `percentile` 和 99.99。
+两端的 Po2 默认使用 `cover_range` 和 0.02 容差，bias 对齐默认使用 32 位。
+
 ## QuantSim 基础配置
 
 ### 普通激活字段
@@ -27,7 +42,7 @@ PyTorch 在创建 `QuantizationSimModel(..., config_file=...)` 时加载 JSON1�
 
 | 输入字段 | 输出字段 | 作用和取值 | 随仓 `base_config.json` 的值（输入，输出） |
 | --- | --- | --- | --- |
-| `is_input_quantized` | `is_output_quantized` | `true` 启用对应端口的整数量化，`false` 关闭。 | `null`（由前端按图决定），`true` |
+| `is_input_quantized` | `is_output_quantized` | `true` 启用对应端口的整数量化，`false` 关闭。 | `true`，`true` |
 | `input_bitwidth` | `output_bitwidth` | 指定量化整数位宽，配置范围为 2 到 32 位，实际支持范围由前端和算子校验。 | `8`，`8` |
 | `input_signed` | `output_signed` | `true` 对应有符号 INT，`false` 对应无符号 UINT。完整 INT8 码域为 `[-128, 127]`，UINT8 为 `[0, 255]`。 | `true`，`true` |
 | `input_symmetric` | `output_symmetric` | `true` 使用对称标定，`false` 使用非对称标定，独立于符号设置。 | `true`，`true` |
@@ -92,7 +107,7 @@ PyTorch 在创建 `QuantizationSimModel(..., config_file=...)` 时加载 JSON1�
 }
 ```
 
-已启用的普通 bias 按 JSON 中的位宽、符号和对称性校准。目标后端要求累加器 bias 网格时，可在校准后按 `bias_bitwidth` 对齐，默认采用有符号对称 INT32。对齐需要有效的输入和权重整数 scale。权重有多个通道 scale 时，bias 网格须能容纳对应的通道 scale，通常设置为逐通道。缺少量化器或标定结果时，Torch 和 ONNX 都会在写入编码前报告受影响的节点及原因。
+已启用的普通 bias 按 JSON 中的位宽、符号和对称性校准。目标后端要求累加器 bias 网格时，在校准后调用对齐接口，位宽取自 `bias_alignment.bitwidth`，默认采用有符号对称 INT32。对齐需要有效的输入和权重整数 scale。权重有多个通道 scale 时，bias 网格须能容纳对应的通道 scale，通常设置为逐通道。缺少量化器或校准结果时，Torch 和 ONNX 会在写入编码前报告受影响的节点及原因。要为 Conv 保留浮点 bias，将 JSON1 的 `op_type.Conv.params.bias.is_quantized` 设为 `false`，并检查 JSON2 是否对对应节点另有设置。
 
 ### 普通激活粒度
 
@@ -370,8 +385,8 @@ with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
         sim.model(inputs.to(device))
 ```
 
-目标后端需要累加器网格时，在校准后调用 `align_bias_scale(sim.model, bias_bitwidth=32)`，
-以 `Sb = Sx * Sw` 计算普通层 bias 的 INT32 编码。传入 ONNX QuantSim 时，该函数会调用
+目标后端需要累加器网格时，在校准后调用 `align_bias_scale(sim.model)`，
+以 `Sb = Sx * Sw` 计算普通层 bias 的编码，位宽取自 `bias_alignment.bitwidth`，默认 32。传入 ONNX QuantSim 时，该函数会调用
 `align_onnx_bias_scale()`。随后用验证集评估 PTQ。
 
 Power-of-2 是按目标后端要求选用的阶段，PTQ 和 QAT 本身不要求执行此转换。
@@ -383,15 +398,13 @@ from aimet_torch.utils_rx import apply_power_of_2_workflow
 
 apply_power_of_2_workflow(
     sim.model,
-    method="cover_range",
-    tolerance=0.02,
     align_bias_scale=False,
     verbose=True,
 )
 ```
 
 选择了目标后端所需的转换后，即可评估、按需做 QAT 并导出。底层
-`apply_power_of_2_workflow(..., align_bias_scale=True, bias_bitwidth=32)` 也支持转换后对齐 bias。
+`apply_power_of_2_workflow(..., align_bias_scale=True)` 也支持转换后对齐 bias。
 
 `apply_power_of_2_workflow()` 的 `method`、`tolerance` 同时传给普通量化器和原生
 QuantGRU / QuantLSTM，默认分别为 `"cover_range"`、`0.02`。这两个参数控制
@@ -436,7 +449,7 @@ PyTorch 工作流分别处理普通 AIMET 量化器与原生 QuantGRU/QuantLSTM�
 
 ### Conv/Linear bias 对齐的范围检查
 
-`align_bias_scale(sim.model, bias_bitwidth=32)` 在 PyTorch 中
+`align_bias_scale(sim.model)` 在 PyTorch 中
 实际将已校准 Conv/Linear 的 bias 量化器设为指定的有符号位宽（默认 32），并使用精确的
 `Sb = Sx * Sw`。对齐前逐通道检查当前 bias 的整数码是否可表示。显式请求 16 位但范围
 不足、32 位仍溢出、scale 小于量化器下限或通道布局不兼容时抛出 `ValueError`。

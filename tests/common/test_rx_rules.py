@@ -117,6 +117,26 @@ class PublicRulesTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"JSON2\.layer_name_config\.unused.*" + message):
                     QuantizationRules(None, {"layer_name_config": {"unused": rule}})
 
+    def test_workflow_options_validate_json_values(self):
+        rules = QuantizationRules({
+            "calibration": {"scheme": "percentile", "percentile_value": 97},
+            "power_of_2": {"method": "round", "tolerance": 0.0},
+            "bias_alignment": {"bitwidth": 24},
+        })
+        self.assertEqual(rules.calibration, {"scheme": "percentile", "percentile_value": 97})
+        self.assertEqual(rules.power_of_2, {"method": "round", "tolerance": 0.0})
+        self.assertEqual(rules.bias_alignment, {"bitwidth": 24})
+        for section, field, value in (
+            ("calibration", "scheme", "unknown"),
+            ("calibration", "percentile_value", 42),
+            ("power_of_2", "method", "unknown"),
+            ("power_of_2", "tolerance", -0.1),
+            ("bias_alignment", "bitwidth", 33),
+        ):
+            with self.subTest(section=section, field=field), self.assertRaisesRegex(
+                    ValueError, rf"JSON1\.{section}\.{field}"):
+                QuantizationRules({section: {field: value}})
+
     def test_null_floating_dtype_inherits_the_global_setting(self):
         rules = QuantizationRules({
             "defaults": {"activations": {"unquantized_input_dtype": "bfloat16"}},

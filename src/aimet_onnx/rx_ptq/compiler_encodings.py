@@ -17,6 +17,7 @@ from aimet_common.compiler_graph_validation import (
     common_native_recurrent_output_grid, validate_compiler_encoding_graph,
 )
 from aimet_common.quantization_grid import IntegerGrid, integer_bounds
+from aimet_common.rx_config import quantization_config_hint
 from aimet_common.quantsim_config.compute_ops import is_grid_preserving_op
 from aimet_onnx.quantization_roles import QuantizationInputRoles
 from aimet_onnx.math_scalar_constants import scalar_constant_values
@@ -310,7 +311,11 @@ class CompilerEncodingConverter:
             if not quantizer.enabled:
                 continue
             if name not in self.graph.initializers and quantizer.quant_info.usePerChannelMode:
-                raise ValueError(f"RX compiler export does not support ordinary per-channel activation grids ({name})")
+                raise ValueError(
+                    f"{name} 使用逐通道激活量化。编译器导出需要逐张量激活网格。"
+                    f"请在{quantization_config_hint(self.sim)}中将对应算子的 "
+                    "input_per_channel_quantization 或 output_per_channel_quantization 设为 false，并重新校准。"
+                )
             self.graph.validate_encoding_type(name)
             encoding = self._encoding_from_quantizer(name, quantizer)
             if name in port_names:

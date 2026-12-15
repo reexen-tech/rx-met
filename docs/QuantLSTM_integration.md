@@ -97,7 +97,8 @@ model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn)
 4. 使用同一次 `compute_encodings` 前向校准整模型。量化方案和 Percentile 值传入
    原生收集器，已锁定参数跳过收集，异常时恢复校准标志。新建原生循环层默认使用
    affine 网格。目标后端需要普通层的累加器 bias 网格时，调用
-   `align_bias_scale(sim.model, bias_bitwidth=32)`，再评估 PTQ。原生循环层内部 bias 使用自身网格和累加域重缩放。
+   `align_bias_scale(sim.model)`，再评估 PTQ。对齐位宽取自 JSON1 的 `bias_alignment.bitwidth`。
+   原生循环层内部 bias 使用自身网格和累加域重缩放。
 5. 如需统一转换到 Po2，调用 `apply_power_of_2_workflow(..., align_bias_scale=False)`，
    已选用累加器 bias 的流程在转换后重新对齐。Po2 转换与评估在冻结参数和 QAT 前完成。
    该入口分别处理普通量化器与原生循环层；模型只有循环层时仍执行并验证原生 Po2。

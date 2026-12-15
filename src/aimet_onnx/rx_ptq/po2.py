@@ -8,6 +8,7 @@ import onnx
 
 from aimet_common import libpymo
 from aimet_common.defs import QuantizationDataType
+from aimet_common.rx_config import quantization_config_hint, quantization_option
 from aimet_common.power_of_2 import (
     bias_alignment_issues,
     compute_aligned_bias_range,
@@ -166,10 +167,13 @@ def _align_quantizer(
     return [item["scale"] for item in aligned]
 
 
-def _scalar_scale(encodings: Sequence[Any], name: str) -> float:
+def _scalar_scale(encodings: Sequence[Any], name: str, sim: Any) -> float:
     scales = [float(encoding.delta) for encoding in encodings or ()]
     if len(scales) != 1:
-        raise ValueError(f"{name}: bias alignment requires a scalar input scale")
+        raise ValueError(
+            f"{name} 的 bias 对齐要求逐张量输入 scale。请在{quantization_config_hint(sim)}中"
+            "将对应算子的 input_per_channel_quantization 设为 false，并重新校准。"
+        )
     return scales[0]
 
 
@@ -213,11 +217,11 @@ def _bias_alignment_candidates(sim, temporarily_disabled):
             errors.append(f"{op.name or op.type} ({bias.name}): {', '.join(issues)}")
             continue
         candidates.append((op, bias, bias_quantizer, input_q, weight_quantizer))
-    raise_bias_alignment_errors(errors)
+    raise_bias_alignment_errors(errors, sim)
     return candidates, report
 
 
-def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int = 32) -> Dict[str, Any]:
+def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int | None = None) -> Dict[str, Any]:
     """Set Conv/Gemm/MatMul bias encodings to ``Sb = Sx * Sw``.
 
     The scale comes from live input and weight encodings, whether affine or Po2.
@@ -225,6 +229,7 @@ def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int = 32) -> Dict[str, Any
     Only biases temporarily disabled for calibration are re-enabled. All
     candidate grids are validated before any bias quantizer is modified.
     """
+    bias_bitwidth = quantization_option(sim, "bias_alignment", "bitwidth", bias_bitwidth, 32)
     validate_bias_bitwidth(bias_bitwidth)
     temporarily_disabled = set(getattr(sim, "_rx_calibration_bias_quantizers", ()))
     candidates, report = _bias_alignment_candidates(sim, temporarily_disabled)
@@ -232,7 +237,7 @@ def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int = 32) -> Dict[str, Any
     pending = []
     shared_biases = {}
     for op, bias, bias_quantizer, input_q, weight_quantizer in candidates:
-        input_scale = _scalar_scale(input_q.get_encodings(), bias.name)
+        input_scale = _scalar_scale(input_q.get_encodings(), bias.name, sim)
         weight_encodings = weight_quantizer.get_encodings()
         if not weight_encodings:
             raise ValueError(f"{bias.name}: weight encodings empty")
@@ -250,7 +255,7 @@ def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int = 32) -> Dict[str, Any
         if initializer is None:
             raise ValueError(f"{bias.name}: bias initializer is missing")
         validate_bias_values(onnx.numpy_helper.to_array(initializer),
-                             [item["scale"] for item in aligned], bias_bitwidth, name=bias.name)
+                             [item["scale"] for item in aligned], bias_bitwidth, name=bias.name, model=sim)
         per_channel = bool(bias_quantizer.quant_info.usePerChannelMode)
         if per_channel:
             params = bias_quantizer.tensor_quantizer_params
@@ -262,7 +267,10 @@ def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int = 32) -> Dict[str, Any
             if len(aligned) != channels:
                 raise ValueError(f"{bias.name}: bias quantizer cannot represent output-channel scales")
         elif len(aligned) != 1:
-            raise ValueError(f"{bias.name}: per-tensor bias cannot represent output-channel weight scales")
+            raise ValueError(
+                f"{bias.name} 的逐张量 bias 量化网格无法容纳各输出通道的权重 scale。"
+                f"请在{quantization_config_hint(sim)}中将对应算子的 params.bias.per_channel_quantization 设为 true。"
+            )
         if bias_quantizer.is_encoding_frozen():
             raise ValueError(f"{bias.name}: bias quantizer is frozen")
         signature = (tuple(item['scale'] for item in aligned), per_channel)
@@ -304,16 +312,19 @@ def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int = 32) -> Dict[str, Any
 def align_sim_encodings_to_po2(
     sim: Any,
     *,
-    method: str = "cover_range",
-    tolerance: float = 0.02,
+    method: str | None = None,
+    tolerance: float | None = None,
     align_bias_scale: bool = True,
-    bias_bitwidth: int = 32,
+    bias_bitwidth: int | None = None,
 ) -> Dict[str, Any]:
     """Apply the RX Po2 workflow to live ONNX quantizers.
 
     1. Align every enabled integer quantizer with ``cover_range`` / ``round``.
     2. Optionally overwrite Conv/Gemm/MatMul bias with ``Sb = Sx * Sw``.
     """
+    method = quantization_option(sim, "power_of_2", "method", method, "cover_range")
+    tolerance = quantization_option(sim, "power_of_2", "tolerance", tolerance, 0.02)
+    bias_bitwidth = quantization_option(sim, "bias_alignment", "bitwidth", bias_bitwidth, 32)
     temporarily_disabled = set(getattr(sim, "_rx_calibration_bias_quantizers", ()))
     if temporarily_disabled and not align_bias_scale:
         raise RuntimeError("Temporarily disabled bias quantizers require bias-scale alignment")
@@ -400,11 +411,11 @@ def align_sim_encodings_to_po2(
 @logged_operation
 def apply_power_of_2_workflow(
     sim: Any,
-    method: str = "cover_range",
-    tolerance: float = 0.02,
+    method: str | None = None,
+    tolerance: float | None = None,
     align_bias_scale: bool = True,
     verbose: bool = True,
-    bias_bitwidth: int = 32,
+    bias_bitwidth: int | None = None,
 ) -> Dict[str, Any]:
     """Convert ONNX encodings to Po2, retaining optional legacy bias alignment.
 

@@ -118,7 +118,7 @@ CPU runtime 的 CUDA 版本打印为 `None`。runtime 提供第三方依赖，�
 已有浮点模型与权重 → prepare_model → QuantizationSimModel
   → 可选：节点级量化覆盖
   → compute_encodings 校准 (PTQ)
-  → 可选：普通层 INT32 bias 对齐 (Sb = Sx * Sw)
+  → 可选：普通层累加器 bias 对齐 (Sb = Sx * Sw)
   → PTQ 评估
   → 可选：apply_power_of_2_workflow → 按需重新对齐 bias → Po2 评估
   → 可选：freeze_quantizer_parameters + CUDA QAT 微调
@@ -180,11 +180,10 @@ PyTorch 和 ONNX 共用两份配置。下表以 PyTorch 库调用为例。 [配�
 
 ```
 加载 ONNX + 真实校准样本
-  → QuantizationSimModel
+  → 创建 QuantizationSimModel，读取 JSON1 的校准方案和百分位
   → 可选：节点级量化覆盖
-  → set_percentile_value(99.99)
   → compute_encodings
-  → 可选：普通层 INT32 bias 对齐 (Sb = Sx * Sw)
+  → 可选：普通层累加器 bias 对齐 (Sb = Sx * Sw)
   → PTQ 评估
   → 可选：cover_range Po2 → 按需重新对齐 bias → Po2 评估
   → clean ONNX + compiler encodings
@@ -195,9 +194,9 @@ PyTorch 和 ONNX 共用两份配置。下表以 PyTorch 库调用为例。 [配�
 使用自己的模型和预处理样本时，传入 `--model` 与 `--calib-dir`。CPU runtime
 显式传入 `--device cpu`。输入契约、数据路径和运行命令见
 [示例说明](../examples/README.md#onnx-ptq量化已有模型)。
-ONNX 示例默认执行可选 Po2 转换块；库接口 `run_onnx_ptq()` 可传入 `enable_po2=False`
-跳过该阶段。普通层 bias 对齐始终保留。导出和恢复接口支持非 Po2 编码，仍严格检查
-网格、覆盖率和恢复输出。
+ONNX 示例默认演示 Po2 转换。库接口 `run_onnx_ptq()` 可用 `enable_po2=False` 跳过该阶段，
+已选用的 bias 对齐会继续执行。目标后端使用独立 bias 网格时，可传入 `align_bias_scale=False`。
+导出和恢复支持非 Po2 编码，并校验网格、覆盖率和恢复输出。
 
 当前 ONNX 流程适用于 PTQ；QAT 使用 PyTorch 流程。编译器 encodings 是 rx-met 的
 部署格式，必须与同次导出的 Clean ONNX 配套使用。

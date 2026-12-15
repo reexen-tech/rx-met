@@ -289,7 +289,7 @@ def verify_percentile_calibration(sim_model, verbose: bool = True) -> Dict[str, 
 
 @logged_operation
 def align_bias_scale(sim_model, verbose: bool = True,
-                     bias_bitwidth: int = 32) -> Dict[str, Any]:
+                     bias_bitwidth: int | None = None) -> Dict[str, Any]:
     """Align ordinary layer biases to Sx * Sw without changing other grids."""
     if hasattr(sim_model, "qc_quantize_op_dict"):
         from aimet_onnx.rx_ptq.po2 import align_onnx_bias_scale
@@ -301,9 +301,9 @@ def align_bias_scale(sim_model, verbose: bool = True,
 
 
 @logged_operation
-def apply_power_of_2_workflow(sim_model, method: str = "cover_range", tolerance: float = 0.02, 
+def apply_power_of_2_workflow(sim_model, method: str | None = None, tolerance: float | None = None,
                               align_bias_scale: bool = False, verbose: bool = True,
-                              bias_bitwidth: int = 32) -> Dict[str, Any]:
+                              bias_bitwidth: int | None = None) -> Dict[str, Any]:
     """
     完整的 Power-of-2 量化工作流
     
@@ -360,12 +360,16 @@ def apply_power_of_2_workflow(sim_model, method: str = "cover_range", tolerance:
         validate_native_po2_targets, apply_native_po2, verify_native_po2,
     )
     from aimet_common.power_of_2 import validate_bias_bitwidth
+    from aimet_common.rx_config import quantization_option
 
+    method = quantization_option(sim_model, "power_of_2", "method", method, "cover_range")
+    tolerance = quantization_option(sim_model, "power_of_2", "tolerance", tolerance, 0.02)
     if method not in ('round', 'cover_range'):
         raise ValueError("method must be round or cover_range")
     if not math.isfinite(tolerance) or tolerance < 0:
         raise ValueError("tolerance must be finite and nonnegative")
     if align_bias_scale:
+        bias_bitwidth = quantization_option(sim_model, "bias_alignment", "bitwidth", bias_bitwidth, 32)
         validate_bias_bitwidth(bias_bitwidth)
         _bias_alignment_candidates(sim_model)
     generic_targets = list(named_generic_quantizers(sim_model))
@@ -1243,11 +1247,11 @@ def _bias_alignment_candidates(model):
             errors.append(f"{name or '<root>'}: {', '.join(issues)}")
             continue
         candidates.append((name, module, input_q, weight_q, bias_q))
-    raise_bias_alignment_errors(errors)
+    raise_bias_alignment_errors(errors, model)
     return candidates, stats
 
 
-def _align_conv_bias_scale(model, verbose: bool = True, bias_bitwidth: int = 32) -> Dict[str, Any]:
+def _align_conv_bias_scale(model, verbose: bool = True, bias_bitwidth: int | None = None) -> Dict[str, Any]:
     """Align Conv/Linear bias to the accumulator grid, rejecting unrepresentable values.
 
     The requested signed bias width is applied to the actual PyTorch quantizer.
@@ -1256,7 +1260,9 @@ def _align_conv_bias_scale(model, verbose: bool = True, bias_bitwidth: int = 32)
     import copy
     import torch
     from aimet_common.power_of_2 import validate_bias_bitwidth, validate_bias_values
+    from aimet_common.rx_config import quantization_config_hint, quantization_option
 
+    bias_bitwidth = quantization_option(model, "bias_alignment", "bitwidth", bias_bitwidth, 32)
     validate_bias_bitwidth(bias_bitwidth)
     candidates, stats = _bias_alignment_candidates(model)
 
@@ -1264,11 +1270,16 @@ def _align_conv_bias_scale(model, verbose: bool = True, bias_bitwidth: int = 32)
     for name, module, input_q, weight_q, bias_q in candidates:
         sx = input_q.get_scale().detach()
         sw = weight_q.get_scale().detach()
-        if sx.numel() != 1 or sw.numel() not in (1, module.bias.numel()):
-            raise ValueError(f"{name}: bias alignment requires scalar input and output-channel weight scales")
+        if sx.numel() != 1:
+            raise ValueError(
+                f"{name} 的 bias 对齐要求逐张量输入 scale。请在{quantization_config_hint(model)}中"
+                "将对应算子的 input_per_channel_quantization 设为 false，并重新校准。"
+            )
+        if sw.numel() not in (1, module.bias.numel()):
+            raise ValueError(f"{name} 的权重 scale 数量须为 1 或与 bias 通道数一致。")
         target = (sx.reshape(()) * sw.reshape(-1)).to(module.bias.device)
         validate_bias_values(module.bias.detach().double().cpu().numpy(),
-                             target.double().cpu().numpy(), bias_bitwidth, name=name)
+                             target.double().cpu().numpy(), bias_bitwidth, name=name, model=model)
 
         aligned = copy.deepcopy(bias_q)
         aligned.bitwidth = bias_bitwidth
@@ -1280,7 +1291,10 @@ def _align_conv_bias_scale(model, verbose: bool = True, bias_bitwidth: int = 32)
         elif target.numel() == aligned.scale.numel():
             target = target.reshape_as(aligned.scale)
         else:
-            raise ValueError(f"{name}: bias quantizer shape cannot represent the output-channel accumulator grid")
+            raise ValueError(
+                f"{name} 的 bias 量化网格无法容纳各输出通道的 scale。"
+                f"请在{quantization_config_hint(model)}中检查对应算子的 params.bias.per_channel_quantization。"
+            )
         with torch.no_grad():
             aligned.scale.copy_(target)
         if not torch.equal(aligned.get_scale(), target):

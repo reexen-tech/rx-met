@@ -26,6 +26,7 @@ import numpy as np
 import torch
 from aimet_common.compiler_encoding_coverage import attach_compiler_encoding_coverage
 from aimet_common.compiler_encodings import finalize_compiler_encodings
+from aimet_common.rx_config import quantization_config_hint
 from aimet_common.run_context import logged_export, log_print as print
 from .custom_gru_onnx import (
     ensure_custom_gru_op_registered,
@@ -139,7 +140,11 @@ def export_onnx_json(
         for side in ("input", "output"):
             for index, quantizer in enumerate(getattr(module, f"{side}_quantizers", ())):
                 if getattr(quantizer, "shape", ()):
-                    raise ValueError(f"RX compiler export does not support ordinary per-channel activation grids ({name}.{side}[{index}])")
+                    raise ValueError(
+                        f"{name}.{side}[{index}] 使用逐通道激活量化。编译器导出需要逐张量激活网格。"
+                        f"请在{quantization_config_hint(sim.model)}中将对应算子的 "
+                        f"{side}_per_channel_quantization 设为 false，并重新校准。"
+                    )
     os.makedirs(export_dir, exist_ok=True)
     export_inputs = _prepare_export_inputs(dummy_input_shape)
     export_dummy_input = export_inputs[0] if len(export_inputs) == 1 else export_inputs

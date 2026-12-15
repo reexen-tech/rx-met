@@ -15,8 +15,6 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE_CONFIG_FILE = ROOT / "examples/config/base_config.json"
 NODE_OVERRIDE_CONFIG_FILE = ROOT / "examples/config/node_override_config.json"
 FILENAME_PREFIX = "att_mh_rnn_kws_ptq"
-QUANT_SCHEME = "percentile"
-PERCENTILE_VALUE = 99.99
 
 
 def evaluate_torch(model, feeds, device):
@@ -35,17 +33,19 @@ def evaluate_torch(model, feeds, device):
 
 def make_torch_sim(model, sample, device, config_file, bitwidth_config):
     import torch
+    from aimet_common.rx_config import QuantizationRules
     from aimet_torch.utils_rx import apply_node_override_config
     from aimet_torch.v2 import quantsim
 
     from examples.common import kws_model
 
     dummy = torch.from_numpy(sample["input"]).to(device)
+    calibration = QuantizationRules(config_file).calibration
     sim = quantsim.QuantizationSimModel(
-        model, dummy_input=dummy, quant_scheme=QUANT_SCHEME,
-        config_file=str(config_file), default_output_bw=8, default_param_bw=8,
+        model, dummy_input=dummy, quant_scheme=calibration.get("scheme", "percentile"),
+        config_file=str(config_file),
     )
-    sim.set_percentile_value(PERCENTILE_VALUE)
+    sim.set_percentile_value(calibration.get("percentile_value", 99.99))
     apply_node_override_config(sim.model, bitwidth_config, verbose=False)
     kws_model.configure_attention_quantizers(sim.model)
     sim.model.eval()
@@ -117,10 +117,10 @@ def run_torch(args):
                         validation=args.validation_dir)
         prepared = kws_model.prepare_model(model.cpu()).to(device).eval()
         sim = calibrate_torch(prepared, calibration, device, BASE_CONFIG_FILE, NODE_OVERRIDE_CONFIG_FILE)
-        align_bias_scale(sim.model, bias_bitwidth=32, verbose=False)
+        align_bias_scale(sim.model, verbose=False)
         stages["ptq"] = evaluate_torch(sim.model, validation, device)
         apply_power_of_2_workflow(sim.model, align_bias_scale=False, verbose=False)
-        align_bias_scale(sim.model, bias_bitwidth=32, verbose=False)
+        align_bias_scale(sim.model, verbose=False)
         stages["po2"] = evaluate_torch(sim.model, validation, device)
         checkpoint = run.checkpoints / f"{FILENAME_PREFIX}.pth"
         kws_model.save_checkpoint(sim.get_original_model(sim.model, qdq_weights=False),

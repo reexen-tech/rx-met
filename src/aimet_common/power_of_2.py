@@ -4,6 +4,7 @@ import math
 from typing import Optional, Tuple, Union
 
 import numpy as np
+from .rx_config import quantization_config_hint
 
 
 def is_power_of_2(value: float, relative_tolerance: float = 0.02) -> bool:
@@ -183,34 +184,47 @@ def compute_aligned_bias_range(
 def validate_bias_bitwidth(bitwidth: int) -> Tuple[int, int]:
     """Return the supported signed bias bounds shared by both frontends."""
     if type(bitwidth) is not int or not 2 <= bitwidth <= 32:
-        raise ValueError("bias_bitwidth must be an integer between 2 and 32")
+        raise ValueError("bias 对齐位宽必须是 2 到 32 的整数。请检查 JSON1 的 bias_alignment.bitwidth 或显式传入的 bias_bitwidth。")
     return -(2 ** (bitwidth - 1)), 2 ** (bitwidth - 1) - 1
 
 
 def bias_alignment_issues(quantizers, is_integer):
     issues = []
+    roles = {"input": "输入", "weight": "权重", "bias": "bias"}
     for role, quantizer in quantizers:
+        label = roles[role]
         if quantizer is None or not getattr(quantizer, "enabled", True):
-            issues.append(f"{role} quantization is disabled or unavailable")
+            issues.append(f"{label}量化已关闭或缺少可用量化器")
         elif not is_integer(quantizer):
-            issues.append(f"{role} quantizer has no integer scale")
+            issues.append(f"{label}量化器没有整数 scale")
         elif not quantizer.is_initialized():
-            issues.append(f"{role} quantizer is enabled but not calibrated")
+            issues.append(f"{label}量化器已启用，尚未校准")
     return issues
 
 
-def raise_bias_alignment_errors(errors):
-    if errors:
-        raise ValueError(
-            "Cannot align enabled integer biases to Sx * Sw:\n"
-            + "\n".join(f"  - {error}" for error in errors)
-            + "\nEnable the required input and weight quantization and calibrate the enabled quantizers. "
-            "Set params.bias.is_quantized=false to keep the affected bias floating, or omit bias alignment "
-            "when the target supports independently calibrated biases."
+def raise_bias_alignment_errors(errors, model):
+    if not errors:
+        return
+    message = (
+        "以下节点的整数 bias 无法对齐到 Sx * Sw\n"
+        + "\n".join(f"  - {error}" for error in errors)
+        + f"\n在{quantization_config_hint(model)}中修改对应算子的配置。"
+        "\n保留浮点 bias 时，将 op_type.<算子类型>.params.bias.is_quantized 设为 false，"
+        "例如 Conv 对应 op_type.Conv.params.bias.is_quantized。"
+        "\n需要对齐时，检查对应算子的 is_input_quantized 和 params.weight.is_quantized，"
+        "并校准已启用的量化器。"
+    )
+    rules = getattr(model, "_rx_quantization_rules", None)
+    if rules is not None and rules.names:
+        location = f"JSON2 节点覆盖文件「{rules.node_path}」" if rules.node_path != "JSON2" else "传入的 JSON2"
+        message += (
+            f"\n若{location}覆盖了这些设置，请检查 layer_name_config 中对应的节点名或通配规则。"
+            "关闭单个节点的 bias 量化时，将该规则的 params.bias.is_quantized 设为 false。"
         )
+    raise ValueError(message)
 
 
-def validate_bias_values(bias_values, scales, bitwidth: int, *, name: str = "bias") -> None:
+def validate_bias_values(bias_values, scales, bitwidth: int, *, name: str = "bias", model=None) -> None:
     """Reject bias values that cannot be represented on the accumulator grid."""
     import numpy as np
 
@@ -225,6 +239,7 @@ def validate_bias_values(bias_values, scales, bitwidth: int, *, name: str = "bia
         codes = np.rint(bias / scale)
     if not np.all(np.isfinite(codes) & (codes >= qmin) & (codes <= qmax)):
         raise ValueError(
-            f"{name}: bias is not representable at Sx*Sw with signed {bitwidth}-bit range; "
-            "use a supported wider bias width or revise the input/weight grid"
+            f"{name} 的 bias 超出 Sx * Sw 网格下有符号 {bitwidth} 位的可表示范围。"
+            f"请在{quantization_config_hint(model)}中检查 bias_alignment.bitwidth "
+            "及对应层的输入和权重量化配置。"
         )

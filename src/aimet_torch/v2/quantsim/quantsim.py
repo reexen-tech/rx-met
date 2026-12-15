@@ -273,6 +273,8 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         from aimet_common.rx_config import QuantizationRules, resolve_json1_path
 
         rx_rules = QuantizationRules(resolve_json1_path(config_file))
+        if quant_scheme is None:
+            quant_scheme = rx_rules.calibration.get("scheme")
         if not quant_scheme:
             old_default = QuantScheme.post_training_tf_enhanced
             new_default = QuantScheme.min_max
@@ -525,6 +527,8 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         self.model._rx_percentile_value = self._percentile_value
         self.model._rx_port_roles, self.model._rx_port_shapes = ports
         apply_rules(self.model, rx_rules)
+        if quant_scheme == QuantScheme.post_training_percentile and "percentile_value" in rx_rules.calibration:
+            self.set_percentile_value(rx_rules.calibration["percentile_value"])
 
     # pylint: disable=arguments-differ
     @overload

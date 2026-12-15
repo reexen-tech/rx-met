@@ -99,19 +99,15 @@ print("FP32:", evaluate(model))
 先在浮点模型上调用 `prepare_model()`，再创建模拟器，按需应用节点覆盖配置。
 整数 QuantSim 默认启用已替换的 QuantGRU / QuantLSTM 内部量化；只使用基础配置时，
 可省略下面的 `apply_node_override_config()` 调用，原生内部位宽沿用算子配置。
-下面的辅助函数供首次量化和后续恢复共用，避免两侧配置不一致：
+校准方案、百分位和量化规则都来自同一份 JSON1。下面的辅助函数供首次量化和后续恢复共用。
 
 ```python
 def create_sim(prepared_model):
     sim = quantsim.QuantizationSimModel(
         prepared_model,
         dummy_input=dummy_input,
-        quant_scheme="percentile",
         config_file=str(base_config),
-        default_output_bw=8,
-        default_param_bw=8,
     )
-    sim.set_percentile_value(99.99)
     apply_node_override_config(
         sim.model, node_override_config_file=node_override_config, verbose=True,
     )
@@ -164,13 +160,13 @@ with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
         sim.model(inputs.to(device))
 
 # 可选。目标后端需要累加器 bias 编码时执行。
-align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
+align_bias_scale(sim.model)
 print("PTQ:", evaluate(sim.model))
 ```
 
 同一次前向校准普通层和原生 QuantGRU/QuantLSTM 的量化点，包括已启用的 bias。
-目标后端需要累加器编码时，校准后用 `align_bias_scale()` 将普通 Conv/Linear 的 bias 对齐为
-INT32、`Sb = Sx * Sw`，再评估 PTQ。此步骤可独立于 Po2 执行。
+目标后端需要累加器编码时，校准后用 `align_bias_scale()` 将普通 Conv/Linear 的 bias 按
+`Sb = Sx * Sw` 对齐，再评估 PTQ。对齐位宽在 JSON1 的 `bias_alignment.bitwidth` 中设置。
 只被某些输入触发的分支也需要校准覆盖；启用但未校准的量化点可能在导出时被拒绝。
 修改位宽、对称性、前处理或图结构后，应重新校准并评估；原生算子的配置重置限制见
 [循环算子接入](QuantLSTM_integration.md#使用与配置)。
@@ -185,13 +181,11 @@ do_po2 = True
 if do_po2:
     po2_report = apply_power_of_2_workflow(
         sim.model,
-        method="cover_range",
-        tolerance=0.02,
         align_bias_scale=False,
         verbose=True,
     )
     # 可选。此前选用累加器对齐时，在 Po2 转换后重算 bias。
-    align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
+    align_bias_scale(sim.model)
     print("Po2:", evaluate(sim.model))
 ```
 

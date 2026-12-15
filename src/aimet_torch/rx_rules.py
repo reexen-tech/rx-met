@@ -287,6 +287,8 @@ def apply_rules(model, rules, *, verbose=False):
             "data" if i >= len(input_data) or input_data[i] else "control"
             for i in range(len(ins))
         ]
+        for index in getattr(mod, "_rx_parameter_inputs", ()):
+            roles[index] = "parameter"
         typ = _onnx_type(mod)
         fused = getattr(mod, "_rx_fused_ports", ())
         node = rules.resolve(name, typ, roles, keys)
@@ -310,9 +312,8 @@ def apply_rules(model, rules, *, verbose=False):
             ("input", ins, originals[0], node.inputs, fp_in, new_in),
             ("output", outs, originals[1], [node.output] * len(outs), fp_out, new_out),
         ):
-            flags = input_data if side == "input" else output_data
             for i in range(len(slots)):
-                data = i >= len(flags) or flags[i]
+                data = roles[i] == "data" if side == "input" else i >= len(output_data) or output_data[i]
                 f = formats[i] if data else {}
                 # Eval Dropout is an identity and has no node to own encodings on export.
                 identity_port = (

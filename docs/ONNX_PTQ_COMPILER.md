@@ -149,6 +149,7 @@ sim = load_onnx_ptq_artifacts(
 ```
 
 加载器从 JSON 恢复编译器网格，从 ONNX 读取模拟状态，并核对图映射和恢复后的网格。
+校准方案和百分位按字段取值，优先采用显式 API 参数，再采用 ONNX 保存的生效值，最后按 JSON1 和 API 默认值补齐。
 较早的 ONNX 缺少这些元数据时，使用配套的 schema 4 编译器 JSON 重建可确定的网格，
 可选的 `base_config_file` 仅用于缺少嵌入规则时提供 JSON1。对旧图和配套 JSON
 无法确定的端口归属或 BF16/FP16 评估舍入，需要用支持内嵌状态的版本重新导出才能精确恢复。
@@ -322,10 +323,10 @@ QuantSim 后按需调用 `apply_node_override_config(sim, ...)`，再用 `sim.co
 
 示例的默认规则：
 
-- 在 `compute_encodings` 前设置 `percentile=99.99`。Torch 和 ONNX 共用 `aimet_common.percentile` 的 2048 桶动态直方图、样本计数和百分位取点；后续批次超出范围时扩容并合并历史统计。设为 100 时保留完整观测范围。
+- 示例的 `calibration.scheme` 为 `percentile`，`calibration.percentile_value` 为 99.99。Torch 和 ONNX 共用 `aimet_common.percentile` 的 2048 桶动态直方图、样本计数和百分位取点。后续批次超出范围时扩容并合并历史统计，百分位设为 100 时保留完整观测范围。
 - 激活和权重使用对称量化。启用的 bias 参与校准。示例在校准后调用 `align_onnx_bias_scale()`，用 `Sb = Sx * Sw` 演示 INT32 累加器编码。目标后端使用独立 bias 网格时，可省略源码中标记为可选的对齐和重算调用。
 - 默认整数类型固定为 INT；可通过 JSON2 `*_signed=false` 选择 UINT。整数符号与 `*_symmetric` 独立，UINT 对称模式将负值截为零，不自动退回 INT。
-- 启用 Power-of-2 时，使用与 `src/aimet_torch/power_of_2_quantization.py` 相同的 `cover_range`（容差 2%）。
+- 示例通过 JSON1 的 `power_of_2.method` 和 `power_of_2.tolerance` 使用 `cover_range` 和 2% 容差。累加器对齐位宽取自 `bias_alignment.bitwidth`。
 - 示例独立调用 Po2 和 bias 对齐。启用对齐时，用转换后的输入和权重 scale 重算 bias，再评估。Po2 接口也支持 `align_bias_scale=True` 的合并调用。
 - 权重默认 per-channel；Gemm 保持 per-channel；无 Conv+Relu supergroup
 

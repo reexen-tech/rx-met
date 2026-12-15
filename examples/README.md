@@ -47,6 +47,8 @@ python3 examples/quick_start_kws.py \
 
 两个脚本默认用随附的 JSON2 展示节点级量化覆盖。只使用基础配置时，可省略源码中的覆盖步骤和对应文件检查。KWS 的重载使用保存侧实际应用的配置。
 
+校准方案、百分位、Po2 策略和 bias 对齐位宽在同一份基础配置中设置。[示例基础配置](config/base_config.json)
+
 示例在校准后直接演示累加器 bias 对齐，Po2 转换后演示按新 scale 重算。目标后端使用独立 bias 网格时，可注释源码中的对齐步骤和 Po2 后的重算调用。
 
 已有静态 ONNX 和预处理好的校准样本目录时，也可从 `aimet_onnx.rx_ptq` 调用 `run_onnx_ptq()`。该接口默认使用 CPU provider 并执行 bias 对齐。目标后端使用独立 bias 网格时，传入 `align_bias_scale=False`。示例的 `choose_providers()` 展示了如何选择 CUDA provider。

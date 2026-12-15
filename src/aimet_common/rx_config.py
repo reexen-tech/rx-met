@@ -52,6 +52,7 @@ _NODE = (
     }
 )
 _NATIVE = {"GRU_config", "LSTM_config"}
+_WORKFLOW_SECTIONS = {"calibration", "power_of_2", "bias_alignment"}
 _REMOVED = {
     "ops": "defaults.activations",
     "input_bitwidths": "input_bitwidth",
@@ -343,7 +344,7 @@ def _parse_base(document, path, diag):
         "model_output",
     }
     diag.keys(
-        document, {"defaults", "op_type", "params"} | graph_fields | _NATIVE, path
+        document, {"defaults", "op_type", "params"} | graph_fields | _NATIVE | _WORKFLOW_SECTIONS, path
     )
     if "params" in document:
         diag.warn(
@@ -466,6 +467,60 @@ def _parse_base(document, path, diag):
     return groups, types, backend
 
 
+def _parse_workflow_options(document, path, diag):
+    calibration_path = f"{path}.calibration"
+    calibration = _object(document.get("calibration", {}), calibration_path)
+    diag.keys(calibration, {"scheme", "percentile_value"}, calibration_path)
+    scheme = calibration.get("scheme")
+    percentile = calibration.get("percentile_value")
+    calibration_options = {}
+    if scheme is not None:
+        calibration_options["scheme"] = _enum(
+            scheme, {"min_max", "tf", "tf_enhanced", "percentile"}, f"{calibration_path}.scheme"
+        )
+    if percentile is not None:
+        if type(percentile) not in (int, float) or not 50 <= percentile <= 100:
+            raise ValueError(f"{calibration_path}.percentile_value 应为 50 到 100 之间的数值，实际为 {percentile!r}")
+        calibration_options["percentile_value"] = percentile
+
+    po2_path = f"{path}.power_of_2"
+    po2 = _object(document.get("power_of_2", {}), po2_path)
+    diag.keys(po2, {"method", "tolerance"}, po2_path)
+    method = po2.get("method")
+    tolerance = po2.get("tolerance")
+    po2_options = {}
+    if method is not None:
+        po2_options["method"] = _enum(method, {"cover_range", "round"}, f"{po2_path}.method")
+    if tolerance is not None:
+        if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance < 0:
+            raise ValueError(f"{po2_path}.tolerance 应为有限的非负数值，实际为 {tolerance!r}")
+        po2_options["tolerance"] = tolerance
+
+    bias_path = f"{path}.bias_alignment"
+    bias = _object(document.get("bias_alignment", {}), bias_path)
+    diag.keys(bias, {"bitwidth"}, bias_path)
+    bitwidth = bias.get("bitwidth")
+    bias_options = {}
+    if bitwidth is not None:
+        bias_options["bitwidth"] = _width(bitwidth, f"{bias_path}.bitwidth")
+    return calibration_options, po2_options, bias_options
+
+
+def quantization_option(model, section, field, value, default):
+    """Resolve explicit API values, then JSON1 options, then library defaults."""
+    if value is not None:
+        return value
+    rules = getattr(model, "_rx_quantization_rules", None)
+    return getattr(rules, section, {}).get(field, default)
+
+
+def quantization_config_hint(model):
+    rules = getattr(model, "_rx_quantization_rules", None)
+    if rules is not None and rules.base_path != "JSON1":
+        return f"量化配置文件「{rules.base_path}」"
+    return "创建 QuantSim 时传入的 JSON1（示例为 examples/config/base_config.json）"
+
+
 @dataclass
 class NodeRules:
     inputs: list
@@ -517,6 +572,9 @@ class QuantizationRules:
         self.nodes, self.node_path = read_document(node_file, "JSON2")
         self.diagnostics = diagnostics or Diagnostics()
         self.defaults, self.op_types, self.backend = _parse_base(
+            self.base, self.base_path, self.diagnostics
+        )
+        self.calibration, self.power_of_2, self.bias_alignment = _parse_workflow_options(
             self.base, self.base_path, self.diagnostics
         )
         self.diagnostics.keys(

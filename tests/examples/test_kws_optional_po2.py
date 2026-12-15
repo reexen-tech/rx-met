@@ -88,7 +88,7 @@ class KwsOptionalPo2Test(unittest.TestCase):
                 continue
             count += 1
             bias = module.param_quantizers['bias']
-            self.assertEqual(bias.bitwidth, 32 if aligned else kws.DEFAULT_BW, name)
+            self.assertEqual(bias.bitwidth, 32 if aligned else 8, name)
             self.assertTrue(bias.is_initialized(), name)
             if not aligned:
                 continue

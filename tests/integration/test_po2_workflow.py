@@ -635,8 +635,11 @@ class BiasAlignmentDiagnosticsTest(unittest.TestCase):
         for call in calls:
             with self.assertRaises(ValueError) as raised:
                 call()
-            self.assertIn('1: input quantization is disabled or unavailable', str(raised.exception))
-            self.assertIn('2: weight quantizer is enabled but not calibrated', str(raised.exception))
+            message = str(raised.exception)
+            self.assertIn('1: 输入量化已关闭或缺少可用量化器', message)
+            self.assertIn('2: 权重量化器已启用，尚未校准', message)
+            self.assertIn(str(BASE_CONFIG), message)
+            self.assertIn('op_type.<算子类型>.params.bias.is_quantized', message)
         self.assertIs(first.param_quantizers['weight'], weight)
         torch.testing.assert_close(weight.get_scale(), weight_scale, rtol=0, atol=0)
         self.assertIs(first.param_quantizers['bias'], bias)

@@ -27,6 +27,8 @@ def attach_simulation_metadata(model, sim, bindings, rules):
         "rules": rules,
         "param_type": str(sim._param_type),
         "activation_type": str(sim._activation_type),
+        "quant_scheme": getattr(sim, "_rx_calibration_scheme", None),
+        "percentile_value": getattr(sim, "_percentile_value", None),
         "port_exclusions": export_port_exclusions(sim),
         "disabled_quantizers": overrides.get("disabled_quantizers", []),
     }

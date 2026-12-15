@@ -196,6 +196,25 @@ class OnnxArtifactsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'compiler encodings?'):
             self.fixture.verify(artifacts, expected)
 
+    def test_reload_recovers_effective_calibration_settings(self):
+        config = json.loads(self.config.read_text())
+        config['calibration'] = {'scheme': 'percentile', 'percentile_value': 93}
+        self.config.write_text(json.dumps(config))
+        source = make_graph()
+        original = pipeline.create_onnx_ptq_sim(
+            source, self.feed, base_config_file=self.config, percentile_value=96,
+        )
+        self.assertEqual(original._percentile_value, 96)
+        original.compute_encodings([self.feed])
+        artifacts = pipeline.export_onnx_json(original, source, self.path / 'calibration', 'model')
+        restored = load_onnx_ptq_artifacts(artifacts, self.feed)
+        self.assertEqual(restored._rx_calibration_scheme, 'percentile')
+        self.assertEqual(restored._percentile_value, 96)
+        np.testing.assert_array_equal(
+            restored.session.run(None, self.feed)[0],
+            original.session.run(None, self.feed)[0],
+        )
+
     def _shape_artifacts(self):
         fixture = fixtures.OnnxGraphFixture(self)
         nodes = [

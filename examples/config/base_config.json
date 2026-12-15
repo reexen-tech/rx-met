@@ -1,10 +1,22 @@
 {
   "description": "标准整数 PTQ 的基础配置，包含全局默认值、算子类型规则以及 GRU 和 LSTM 的原生量化设置。",
+  "calibration": {
+    "scheme": "percentile",
+    "percentile_value": 99.99
+  },
+  "power_of_2": {
+    "method": "cover_range",
+    "tolerance": 0.02
+  },
+  "bias_alignment": {
+    "comment": "用于累加器对齐的位宽。普通层 bias 的校准位宽由 defaults.params.bias 或算子类型规则控制。",
+    "bitwidth": 32
+  },
   "defaults": {
     "comment": "全局默认值、算子类型规则和节点例外按字段依次覆盖。null 表示继承前一级规则。",
     "activations": {
       "comment": "输入和输出独立控制。未整数量化的浮点端口按指定格式舍入，再转回原数据类型参与评估。",
-      "is_input_quantized": null,
+      "is_input_quantized": true,
       "is_output_quantized": true,
       "input_bitwidth": 8,
       "output_bitwidth": 8,

@@ -92,6 +92,7 @@ artifacts = export_onnx_json(
 JSON 读取实际位宽、scale 和 zero point。例如生产者输出使用 A16 时，下游单独关闭的
 输入仍保持对应的端口配置。运行 `run_onnx_ptq()` 或 ONNX PTQ 示例时，另有
 `.meta.json` 评估报告。
+重载校准方案和百分位时，显式 API 参数优先，其次是 ONNX 保存的生效值，再使用 JSON1 和 API 默认值。
 
 兼容名称 `export_onnx_compiler_artifacts()` 接受同样的参数，返回与 `export_onnx_json()`
 相同的字典。两框架
@@ -210,7 +211,6 @@ del template_sim
 state = torch.load("output/master_weights.pth", map_location="cpu", weights_only=True)
 master_model.load_state_dict(state, strict=True)
 fresh_sim = quantsim.QuantizationSimModel(master_model, **sim_options)
-fresh_sim.set_percentile_value(99.99)  # 使用 Percentile 时沿用保存侧的设置
 # 保存侧应用过 JSON2 时，重载前应用同一份配置。
 apply_node_override_config(fresh_sim.model, node_override_config_file=node_override_config)
 load_quantizer_encodings(

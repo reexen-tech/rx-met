@@ -62,16 +62,6 @@ from aimet_common.run_context import execution
 # ============================================================================
 # 全局配置（命令行参数也可以覆盖模型、样本与设备）
 # ============================================================================
-QUANT_SCHEME = "percentile"
-PERCENTILE_VALUE = 99.99
-PARAM_TYPE = "int8"
-ACTIVATION_TYPE = "int8"
-
-# Power-of-2 转换参数和普通层 bias 的量化位宽。
-PO2_METHOD = "cover_range"
-PO2_TOLERANCE = 0.02
-BIAS_BITWIDTH = 32
-
 # 基础量化规则和节点覆盖配置。
 BASE_CONFIG_FILE = _HERE / "config" / "base_config.json"
 NODE_OVERRIDE_CONFIG_FILE = _HERE / "config" / "node_override_config.json"
@@ -313,11 +303,6 @@ def _run_onnx_ptq(run, args) -> None:
     print(f"base config:   {args.base_config}")
     print(f"node overrides: {args.node_overrides}")
     print(f"providers:  {providers}")
-    print(
-        f"scheme:     {QUANT_SCHEME}={PERCENTILE_VALUE}  "
-        f"W={PARAM_TYPE} A={ACTIVATION_TYPE}  "
-        f"po2={PO2_METHOD}"
-    )
 
     # ------------------------------------------------------------------
     # 步骤 1: 加载数据和模型
@@ -374,10 +359,6 @@ def _run_onnx_ptq(run, args) -> None:
             original_model,
             feeds[0],
             base_config_file=args.base_config,
-            param_type=PARAM_TYPE,
-            activation_type=ACTIVATION_TYPE,
-            quant_scheme=QUANT_SCHEME,
-            percentile_value=PERCENTILE_VALUE,
             providers=providers,
             work_dir=run.work / "aimet",
         )
@@ -398,7 +379,7 @@ def _run_onnx_ptq(run, args) -> None:
     bias_reports = {}
     # 目标后端需要累加器 bias 网格时执行。使用独立 bias 网格时，省略此步骤和 Po2 后的重算。
     with stage("累加器 bias 对齐（可选）", timings):
-        bias_reports["ptq"] = align_onnx_bias_scale(sim, bias_bitwidth=BIAS_BITWIDTH)
+        bias_reports["ptq"] = align_onnx_bias_scale(sim)
     _, ptq_evaluation = evaluate_onnx_dataset(
         sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
     )
@@ -418,13 +399,11 @@ def _run_onnx_ptq(run, args) -> None:
         print("按目标后端要求选用 Power-of-2；本示例执行转换演示。")
         po2_report = apply_power_of_2_workflow(
             sim,
-            method=PO2_METHOD,
-            tolerance=PO2_TOLERANCE,
             align_bias_scale=False,
             verbose=True,
         )
         # 可选。选用了累加器对齐时，用转换后的输入和权重 scale 重算 bias。
-        bias_reports["po2"] = align_onnx_bias_scale(sim, bias_bitwidth=BIAS_BITWIDTH)
+        bias_reports["po2"] = align_onnx_bias_scale(sim)
         _, po2_evaluation = evaluate_onnx_dataset(
             sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
         )
@@ -433,8 +412,8 @@ def _run_onnx_ptq(run, args) -> None:
         print_accuracy_report("Po2 验证", po2_evaluation)
         evaluations["po2"] = po2_evaluation
         po2_metadata = {
-            "po2_method": PO2_METHOD,
-            "po2_tolerance": PO2_TOLERANCE,
+            "po2_method": po2_report["method"],
+            "po2_tolerance": po2_report["tolerance"],
             "po2_vs_fp32": po2_eval,
             "po2_bias_align": bias_reports.get("po2"),
             "po2_changes": po2_report["po2_changes"],
@@ -486,10 +465,10 @@ def _run_onnx_ptq(run, args) -> None:
             "evaluation_source": "validation" if validation_dir is not None else "calibration",
             "validation_dir": str(validation_dir.resolve()) if validation_dir is not None else None,
             "evaluation": evaluations,
-            "quant_scheme": QUANT_SCHEME,
-            "percentile_value": PERCENTILE_VALUE,
+            "quant_scheme": sim._rx_calibration_scheme,
+            "percentile_value": getattr(sim, "_percentile_value", None),
             "align_bias_scale": bool(bias_reports),
-            "bias_bitwidth": BIAS_BITWIDTH,
+            "bias_bitwidth": sim._rx_quantization_rules.bias_alignment.get("bitwidth", 32),
             "ptq_vs_fp32": ptq_report,
             "bias_align": bias_reports.get("ptq"),
             **po2_metadata,

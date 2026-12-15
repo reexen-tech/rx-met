@@ -114,9 +114,6 @@ QAT_EPOCHS = 1
 FP_LR = 5e-4          # kws_streaming --learning_rate 第一段
 QAT_LR = 1e-4
 
-QUANT_SCHEME = "percentile"
-PERCENTILE_VALUE = 99.99
-DEFAULT_BW = 8
 MAX_CALIB_BATCHES = 100
 
 BASE_CONFIG_FILE = _HERE / "config" / "base_config.json"
@@ -454,11 +451,8 @@ def _run_kws_ptq(args, run):
     # 将函数式算子展开为可设置量化器的模块，使用真实 MFCC 形状构建 QuantSim。
     prepared = prepare_model(model.cpu()).to(DEVICE).eval()
     dummy = torch.from_numpy(feeds[0]["input"]).to(DEVICE)
-    sim_options = dict(dummy_input=dummy, quant_scheme=QUANT_SCHEME,
-                       config_file=str(args.base_config), default_output_bw=DEFAULT_BW,
-                       default_param_bw=DEFAULT_BW)
+    sim_options = dict(dummy_input=dummy, config_file=str(args.base_config))
     sim = quantsim.QuantizationSimModel(prepared, **sim_options)
-    sim.set_percentile_value(PERCENTILE_VALUE)
     # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时，省略此步骤和重载处的对应调用。
     with stage("节点级量化覆盖（可选）", {}):
         apply_node_override_config(sim.model, args.node_overrides, verbose=True)
@@ -470,14 +464,14 @@ def _run_kws_ptq(args, run):
             sim.model(torch.from_numpy(feed["input"]).to(DEVICE))
     # 目标后端需要累加器 bias 网格时执行。使用独立 bias 网格时，省略此步骤和 Po2 后的重算。
     with stage("累加器 bias 对齐（可选）", {}):
-        align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
+        align_bias_scale(sim.model)
     stage_outputs["ptq"] = outputs(sim.model)
     po2_report = None
     with stage("Power-of-2 量化（可选）", {}):
         # 目标后端要求 Po2 时，将校准得到的量化步长转换成 2 的幂。
         po2_report = apply_power_of_2_workflow(sim.model, align_bias_scale=False, verbose=True)
         # 可选。选用了累加器对齐时，用转换后的输入和权重 scale 重算 bias。
-        align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
+        align_bias_scale(sim.model)
         stage_outputs["po2"] = outputs(sim.model)
     checkpoint = run.checkpoints / "att_mh_rnn_kws_ptq.pth"
     # 独立保存未经 QDQ 处理的主权重，恢复时再加载对应的量化编码。
@@ -492,7 +486,6 @@ def _run_kws_ptq(args, run):
     fresh = prepare_model(_new_model(args.rnn_type).eval())
     load_checkpoint(fresh, checkpoint, args.rnn_type, DEVICE, speech_features=frontend)
     restored = quantsim.QuantizationSimModel(fresh, **sim_options)
-    restored.set_percentile_value(PERCENTILE_VALUE)
     # 保存侧应用过节点级覆盖时，重载前应用相同的 JSON2。
     apply_node_override_config(restored.model, args.node_overrides, verbose=True)
     configure_attention_quantizers(restored.model)
@@ -596,12 +589,8 @@ def _run_kws(args, run):
         sim = quantsim.QuantizationSimModel(
             prepared_model,
             dummy_input=dummy_input,
-            quant_scheme=QUANT_SCHEME,
             config_file=str(args.base_config),
-            default_output_bw=DEFAULT_BW,
-            default_param_bw=DEFAULT_BW,
         )
-        sim.set_percentile_value(PERCENTILE_VALUE)
 
     # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时，省略此步骤和重载处的对应调用。
     with stage("节点级量化覆盖（可选）", timings):
@@ -619,7 +608,7 @@ def _run_kws(args, run):
 
     # 目标后端需要累加器 bias 网格时执行。使用独立 bias 网格时，省略此步骤和 Po2 后的重算。
     with stage("累加器 bias 对齐（可选）", timings):
-        align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
+        align_bias_scale(sim.model)
     ptq_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
     print(f"PTQ 量化精度: {ptq_accuracy * 100:.2f}%")
 
@@ -633,7 +622,7 @@ def _run_kws(args, run):
             verbose=True,
         )
         # 可选。选用了累加器对齐时，用转换后的输入和权重 scale 重算 bias。
-        align_bias_scale(sim.model, bias_bitwidth=32, verbose=True)
+        align_bias_scale(sim.model)
         po2_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
         print(f"Power-of-2 量化精度: {po2_accuracy * 100:.2f}%")
 
@@ -673,12 +662,8 @@ def _run_kws(args, run):
         fresh_sim = quantsim.QuantizationSimModel(
             fresh_prepared,
             dummy_input=dummy_input,
-            quant_scheme=QUANT_SCHEME,
             config_file=str(args.base_config),
-            default_output_bw=DEFAULT_BW,
-            default_param_bw=DEFAULT_BW,
         )
-        fresh_sim.set_percentile_value(PERCENTILE_VALUE)
         # 保存侧应用过节点级覆盖时，重载前应用相同的 JSON2。
         apply_node_override_config(fresh_sim.model, args.node_overrides, verbose=True)
         configure_attention_quantizers(fresh_sim.model)

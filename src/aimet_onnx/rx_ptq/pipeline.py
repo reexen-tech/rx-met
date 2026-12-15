@@ -24,7 +24,7 @@ from aimet_common.run_context import (
     reuse_config_snapshots,
 )
 from aimet_common.onnx_shapes import save_onnx_with_shapes, validate_onnx_shapes
-from aimet_common.rx_config import QuantizationRules, resolve_config_alias, resolve_json1_path
+from aimet_common.rx_config import QuantizationRules, quantization_option, resolve_config_alias, resolve_json1_path
 from .calibration import inspect_model_input_dtypes, inspect_model_inputs, iter_calibration_feeds
 from .compiler_encodings import CompilerEncodingConverter
 from .conv_bn import apply_conv_bn_boundaries
@@ -216,8 +216,8 @@ def create_onnx_ptq_sim(
     node_override_config_file: str | Path | dict | None = None,
     param_type: str = "int8",
     activation_type: str = "int8",
-    quant_scheme: str = "percentile",
-    percentile_value: float = 99.99,
+    quant_scheme: str | None = None,
+    percentile_value: float | None = None,
     providers: Sequence[str] = ("CPUExecutionProvider",),
     work_dir: str | Path | None = None,
     config_file: str | Path | None = None,
@@ -244,11 +244,16 @@ def _create_onnx_ptq_sim_from_rules(original_model, dummy_input, *, rules, param
                                    quant_scheme, percentile_value, providers, work_dir):
     from .rules import apply_rules
 
+    if quant_scheme is None:
+        quant_scheme = rules.calibration.get("scheme", "percentile")
+    if percentile_value is None:
+        percentile_value = rules.calibration.get("percentile_value", 99.99)
     with rules.aimet_config_file("onnx") as graph_file:
         sim = _create_graph_sim(original_model, dummy_input, config_file=graph_file,
                                 param_type=param_type, activation_type=activation_type,
                                 quant_scheme=quant_scheme, percentile_value=percentile_value,
                                 providers=providers, work_dir=work_dir)
+    sim._rx_calibration_scheme = quant_scheme if isinstance(quant_scheme, str) else None
     apply_rules(sim, rules)
     return sim
 
@@ -378,8 +383,8 @@ def load_onnx_ptq_artifacts(
     base_config_file: str | Path | None = None,
     param_type: str | None = None,
     activation_type: str | None = None,
-    quant_scheme: str = "percentile",
-    percentile_value: float = 99.99,
+    quant_scheme: str | None = None,
+    percentile_value: float | None = None,
     providers: Sequence[str] = ("CPUExecutionProvider",),
     work_dir: str | Path | None = None,
     config_file: str | Path | None = None,
@@ -407,6 +412,10 @@ def load_onnx_ptq_artifacts(
     constructor = simulation or {}
     param_type = param_type or constructor.get("param_type", "int8")
     activation_type = activation_type or constructor.get("activation_type", "int8")
+    if quant_scheme is None:
+        quant_scheme = constructor.get("quant_scheme")
+    if percentile_value is None:
+        percentile_value = constructor.get("percentile_value")
     if snapshot is None:
         rules = QuantizationRules(resolve_json1_path(base_config_file, argument_name="base_config_file"))
     else:
@@ -439,8 +448,8 @@ def verify_onnx_ptq_artifacts(
     base_config_file: str | Path | None = None,
     param_type: str | None = None,
     activation_type: str | None = None,
-    quant_scheme: str = "percentile",
-    percentile_value: float = 99.99,
+    quant_scheme: str | None = None,
+    percentile_value: float | None = None,
     providers: Sequence[str] = ("CPUExecutionProvider",),
     atol: float = 1e-5,
     rtol: float = 1e-4,
@@ -546,13 +555,13 @@ def run_onnx_ptq(
     node_override_config_file: str | Path | dict | None = None,
     param_type: str = "int8",
     activation_type: str = "int8",
-    quant_scheme: str = "percentile",
-    percentile_value: float = 99.99,
-    po2_method: str = "cover_range",
-    po2_tolerance: float = 0.02,
+    quant_scheme: str | None = None,
+    percentile_value: float | None = None,
+    po2_method: str | None = None,
+    po2_tolerance: float | None = None,
     enable_po2: bool = True,
     align_bias_scale: bool = True,
-    bias_bitwidth: int = 32,
+    bias_bitwidth: int | None = None,
     providers: Sequence[str] = ("CPUExecutionProvider",),
     calibration_limit: int | None = None,
     validation_dir: str | Path | None = None,
@@ -633,6 +642,7 @@ def run_onnx_ptq(
         active = sim.session.get_providers()
         if not active or active[0] != "CUDAExecutionProvider":
             raise RuntimeError(f"ONNX PTQ requested CUDAExecutionProvider but initialized {active}")
+    bias_bitwidth = quantization_option(sim, "bias_alignment", "bitwidth", bias_bitwidth, 32)
     sim.compute_encodings(feeds)
     bias_report = align_onnx_bias_scale(sim, bias_bitwidth=bias_bitwidth) if align_bias_scale else None
     ptq_batches, ptq_evaluation = evaluate_onnx_dataset(
@@ -661,8 +671,8 @@ def run_onnx_ptq(
         del po2_batches
         evaluations["po2"] = po2_evaluation
         po2_metadata = {
-            "po2_method": po2_method,
-            "po2_tolerance": po2_tolerance,
+            "po2_method": po2_report["method"],
+            "po2_tolerance": po2_report["tolerance"],
             "po2_changes": po2_report["po2_changes"],
             "po2_bias_align": po2_bias_report,
             "all_power_of_2": po2_report["all_power_of_2"],
@@ -715,8 +725,8 @@ def run_onnx_ptq(
             "bitwidth_config_file": node_config_source,
             "param_type": param_type,
             "activation_type": activation_type,
-            "quant_scheme": quant_scheme,
-            "percentile_value": percentile_value if quant_scheme == "percentile" else None,
+            "quant_scheme": sim._rx_calibration_scheme,
+            "percentile_value": getattr(sim, "_percentile_value", None),
             "providers": list(providers),
             "enable_po2": enable_po2,
             "align_bias_scale": align_bias_scale,

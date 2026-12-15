@@ -62,8 +62,7 @@ class OnnxExampleCliTest(unittest.TestCase):
         self.assertEqual(payload['activation_encodings']['fc']['output']['0']['bitwidth'], 16)
         self.assertEqual(payload['param_encodings']['b']['bitwidth'], 32)
         report = pipeline.verify_onnx_ptq_artifacts(exported_artifacts, feeds[0], expected[0],
-            base_config_file=fixture.config, quant_scheme=example.QUANT_SCHEME,
-            percentile_value=example.PERCENTILE_VALUE, validation_feeds=feeds,
+            base_config_file=fixture.config, validation_feeds=feeds,
             expected_validation_outputs=expected)
         self.assertTrue(all(entry['max_abs'] == 0 for entry in report))
         exported = onnx.load(metadata_path.parent / 'gemm.onnx')
