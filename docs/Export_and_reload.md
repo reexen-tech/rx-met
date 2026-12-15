@@ -100,11 +100,7 @@ JSON 读取实际位宽、scale 和 zero point。例如生产者输出使用 A16
 metadata 和重载验证见 [ONNX PTQ 编译器制品](ONNX_PTQ_COMPILER.md)。
 
 ## 导出前提与校验
-
-先校准所有启用的量化器，包括普通层 bias。需要累加器 bias 网格的目标后端可以在校准后
-执行对齐，再评估 PTQ。已选用累加器对齐且转换了输入和权重的 Po2 scale 时，需重新对齐。PyTorch 使用
-`align_bias_scale()`，ONNX 使用 `align_onnx_bias_scale()`，默认以 INT32、`Sb = Sx * Sw` 对齐
-普通层 bias。原生 GRU/LSTM 使用各自的 bias 网格。导出和恢复支持合法的 affine 编码。
+两端的 `rx_quant.compute_encodings` 先校准全部启用的量化器，再根据 JSON1 执行 Po2 转换和普通层 bias 对齐。对齐默认使用 INT32 和最终的 `Sb = Sx * Sw`。原生循环层使用各自的 bias 网格。导出和恢复支持合法的 affine 编码，均不会再次触发校准或转换。
 
 PyTorch 导出前应完成模型准备、配置、校准及目标后端所需的 bias 对齐和 Po2，再按需完成 QAT，并将 `sim.model`
 切换到 CPU 和 eval 模式。QuantGRU 当前要求 `bias=True` 才能导出，关闭量化也不豁免；

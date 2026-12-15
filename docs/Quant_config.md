@@ -6,33 +6,196 @@ rx-met 通过 Python API 提供量化功能。PyTorch v2 和 ONNX PTQ 使用同�
 
 | 文件 | 主要配置 |
 | --- | --- |
-| JSON1 | `defaults.activations` 设置激活，`defaults.params` 按角色设置参数，`op_type` 覆盖指定类型。原生 GRU、LSTM 的类型规则写在顶层。 [base_config.json](../examples/config/base_config.json) |
+| JSON1 | `defaults.activations` 设置激活，`defaults.params` 按角色设置参数，`op_group` 控制普通算子分组，`op_type` 覆盖指定类型。原生 GRU、LSTM 的类型规则写在顶层。 [base_config.json](../examples/config/base_config.json) |
 | JSON2 | `layer_name_config` 按完整名称设置单个节点，或用通配规则设置一组节点。 [node_override_config.json](../examples/config/node_override_config.json) |
 
-PyTorch 在创建 `QuantizationSimModel(..., config_file=...)` 时加载 JSON1，通过 `apply_node_override_config(sim.model, node_override_config_file=...)` 应用 JSON2。ONNX 的 `create_onnx_ptq_sim()` 和 `run_onnx_ptq()` 均以 `base_config_file` 接收 JSON1，以 `node_override_config_file` 接收 JSON2。省略 JSON1 路径或传 `None` 会使用 RX 内置基础规则。省略 JSON2 或传入空规则会沿用基础配置。相对路径以当前工作目录为准。 [Python 调用示例](#节点覆盖配置)
+从 `aimet_torch.rx_quant` 或 `aimet_onnx.rx_quant` 导入同名接口。两端都通过 `QuantizationSimModel(model, dummy_input, base_config_file=...)` 加载 JSON1。需要节点例外时，在校准前调用 `apply_node_override_config(sim, node_override_config_file=...)`。省略 JSON1 路径或传入 `None` 时使用 RX 内置规则。相对路径从当前工作目录解析。
 
 两个示例默认使用上表的两份配置，在校准前展示节点级量化覆盖。所有节点采用基础规则时，可省略源码中的覆盖步骤。已有的 `--base-config` 和 `--node-override-config` 分别用于指定其他 JSON1 和 JSON2 文件。 [示例流程](../examples/README.md)
 
-普通量化按字段继承，优先级从低到高依次是前端初值、JSON1 的 `defaults`、JSON1 的 `op_type`、JSON2 命中的规则。省略字段或写 `null` 时，保留该字段的上一级值。普通参数在同一角色内继承。显式位宽会覆盖构造初值，例如示例 JSON1 中的 A8W8 会覆盖构造时指定的 A16W8。希望位宽跟随构造参数时，省略对应位宽或设为 `null`。
+量化配置按字段从低到高覆盖，依次为前端初值、JSON1 的 `defaults`、`op_group`、`op_type`、JSON2 命中的节点规则。省略可继承字段、整个量化点或整个配置块，与将其中的可继承字段设为 `null` 等效。显式 `false` 或 `0` 仍然生效。普通参数在同一角色内继承。示例 JSON1 的 A8W8 会覆盖构造时指定的 A16W8。
+
+从[基础配置](../examples/config/base_config.json)开始，按需查阅[九种算子的 JSON 示例](#常用算子填写示例)、[节点覆盖](#节点覆盖配置)和[整模型校准](#校准和-power-of-2)。
 
 直接使用内置规则时，PyTorch 可用 `default_output_bw=16` 和 `default_param_bw=8` 设置 A16W8 初值，ONNX 对应 `activation_type="int16"` 和 `param_type="int8"`。
 
-两份文件都可在文件或具体规则对象中写说明字段。`description` 描述用途，`comment` 补充配置说明，`examples` 存放供人查看的示例。读取规则时会跳过这些说明。
+两份文件都可在文件或具体规则对象中写说明字段。`description` 描述用途，`common` 或 `comment` 补充配置说明，`examples` 存放供人查看的示例。读取规则时会跳过这些说明。
+
+## 普通算子分组
+
+```json
+{
+  "op_group": {
+    "TE": {"is_quantized": true},
+    "VE": {"is_quantized": false}
+  }
+}
+```
+
+每组只接受 `is_quantized`。设为 `false` 时，组内普通算子的输入、输出和参数量化默认关闭。`true`、`null` 或省略时沿用已有设置，包括在 `defaults` 中关闭的端口。`op_type` 和 JSON2 可以逐项重新启用量化。位宽、符号、粒度、校准和 bias 对齐沿用原有配置。
+
+TE 包含普通卷积、非深度分组卷积、MatMul 和 Gemm（含 Linear）。深度卷积和其他普通算子归 VE。原生 GRU/LSTM 使用各自的 `quantization_config.is_quantized`。详见[分组判定和覆盖示例](TE_VE_quantization_plan.md)。
 
 ## 校准与转换设置
 
-在 [base_config.json](../examples/config/base_config.json) 的顶层填写校准、Po2 和对齐选项。显式传给 API 的参数优先，字段省略时使用各 API 原有的默认值。
+在 [base_config.json](../examples/config/base_config.json) 的 `defaults` 下填写整网策略。显式 API 参数优先于 JSON1，省略或 `null` 使用下一优先级，布尔值 `false` 明确关闭。即使关闭某一步，也会校验该块内的参数。请勿把策略放到 `op_type` 或 JSON2。
 
-| JSON1 字段 | 读取时机与用途 |
-| --- | --- |
-| `calibration.scheme` | 创建 QuantSim 时选择校准方案。可用 `percentile`、`min_max`、`tf` 和 `tf_enhanced`，其中 `tf` 是 `min_max` 的别名。 |
-| `calibration.percentile_value` | Percentile 校准的百分位，范围为 50 到 100。 |
-| `power_of_2.method`、`power_of_2.tolerance` | 调用 Po2 转换时使用的方法和近幂次容差。方法可选 `cover_range` 或 `round`，容差为非负有限数值。 |
-| `bias_alignment.bitwidth` | 调用累加器 bias 对齐时使用的有符号位宽，范围为 2 到 32，默认 32。校准时的 bias 位宽仍由普通参数规则设置。 |
+| JSON1 字段 | 新入口默认值 | 用途 |
+| --- | --- | --- |
+| `defaults.calibration.method` | `percentile` | 可选 `min_max`、`tf_enhanced`，也接受 `min_max` 的别名 `tf`。 |
+| `defaults.calibration.percentile_value` | 99.99 | 仅百分位校准生效，范围 50 到 100。 |
+| `defaults.power_of_2.enabled` | true | 全部校准成功后转换整数网格，包括启用的原生循环层。 |
+| `defaults.power_of_2.method` | `cover_range` | 也可选 `round`。 |
+| `defaults.power_of_2.tolerance` | 0.02 | 有限非负数，仅 `cover_range` 使用。 |
+| `defaults.bias_alignment.enabled` | true | 按最终输入和权重 scale 的乘积对齐普通层 bias。关闭后沿用独立网格。 |
+| `defaults.bias_alignment.bitwidth` | 32 | 对齐后的有符号位宽，范围 2 到 32。独立校准使用 `defaults.params.bias.bitwidth`。 |
 
-示例源码展示调用 Po2 转换和累加器对齐的顺序。根据后端要求选用这些步骤，JSON1 提供执行时使用的值。
-旧 JSON1 省略这些字段时，Torch 默认使用 `min_max`，ONNX PTQ 默认使用 `percentile` 和 99.99。
-两端的 Po2 默认使用 `cover_range` 和 0.02 容差，bias 对齐默认使用 32 位。
+早期嵌套写法 `defaults.calibration.percentile` 仍可读取，运行报告统一输出 `percentile_value`。旧顶层 `calibration.scheme`、`calibration.percentile_value` 和顶层 Po2、bias 块按字段迁移。新旧有效值冲突时请删除重复设置或统一取值。原 Torch v2 构造器仍默认 `min_max`。旧 ONNX PTQ 构造器默认使用百分位 99.99。
+两端新构造器接受 `quant_scheme` 和 `percentile_value`。整模型 `compute_encodings` 及 `run_onnx_ptq` 支持 `enable_po2`、`po2_method`、`po2_tolerance`、`align_bias_scale`、`bias_bitwidth`。
+
+## 常用算子填写示例
+
+以下每段都是合法的 JSON1 对象。要沿用随仓策略，请把示例中需要的子项合并到已有的同名对象中。比如修改 Conv 时在现有 `op_type` 下添加 `Conv`，保留 `Sigmoid` 等其他规则。不要重复写顶层键。单独用一个片段作为文件时，未出现的字段回退到内置设置，不会自动读取示例文件。
+
+### Conv
+
+将卷积的输入和输出设为 16 位，权重用 8 位逐通道量化，bias 保持浮点。只想关闭一个卷积的 bias 时，改用 [JSON2](#节点覆盖配置)。
+
+```json
+{
+  "op_type": {
+    "Conv": {
+      "is_input_quantized": true,
+      "is_output_quantized": true,
+      "input_bitwidth": 16,
+      "output_bitwidth": 16,
+      "params": {
+        "weight": {"is_quantized": true, "bitwidth": 8, "per_channel_quantization": true},
+        "bias": {"is_quantized": false}
+      }
+    }
+  }
+}
+```
+
+### Gemm
+
+PyTorch Linear 和归一化后的 ONNX Gemm 使用同一配置键。下面显式启用输入、权重和 bias 的整数量化。bias 先按 8 位独立校准，启用全局对齐后使用 `defaults.bias_alignment.bitwidth`。Gemm 参数位宽也会传给采用继承的原生循环层。
+
+```json
+{
+  "op_type": {
+    "Gemm": {
+      "is_input_quantized": true,
+      "input_bitwidth": 8,
+      "params": {
+        "weight": {"is_quantized": true, "bitwidth": 8},
+        "bias": {"is_quantized": true, "bitwidth": 8}
+      }
+    }
+  }
+}
+```
+
+### MatMul
+
+两个动态输入按原端口顺序分别使用 8 位和 16 位。若第二个输入是静态权重，在 `params.weight` 中设置位宽。MatMul 与常量偏置已合并为 Gemm 时改用上面的 Gemm 规则。详见[静态矩阵的角色](#静态-matmul-的角色配置)。
+
+```json
+{
+  "op_type": {
+    "MatMul": {
+      "is_input_quantized": true,
+      "input_bitwidth": [8, 16]
+    }
+  }
+}
+```
+
+### Add
+
+在残差相加时让第一路输入使用 16 位，第二路沿用上一级位宽。此规则只作用于独立的 Add。
+
+```json
+{
+  "op_type": {
+    "Add": {"is_input_quantized": true, "input_bitwidth": [16, null]}
+  }
+}
+```
+
+### Mul
+
+将乘积输出设为 16 位。GRU 的三个内部乘积继承这里的输出位宽，普通 Mul 的开关只控制普通节点。
+
+```json
+{
+  "op_type": {
+    "Mul": {"is_output_quantized": true, "output_bitwidth": 16}
+  }
+}
+```
+
+### Sigmoid
+
+Sigmoid 输出在 0 到 1 之间，采用无符号 8 位。下面同时为普通 Sigmoid 开启两个端口，即使 VE 组关闭也生效。原生循环层的 Sigmoid 门继承输出的位宽和符号。
+
+```json
+{
+  "op_type": {
+    "Sigmoid": {
+      "is_input_quantized": true,
+      "is_output_quantized": true,
+      "output_bitwidth": 8,
+      "output_signed": false
+    }
+  }
+}
+```
+
+### Tanh
+
+Tanh 输出包含负值，采用有符号对称 8 位。该输出规则也适用于 GRU 和 LSTM 的候选状态及 LSTM 的 `cell_tanh_output`。
+
+```json
+{
+  "op_type": {
+    "Tanh": {"is_output_quantized": true, "output_bitwidth": 8, "output_signed": true, "output_symmetric": true}
+  }
+}
+```
+
+### GRU
+
+在 JSON1 顶层写 `GRU_config`。下面只改两组权重的粒度和更新门输出的位宽。其余门按对应激活算子的规则量化。
+
+```json
+{
+  "GRU_config": {
+    "operator_config": {
+      "weight_ih": {"granularity": "per_gate"},
+      "weight_hh": {"granularity": "per_gate"},
+      "update_gate_output": {"bitwidth": 8, "signed": false}
+    }
+  }
+}
+```
+
+### LSTM
+
+在 JSON1 顶层写 `LSTM_config`。将细胞状态单独设为有符号 16 位，其他点继续继承。随附 JSON2 会对指定实例覆盖该点，检查效果时同时核对节点配置。
+
+```json
+{
+  "LSTM_config": {
+    "operator_config": {
+      "cell_state": {"bitwidth": 16, "signed": true, "is_symmetric": true}
+    }
+  }
+}
+```
+
+完整点名、原生参数限制和旧字段迁移见[循环层配置](#quantgru-和-quantlstm)。
 
 ## QuantSim 基础配置
 
@@ -68,7 +231,7 @@ PyTorch 在创建 `QuantizationSimModel(..., config_file=...)` 时加载 JSON1�
 
 ### JSON1 类型规则示例
 
-这份 JSON1 先关闭常见普通量化点，再为 Conv 启用 A16W8 和 bias 量化。未整数量化的输入使用 BF16 评估，输出使用缺省的 FP32。原生 GRU 单独设置为 16 位输入和输出、8 位权重，其余内部点采用实例初值。
+这份 JSON1 先关闭常见普通量化点，再为 Conv 启用 A16W8 和 bias 量化。未整数量化的输入使用 BF16 评估，输出使用缺省的 FP32。原生 GRU 单独设置为 16 位输入和输出、8 位权重，其余内部点继承适用的类型和全局配置，没有对应配置时保留实例初值。
 
 ```json
 {
@@ -96,7 +259,6 @@ PyTorch 在创建 `QuantizationSimModel(..., config_file=...)` 时加载 JSON1�
     }
   },
   "GRU_config": {
-    "quantization_config": {"use_quantization": true},
     "operator_config": {
       "input": {"bitwidth": 16},
       "output": {"bitwidth": 16},
@@ -107,8 +269,9 @@ PyTorch 在创建 `QuantizationSimModel(..., config_file=...)` 时加载 JSON1�
 }
 ```
 
-已启用的普通 bias 按 JSON 中的位宽、符号和对称性校准。目标后端要求累加器 bias 网格时，在校准后调用对齐接口，位宽取自 `bias_alignment.bitwidth`，默认采用有符号对称 INT32。对齐需要有效的输入和权重整数 scale。权重有多个通道 scale 时，bias 网格须能容纳对应的通道 scale，通常设置为逐通道。缺少量化器或校准结果时，Torch 和 ONNX 会在写入编码前报告受影响的节点及原因。要为 Conv 保留浮点 bias，将 JSON1 的 `op_type.Conv.params.bias.is_quantized` 设为 `false`，并检查 JSON2 是否对对应节点另有设置。
-
+已启用的普通 bias 按 JSON 中的位宽、符号和对称性校准。目标后端要求累加器 bias 网格时，开启 `defaults.bias_alignment.enabled`，位宽取自 `defaults.bias_alignment.bitwidth`，默认采用有符号对称 INT32。对齐需要有效的输入和权重整数 scale。权重有多个通道 scale 时，bias 网格须能容纳对应的通道 scale，通常设置为逐通道。缺少量化器或校准结果时，Torch 和 ONNX 会在写入编码前报告受影响的节点及原因。要为 Conv 保留浮点 bias，将 JSON1 的 `op_type.Conv.params.bias.is_quantized` 设为 `false`，并检查 JSON2 是否对对应节点另有设置。
+# 以下底层示例适用于分阶段校准，需要调用方自行控制转换时机。
+sim.model.eval()
 ### 普通激活粒度
 
 输入和输出默认逐张量。对应端口启用整数量化且逐通道开关为 `true` 时，按该端口的轴分别校准 scale。轴从 0 开始编号，支持负轴，缺省为 `-1`（末轴）。NCHW 输入按通道量化时指定轴 `1`。
@@ -170,30 +333,7 @@ Conv 仅启用 W8 权重时，在 `op_type.Conv` 关闭输入、输出的整数�
 
 在 Torch 中用 `sim.model.named_modules()` 查询完整模块名。校准前应用 JSON2，再检查目标模块的 `input_quantizers`、`output_quantizers` 和 `param_quantizers` 中与例外规则对应的量化器。
 
-以下库调用使用源码仓库根目录下的示例配置。`model`、`dummy_input` 由 PyTorch 调用方提供。
-
-```python
-from aimet_torch.utils_rx import apply_node_override_config
-from aimet_torch.v2.quantsim import QuantizationSimModel
-
-sim = QuantizationSimModel(model, dummy_input, config_file="examples/config/base_config.json")
-apply_node_override_config(sim.model, node_override_config_file="examples/config/node_override_config.json")
-```
-
-ONNX 的步骤相同。用已加载的 `onnx_model` 和按输入名组织的 NumPy 样本创建 QuantSim，需要节点例外时再应用 JSON2。
-
-```python
-from aimet_onnx.rx_ptq import apply_node_override_config, create_onnx_ptq_sim
-
-sim = create_onnx_ptq_sim(
-    onnx_model,
-    dummy_input,
-    base_config_file="examples/config/base_config.json",
-)
-apply_node_override_config(sim, node_override_config_file="examples/config/node_override_config.json")
-```
-
-`create_onnx_ptq_sim()` 和 `run_onnx_ptq()` 也可通过可选的 `node_override_config_file` 接收 JSON2。
+两端的调用顺序见[整模型校准示例](#校准和-power-of-2)。已有的 ONNX 入口 `create_onnx_ptq_sim()` 和 `run_onnx_ptq()` 也可通过 `node_override_config_file` 直接接收节点例外。
 
 ### 使用通配符
 
@@ -231,20 +371,56 @@ ONNX 将 MatMul 和 Add 规范化为 Linear 后，会分别按两个原节点名
 
 ## QuantGRU 和 QuantLSTM
 
-JSON1 顶层的 `GRU_config`、`LSTM_config` 分别配置该类型的所有原生实例。块内的 `quantization_config` 设置整层行为，`operator_config` 为各量化点分别设置属性。
+整数 QuantSim 自动启用原生 GRU 和 LSTM，通常可以省略整个 `GRU_config` 和 `LSTM_config`。只有需要修改个别点时，才在 `operator_config` 中写出相应的字段。
 
-JSON2 的 `layer_name_config` 可沿用这两个内部块设置命名实例，例如为指定 GRU 写 `operator_config.output.bitwidth`，为指定 LSTM 写 `operator_config.cell_state.bitwidth`。未给出的字段继承类型设置，再回退到该实例的原生初值。省略整层开关时采用运行入口建立的状态，独立模块构造默认关闭，Torch 整数 QuantSim 和 ONNX 原生 PTQ 默认开启。需要各入口一致时，在 JSON1 显式指定。
+JSON2 的 `layer_name_config` 可以覆盖单个实例。例如设置 `operator_config.cell_state.bitwidth` 只改变该 LSTM 的状态位宽。命名规则优先于 JSON1 的原生类型配置、算子类型及全局默认值。
 
-原生 `quantization_config` 和 `operator_config` 中通过省略属性来继承。显式的 `null` 会触发字段类型校验错误。
+即使完全省略 `GRU_config`、`LSTM_config` 或其中的 `operator_config`，也会从可匹配的 `defaults` 和 `op_type` 生成原生网格设置。显式原生类型配置优先于这些继承值，JSON2 节点规则最后覆盖。
+
+迁移旧的稀疏配置时，若过去依赖省略字段保留原生初值，现在请显式写出需要固定的值。没有上级设置的字段仍保留前端初值。
+
+| 原生 `operator_config` 量化点 | JSON1 中的继承来源 |
+| --- | --- |
+| 层输入 `input`、输出 `output` | `op_type.GRU` 或 `op_type.LSTM` 对应端口，回退到 `defaults.activations` |
+| `weight_ih_linear`、`weight_hh_linear` | `op_type.Gemm.output_*` |
+| `weight_ih`、`weight_hh` 和两组 bias | `op_type.Gemm.params.weight` 或 `bias`，回退到 `defaults.params` 对应角色 |
+| GRU 重置门、更新门和 LSTM 输入门、遗忘门、输出门 | `op_type.Sigmoid.input_*` 或 `output_*` |
+| GRU 候选隐藏状态、LSTM 候选细胞状态 | `op_type.Tanh.input_*` 或 `output_*` |
+| LSTM `cell_tanh_output` | `op_type.Tanh.output_*` |
+| GRU `mul_reset_hidden`、`mul_old_contribution`、`mul_new_contribution` | `op_type.Mul.output_*` |
+| LSTM `cell_state` | 直接继承 `defaults.activations` 的 `output_bitwidth`、`output_signed` 和 `output_symmetric`。未设置的属性保留原生初值 |
+
+激活点的 `bitwidth`、`signed`、`is_symmetric` 分别对应端口的 `*_bitwidth`、`*_signed`、`*_symmetric`。按字段从 `defaults.activations`、`op_type`、原生量化点到 JSON2 依次覆盖。单输入激活取端口列表第 0 项。例如设置 `op_type.Sigmoid.output_signed` 为 `false`，普通 Sigmoid 和采用继承的循环层门输出都使用 UINT。
+
+LSTM 初始状态和各时间步的 `cell_state` 共用一个独立网格。状态与隐藏层输出只共享默认格式，各自统计 scale 和零点。修改 `op_type.LSTM.output_bitwidth` 仅影响隐藏输出。示例 JSON2 还会将 `lstms.0` 的状态位宽覆盖为 16 位。
+
+权重和 bias 的 `granularity` 按对应参数的 `per_channel_quantization` 选择逐通道或逐张量，逐门请显式填 `per_gate`。普通算子的启停开关、激活逐通道配置和累加器 bias 对齐不应用到原生内部量化点。
 
 ### 整层字段
 
-| `quantization_config` 字段 | 作用和取值 | 随仓 `base_config.json` 的值 |
+| `quantization_config` 字段 | 作用和取值 | 示例配置 |
 | --- | --- | --- |
-| `use_quantization` | `true` 启用原生算子的内部整数量化，`false` 走浮点路径。 | `true` |
-| `scale_mode` | `"affine"` 保留仿射 scale，`"pot2"` 使用 2 的整数次幂作为 scale。 | `"affine"` |
-| `po2_method` | `"cover_range"` 根据覆盖范围和容差取整，`"round"` 取最接近的 2 的幂。Po2 校准或转换时使用。 | `"cover_range"` |
-| `po2_tolerance` | `"cover_range"` 判定是否足够接近最近幂次的相对容差，须为有限非负数。`0` 关闭接近幂次分支。 | `0.02` |
+| `power_of_2.enabled` | `null` 跟随整网转换。显式 `true` 在原生校准时使用 Po2，`false` 在原生校准时保留仿射网格。 | 省略，继承全局策略 |
+| `power_of_2.method` | 继承全局策略，可选 `cover_range` 或 `round`。 | 省略，继承全局策略 |
+| `power_of_2.tolerance` | 继承全局相对容差，须为有限非负数，仅 `cover_range` 使用。 | 省略，继承全局策略 |
+
+GRU 和 LSTM 使用相同的写法。
+
+```json
+{
+  "quantization_config": {
+    "power_of_2": {
+      "enabled": null,
+      "method": null,
+      "tolerance": null
+    }
+  }
+}
+```
+
+使用随仓配置时，只需修改 `defaults.power_of_2`。整模型入口先完成仿射校准，再统一转换，回调可读取转换前的 PTQ 状态。旧底层校准接口不触发整网转换。
+显式原生设置只影响校准阶段，开启整网转换后仍按全局策略转换所有已启用层。直接用原生模块的 `load_bitwidth_config` 读取 JSON1 时，没有后续整网步骤，继承的 Po2 在原生校准时生效。
+旧字段 `scale_mode` 的 `affine` 和 `pot2` 分别对应 `enabled` 为 `false` 和 `true`。旧 `po2_method`、`po2_tolerance` 对应新块下的 `method`、`tolerance`。新旧值冲突时请删除旧字段或统一取值。
 
 ### 量化点属性
 
@@ -252,13 +428,12 @@ JSON2 的 `layer_name_config` 可沿用这两个内部块设置命名实例，�
 
 | 属性 | 作用和范围 |
 | --- | --- |
-| `bitwidth` | 指定该点的整数位宽，随仓 `base_config.json` 的原生点均为 `8`。GRU 接受 1 到 32 位配置，组合及可表示范围由原生算子校验。LSTM 的有符号点支持 1 到 32 位，无符号点支持 1 到 31 位，有符号对称点及权重、bias 从 2 位起。 |
-| `is_symmetric` | `true` 使用对称标定，`false` 使用非对称标定。随仓模板的原生激活点均为 `true`。GRU 的权重和 bias 要求 `true`。LSTM 的参数固定为有符号对称，只提供位宽和粒度属性。 |
-| `is_unsigned` | `true` 使用 UINT，`false` 使用 INT。随仓模板中两类原生算子的 sigmoid 门输出为 `true`，其余显式配置该属性的量化点为 `false`。 |
-| `quantization_granularity`（GRU） | 用于 `weight_ih`、`weight_hh`、`bias_ih`、`bias_hh`。取 `"PER_TENSOR"`、`"PER_GATE"` 或 `"PER_CHANNEL"`，分别为整个参数、每个门或各门的每个输出通道使用一个 scale。随仓模板为 `"PER_CHANNEL"`。 |
-| `granularity`（LSTM） | 用于同样四个参数点。同一组粒度用小写值 `"per_tensor"`、`"per_gate"` 或 `"per_channel"`，随仓模板为 `"per_channel"`。 |
+| `bitwidth` | 指定该点的整数位宽，随仓配置的原生点默认使用 `8` 位。GRU 接受 1 到 32 位配置，组合及可表示范围由原生算子校验。LSTM 的有符号点支持 1 到 32 位，无符号点支持 1 到 31 位，有符号对称点及权重、bias 从 2 位起。 |
+| `is_symmetric` | `true` 使用对称标定，`false` 使用非对称标定。随仓配置的原生激活点采用对称标定。GRU 的权重和 bias 要求 `true`。LSTM 的参数固定为有符号对称，只提供位宽和粒度属性。 |
+| `signed` | `true` 使用 INT，`false` 使用 UINT。旧 `is_unsigned` 按相反含义兼容读取。两个字段同时填写时必须互为反值。 |
+| `granularity`（GRU 和 LSTM） | 用于 `weight_ih`、`weight_hh`、`bias_ih`、`bias_hh`。`per_tensor` 为整个参数共用一个 scale，`per_gate` 为每个门一个 scale，`per_channel` 为每个输出通道一个 scale。旧 GRU 配置仍接受 `quantization_granularity` 和对应大写值。 |
 
-每个方向的 `per_gate` 分组分别有 3 个（GRU）或 4 个（LSTM）scale。`per_channel` 按门展开到每组的隐藏输出通道。原生激活点使用逐张量网格。 [GRU 参数粒度](../operators/quant-gru/pytorch/config/README.md) · [LSTM 位宽与粒度](../operators/quant-lstm/docs/configuration.md)
+每个方向的 `per_gate` 分组分别有 3 个（GRU）或 4 个（LSTM）scale。`per_channel` 按门展开到每组的隐藏输出通道。原生激活点使用逐张量网格。
 
 ### GRU 和 LSTM 共用的量化点
 
@@ -301,15 +476,15 @@ JSON2 的 `layer_name_config` 可沿用这两个内部块设置命名实例，�
 
 | 旧字段 | 兼容含义 |
 | --- | --- |
-| GRU `default_config.disable_quantization` | 取反后等于 `quantization_config.use_quantization`。 |
-| GRU `default_config.use_po2_scale`、`default_config.use_pot2_scale` | `true` 对应 `scale_mode: "pot2"`，`false` 对应 `"affine"`。两个旧别名同时出现时须一致。旧 `po2_method`、`po2_tolerance` 迁到 `quantization_config`。 |
+| GRU `default_config.disable_quantization` | 取反后等于 `quantization_config.is_quantized`。 |
+| GRU `default_config.use_po2_scale`、`default_config.use_pot2_scale` | 迁到 `quantization_config.power_of_2.enabled`。两个旧别名同时出现时须一致。旧 `po2_method`、`po2_tolerance` 迁到同一块的 `method`、`tolerance`。 |
 | GRU 点位 `W`、`R`、`bw`、`br`、`x`、`h` | 依次对应 `weight_ih`、`weight_hh`、`bias_ih`、`bias_hh`、`input`、`output`。别名归一后的同字段异值会报冲突。 |
-| LSTM 块内的旧 `use_quantization` | 移到 `quantization_config.use_quantization`。 |
+| LSTM 块内的旧 `use_quantization` | 移到 `quantization_config.is_quantized`。 |
 | LSTM `quant_config.schema_version`、`quant_config.operators` | 兼容对象中的可选版本字段接受 `1`，量化点写在旧 `operators` 对象里。迁移时将点位移到 `operator_config`，将缩放与 Po2 字段移到 `quantization_config`。新结构由原生接口处理 schema 版本。 |
 
 ### 仅量化选定类型和 GRU
 
-只量化指定类型及原生 GRU 时，可先在 JSON1 关闭普通激活的输入、输出开关，并关闭目标模型中需要保持浮点的普通参数角色。再在 `op_type` 中为选定类型开启所需端口和参数，用 `GRU_config` 启用并配置原生 GRU。图中若有需要保持浮点的 LSTM，将 `LSTM_config.quantization_config.use_quantization` 设为 `false`。对于 TE/VE 配方，类型清单按目标编译器和模型实际算子划分填写。
+整数 QuantSim 默认启用原生循环层。兼容旧配方时仍可用 `quantization_config.is_quantized` 对整层显式覆盖。旧的 `use_quantization` 同义，两者同时填写时取值必须相同。Python 模块属性仍为 `use_quantization`。
 
 ## 静态 MatMul 的角色配置
 
@@ -367,48 +542,62 @@ JSON1 的 `op_type` 使用归一化后的算子类型。Torch 静态 MatMul 转�
 
 普通字段省略或设为 `null` 时继承上一级。未知字段、未匹配的有效规则及不适用的输入下标会报告 Warning，其他有效设置继续生效。JSON 语法错误、重复键、非有限 JSON 数值和无法同时满足的有效网格请求会报错。
 
-标准流程在 `run.json` 记录配置来源和快照，应用 JSON2 时可在 `run.log` 查看节点命中及生效配置。ONNX PTQ 的 `.meta.json` 可查看 `quantization_report` 和 `config_warnings`。`run_onnx_ptq()` 的普通 bias 报告区分请求设置和对齐后的实际格式。 [校准前核对实例名、端口和生效设置](Quant_operators.md#在模型中核对)
+标准流程在 `run.json` 记录配置来源和快照。整模型校准、单独导出及 ONNX 重载后，`run.log` 的 `quantization_report` 记录框架、阶段、节点数、文件路径和整网策略。每个节点的 `quantization_operator` 记录实际端口、参数或原生量化点，以及 `sources` 字段来源。包括未命中 JSON2 的节点。在同一轮中导出与校准设置相同时不重复打印。详见[运行日志](Runtime_outputs.md#逐算子量化报告)和[校准前检查](Quant_operators.md#在模型中核对)。
 
 ## 校准和 Power-of-2
 
-校准必须使用能代表实际输入分布的数据：
+### 整模型校准
+
+选用对应框架的导入。PyTorch 传入准备好的评估模式模型和样例张量，ONNX 传入静态模型和样例输入字典。
 
 ```python
-import torch
-import aimet_torch.v2 as aimet
-
-sim.model.eval()
-with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
-    for index, (inputs, _) in enumerate(calib_loader):
-        if index >= 100:
-            break
-        sim.model(inputs.to(device))
-```
-
-目标后端需要累加器网格时，在校准后调用 `align_bias_scale(sim.model)`，
-以 `Sb = Sx * Sw` 计算普通层 bias 的编码，位宽取自 `bias_alignment.bitwidth`，默认 32。传入 ONNX QuantSim 时，该函数会调用
-`align_onnx_bias_scale()`。随后用验证集评估 PTQ。
-
-Power-of-2 是按目标后端要求选用的阶段，PTQ 和 QAT 本身不要求执行此转换。
-需要 Po2 时，用以下接口调整 scale。若此前已执行 bias 累加器对齐，转换后再次调用对齐函数，
-使 bias 使用新的输入和权重 scale。KWS 和 ONNX 示例都展示了独立的 Po2 转换步骤。
-
-```python
-from aimet_torch.utils_rx import apply_power_of_2_workflow
-
-apply_power_of_2_workflow(
-    sim.model,
-    align_bias_scale=False,
-    verbose=True,
+from aimet_torch.rx_quant import (
+    QuantizationSimModel, apply_node_override_config, compute_encodings, export_onnx_json,
 )
 ```
 
-选择了目标后端所需的转换后，即可评估、按需做 QAT 并导出。底层
-`apply_power_of_2_workflow(..., align_bias_scale=True)` 也支持转换后对齐 bias。
+```python
+from aimet_onnx.rx_quant import (
+    QuantizationSimModel, apply_node_override_config, compute_encodings, export_onnx_json,
+)
+```
 
-`apply_power_of_2_workflow()` 的 `method`、`tolerance` 同时传给普通量化器和原生
-QuantGRU / QuantLSTM，默认分别为 `"cover_range"`、`0.02`。这两个参数控制
-Po2 转换，不改变此前选择的 MinMax、SQNR 或 Percentile 校准方法。
+以下代码使用相对于项目或安装目录的路径。先准备能代表实际输入分布的 `calibration_data`。Torch 每项为已放到模型设备上的张量或位置参数元组，不含标签。ONNX 每项为输入名到 NumPy 数组的字典。
+
+```python
+sim = QuantizationSimModel(model, dummy_input, base_config_file="examples/config/base_config.json")
+
+# 可选。只有实际节点名称与规则匹配时才需要应用 JSON2。
+apply_node_override_config(sim, node_override_config_file="examples/config/node_override_config.json")
+
+report = compute_encodings(sim, calibration_data)
+print(report["effective_config"], report["stages"])
+
+# Torch 导出前执行 sim.model.cpu().eval()。ONNX 无需切换设备。
+artifacts = export_onnx_json(sim, output_dir="output", filename_prefix="model")
+print(artifacts["onnx"], artifacts["encodings"])
+```
+
+`compute_encodings` 只遍历一次校准样本。工具先验证生效规则，再校准启用的量化器，包括普通层 bias。开启 Po2 时转换整数网格，随后按需用最终输入和权重的 scale 对齐 bias。返回后可直接评估、微调或导出。导出和重载不会再次转换。
+
+| `power_of_2.enabled` | `bias_alignment.enabled` | 已量化普通层 bias 的最终网格 |
+| --- | --- | --- |
+| false | false | 独立校准网格 |
+| true | false | 独立的 Po2 网格 |
+| false | true | 仿射输入和权重 scale 的乘积 |
+| true | true | 转换后输入和权重 scale 的乘积 |
+
+`report["effective_config"]` 给出三个整网策略块，`report["stages"]` 记录执行顺序和跳过原因。`report["po2"]` 和 `report["bias_align"]` 返回转换报告，跳过时为 `None`。查看具体节点的字段来源可参考[在模型中核对](Quant_operators.md#在模型中核对)。
+
+如需比较精度，在同一次调用中传入 `on_stage_end(stage, sim)`。回调用单独验证集只读评估 `ptq` 和可选的 `po2`。两项转换都启用时，工具在 PTQ 评估前临时对齐 bias，评估后恢复独立网格，再转换和最终对齐。转换失败会回滚至本轮校准后的状态。校准中断后需重新完整校准再导出。
+
+### 分阶段校准与手动转换
+
+单层、局部或分阶段流程仍可使用 Torch 的 `aimet_torch.v2.nn.compute_encodings(sim.model)` 上下文或 ONNX 的 `sim.compute_encodings(feeds)`。这些接口只校准。所有目标量化器准备好后，调用方可以手动执行 `apply_power_of_2_workflow` 和 bias 对齐。已使用上述整模型入口时无需重复调用。
+
+### Po2 参数
+
+`defaults.power_of_2.method` 和 `tolerance` 同时控制普通量化器与原生 GRU/LSTM，默认分别为 `"cover_range"` 和 `0.02`。它们只控制 Po2 转换。
 
 | 参数 | 取值与行为 |
 | --- | --- |
@@ -438,9 +627,9 @@ PyTorch 工作流分别处理普通 AIMET 量化器与原生 QuantGRU/QuantLSTM�
 循环层时，普通量化器列表可以为空，仍会执行原生 Po2，并同步、验证实际生效的编码。
 校准缺失、非法 scale 或算子参数锁阻止转换时会抛出异常；FX 图中明确为非 Tensor
 常量的输入槽不要求校准。Po2 工作流验证普通量化器和原生编码并生成比较报告。
-已选用累加器 bias 网格时，转换后重新对齐，再评估或导出。
+启用 bias 对齐时，整模型入口在 Po2 转换后自动对齐。
 
-返回值保留原有统计字段，并增加 `verification`：`generic` 记录普通量化器数量，
+Torch 的 `report["po2"]["verification"]` 中，`generic` 记录普通量化器数量，
 `native` 记录原生模块数量和编码验证结果。各分支的 `status` 为 `verified` 或
 `not_applicable`；没有启用的量化目标时，总状态为 `not_applicable`。
 原生模块的结果还记录当前 `po2_method`、`po2_tolerance`；实际 scale 是否为
@@ -497,11 +686,11 @@ QuantSim、应用相同配置并加载编码；完整 QuantSim `state_dict` 则�
 
 ## 检查清单
 
-- 指定基础配置时，ONNX PTQ 的 `base_config_file` 或 PyTorch QuantSim 的 `config_file` 指向实际存在的 JSON1 文件。
+- 两端的 `base_config_file` 都指向实际存在的 JSON1 文件，或省略以使用内置设置。
 - 基础配置在创建 QuantSim 时加载。节点覆盖配置在校准前应用。
 - 百分位参数在 `compute_encodings` 前设置。
 - 校准数据与部署输入的名称、形状、类型和分布一致。
-- 校准包含所有启用的 bias。目标要求累加器编码时，在校准和 Po2 转换后按当前输入与权重 scale 对齐 bias。
+- 校准包含所有启用的 bias。需要累加器网格时，开启 `defaults.bias_alignment.enabled` 并确认相关输入和权重已启用整数量化。
 - QuantGRU / QuantLSTM 配置在校准前加载，并使用共享校准过程。
 - QAT 前冻结量化参数和 BatchNorm。
 - 重建模型使用与训练侧相同的模型预处理和量化配置。

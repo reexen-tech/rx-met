@@ -13,6 +13,7 @@ import numpy as np
 import onnx
 
 from aimet_common.compiler_artifacts import load_compiler_encodings
+from aimet_common.rx_report import log_quantization_report
 from aimet_common.compiler_encoding_coverage import (
     attach_compiler_encoding_coverage, validate_declared_encoding_coverage,
 )
@@ -24,7 +25,7 @@ from aimet_common.run_context import (
     reuse_config_snapshots,
 )
 from aimet_common.onnx_shapes import save_onnx_with_shapes, validate_onnx_shapes
-from aimet_common.rx_config import QuantizationRules, quantization_option, resolve_config_alias, resolve_json1_path
+from aimet_common.rx_config import QuantizationRules, effective_config, resolve_config_alias, resolve_json1_path
 from .calibration import inspect_model_input_dtypes, inspect_model_inputs, iter_calibration_feeds
 from .compiler_encodings import CompilerEncodingConverter
 from .conv_bn import apply_conv_bn_boundaries
@@ -33,7 +34,7 @@ from .mixed_precision import validate_linear_quantizer_config
 from .linear import (
     linear_groups, normalize_linear_graph, validate_legacy_linear_boundaries,
 )
-from .po2 import align_onnx_bias_scale, apply_power_of_2_workflow
+from .po2 import align_onnx_bias_scale, apply_power_of_2_workflow  # legacy module exports
 from .execution import ptq_execution_providers
 from .validation import validate_quantizer_state
 from .gemm import normalize_gemm_coefficients, validate_gemm_coefficients
@@ -244,16 +245,15 @@ def _create_onnx_ptq_sim_from_rules(original_model, dummy_input, *, rules, param
                                    quant_scheme, percentile_value, providers, work_dir):
     from .rules import apply_rules
 
-    if quant_scheme is None:
-        quant_scheme = rules.calibration.get("scheme", "percentile")
-    if percentile_value is None:
-        percentile_value = rules.calibration.get("percentile_value", 99.99)
+    calibration = effective_config(rules, quant_scheme=quant_scheme, percentile_value=percentile_value)["calibration"]
+    quant_scheme, percentile_value = calibration["method"], calibration["percentile_value"]
     with rules.aimet_config_file("onnx") as graph_file:
         sim = _create_graph_sim(original_model, dummy_input, config_file=graph_file,
                                 param_type=param_type, activation_type=activation_type,
                                 quant_scheme=quant_scheme, percentile_value=percentile_value,
                                 providers=providers, work_dir=work_dir)
-    sim._rx_calibration_scheme = quant_scheme if isinstance(quant_scheme, str) else None
+    sim._rx_calibration_scheme = quant_scheme
+    sim._rx_calibration = dict(quant_scheme=quant_scheme, percentile_value=percentile_value)
     apply_rules(sim, rules)
     return sim
 
@@ -366,6 +366,7 @@ def export_onnx_json(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+    log_quantization_report(sim, "export")
     return {
         "onnx": onnx_output_path,
         "encodings": compiler_encodings_path,
@@ -412,21 +413,29 @@ def load_onnx_ptq_artifacts(
     constructor = simulation or {}
     param_type = param_type or constructor.get("param_type", "int8")
     activation_type = activation_type or constructor.get("activation_type", "int8")
+    saved = constructor.get("effective_config") or {}
+    calibration = saved.get("calibration", {})
     if quant_scheme is None:
-        quant_scheme = constructor.get("quant_scheme")
+        quant_scheme = calibration.get("method", constructor.get("quant_scheme"))
     if percentile_value is None:
-        percentile_value = constructor.get("percentile_value")
+        percentile_value = calibration.get(
+            "percentile_value", calibration.get("percentile", constructor.get("percentile_value"))
+        )
     if snapshot is None:
         rules = QuantizationRules(resolve_json1_path(base_config_file, argument_name="base_config_file"))
     else:
         rules = QuantizationRules(snapshot["base"], snapshot["nodes"])
         get_run().snapshot_config(rules.nodes, "config_file")
+    if saved:
+        rules.power_of_2 = saved["power_of_2"]
+        rules.bias_alignment = saved["bias_alignment"]
     restored = _create_onnx_ptq_sim_from_rules(
         model, dummy_input, rules=rules, param_type=param_type,
         activation_type=activation_type, quant_scheme=quant_scheme,
         percentile_value=percentile_value, providers=providers, work_dir=work_dir,
     )
     try:
+        restored._rx_effective_config = effective_config(rules, **restored._rx_calibration)
         restore_compiler_grids(restored, saved_payload, simulation)
     except (KeyError, ValueError) as error:
         raise RuntimeError(f"Could not restore compiler encodings: {error}") from error
@@ -436,6 +445,7 @@ def load_onnx_ptq_artifacts(
     converter = CompilerEncodingConverter(restored, model)
     loaded_payload, _ = converter.convert()
     validate_restored_compiler_encodings(saved_payload, loaded_payload, converter.propagated_ports)
+    log_quantization_report(restored, "reload")
     return restored
 
 
@@ -524,7 +534,7 @@ def write_onnx_ptq_metadata(
 
 
 def _final_quantization_report(sim):
-    report = sim._rx_quantization_report
+    report = copy.deepcopy(sim._rx_quantization_report)
     for name, op in sim.connected_graph.get_all_ops().items():
         bias = report.get(name, {}).get("params", {}).get("bias")
         if bias is None:
@@ -559,8 +569,8 @@ def run_onnx_ptq(
     percentile_value: float | None = None,
     po2_method: str | None = None,
     po2_tolerance: float | None = None,
-    enable_po2: bool = True,
-    align_bias_scale: bool = True,
+    enable_po2: bool | None = None,
+    align_bias_scale: bool | None = None,
     bias_bitwidth: int | None = None,
     providers: Sequence[str] = ("CPUExecutionProvider",),
     calibration_limit: int | None = None,
@@ -642,34 +652,31 @@ def run_onnx_ptq(
         active = sim.session.get_providers()
         if not active or active[0] != "CUDAExecutionProvider":
             raise RuntimeError(f"ONNX PTQ requested CUDAExecutionProvider but initialized {active}")
-    bias_bitwidth = quantization_option(sim, "bias_alignment", "bitwidth", bias_bitwidth, 32)
-    sim.compute_encodings(feeds)
-    bias_report = align_onnx_bias_scale(sim, bias_bitwidth=bias_bitwidth) if align_bias_scale else None
-    ptq_batches, ptq_evaluation = evaluate_onnx_dataset(
-        sim, evaluation_feeds, reference=reference_batches, labels=validation_labels, providers=providers
-    )
-    if on_evaluation is not None:
-        on_evaluation("ptq", ptq_batches)
-    del ptq_batches
-    evaluations = {"fp32": fp32_evaluation, "ptq": ptq_evaluation}
-    po2_report = None
-    po2_metadata = {}
-    if enable_po2:
-        po2_report = apply_power_of_2_workflow(
-            sim,
-            method=po2_method,
-            tolerance=po2_tolerance,
-            align_bias_scale=False,
-            verbose=False,
-        )
-        po2_bias_report = align_onnx_bias_scale(sim, bias_bitwidth=bias_bitwidth) if align_bias_scale else None
-        po2_batches, po2_evaluation = evaluate_onnx_dataset(
-            sim, evaluation_feeds, reference=reference_batches, labels=validation_labels, providers=providers
+    from aimet_onnx.rx_quant import compute_encodings
+
+    evaluations = {"fp32": fp32_evaluation}
+
+    def evaluate_stage(stage, current):
+        batches, evaluations[stage] = evaluate_onnx_dataset(
+            current, evaluation_feeds, reference=reference_batches, labels=validation_labels, providers=providers
         )
         if on_evaluation is not None:
-            on_evaluation("po2", po2_batches)
-        del po2_batches
-        evaluations["po2"] = po2_evaluation
+            on_evaluation(stage, batches)
+
+    report = compute_encodings(
+        sim, feeds, on_stage_end=evaluate_stage, enable_po2=enable_po2,
+        po2_method=po2_method, po2_tolerance=po2_tolerance,
+        align_bias_scale=align_bias_scale, bias_bitwidth=bias_bitwidth,
+    )
+    policy = report["effective_config"]
+    enable_po2 = policy["power_of_2"]["enabled"]
+    align_bias_scale = policy["bias_alignment"]["enabled"]
+    bias_bitwidth = policy["bias_alignment"]["bitwidth"]
+    bias_report = report.get("ptq_bias_align") if enable_po2 else report["bias_align"]
+    po2_metadata = {}
+    if enable_po2:
+        po2_report = report["po2"]
+        po2_bias_report = report["bias_align"]
         po2_metadata = {
             "po2_method": po2_report["method"],
             "po2_tolerance": po2_report["tolerance"],
@@ -728,6 +735,8 @@ def run_onnx_ptq(
             "quant_scheme": sim._rx_calibration_scheme,
             "percentile_value": getattr(sim, "_percentile_value", None),
             "providers": list(providers),
+            "effective_config": policy,
+            "stages": report["stages"],
             "enable_po2": enable_po2,
             "align_bias_scale": align_bias_scale,
             "bias_bitwidth": bias_bitwidth,

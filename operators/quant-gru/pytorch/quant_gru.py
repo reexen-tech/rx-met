@@ -1442,15 +1442,40 @@ class QuantGRU(nn.Module):
 
     # -------------------- 公开接口 --------------------
 
-    def _resolve_quantization_settings(self, section, enabled, use_po2, method, tolerance):
+    def _resolve_quantization_settings(self, section, enabled, use_po2, method, tolerance, *, source="GRU_config"):
         settings = section.get("quantization_config", {})
         if not isinstance(settings, dict):
             raise ValueError("GRU quantization_config must be an object")
         fields = {"use_quantization", "scale_mode", "po2_method", "po2_tolerance"}
-        unknown = set(settings) - fields - {"comment", "description", "examples"}
+        notes = {"common", "comment", "description", "examples"}
+        unknown = set(settings) - fields - notes - {"is_quantized", "power_of_2"}
+        if settings.get("is_quantized") is not None:
+            flag = settings["is_quantized"]
+            if type(flag) is not bool:
+                raise ValueError(f"{source}.quantization_config.is_quantized 请填写 true 或 false。")
+            if "use_quantization" in settings and settings["use_quantization"] is not flag:
+                raise ValueError(f"{source}.quantization_config.is_quantized 与 use_quantization 冲突，请保留前者。")
+            settings = {**settings, "use_quantization": flag}
         if unknown:
             raise ValueError(f"Unknown GRU quantization_config fields: {sorted(unknown)}")
         requested = {}
+        policy = settings.get("power_of_2")
+        if policy is not None:
+            path = f"{source}.quantization_config.power_of_2"
+            if not isinstance(policy, dict) or set(policy) - notes - {"enabled", "method", "tolerance"}:
+                raise ValueError(f"{path} 请填写包含 enabled、method、tolerance 的对象。")
+            if policy.get("enabled") is not None:
+                if type(policy["enabled"]) is not bool:
+                    raise ValueError(f"{path}.enabled 请填写 true 或 false。")
+                requested["scale_mode"] = "pot2" if policy["enabled"] else "affine"
+            for key in ("method", "tolerance"):
+                if policy.get(key) is not None:
+                    requested["po2_" + key] = policy[key]
+            for key, value in requested.items():
+                if key in settings and settings[key] != value:
+                    raise ValueError(f"{path} 与旧字段 {key} 冲突，请删除旧字段或统一取值。")
+            settings = {**settings, **requested}
+            requested = {}
         if "default_config" in section:
             import warnings
 
@@ -1566,9 +1591,13 @@ class QuantGRU(nn.Module):
 
         # 读取 GRU_config 节点下的配置
         gru_config = data.get('GRU_config', {})
+        if "defaults" in data or "op_type" in data:
+            from aimet_common.rx_recurrent_config import standalone_native_section
+            gru_config = standalone_native_section(data, "GRU", str(config_file))
 
         enabled, requested_mode, policy = self._resolve_quantization_settings(
-            gru_config, self.use_quantization, self.use_po2_scale, self.po2_method, self.po2_tolerance
+            gru_config, self.use_quantization, self.use_po2_scale, self.po2_method, self.po2_tolerance,
+            source=f"{config_file}.GRU_config",
         )
         # 先验证策略，避免无效参数或锁定状态留下半更新的量化开关。
         if self._quant_params_locked and (
@@ -1599,7 +1628,7 @@ class QuantGRU(nn.Module):
         # 应用字段名映射（将旧字段名转换为新字段名）
         normalized_op_config = {}
         for json_key, op_cfg in op_config.items():
-            if json_key in {"comment", "description", "examples"}:
+            if json_key in {"common", "comment", "description", "examples"}:
                 continue
             new_key = FIELD_NAME_MAP.get(json_key, json_key)
             if new_key != json_key:
@@ -1609,8 +1638,19 @@ class QuantGRU(nn.Module):
                 raise ValueError(f"GRU operator_config.{json_key} must be an object")
             point = normalized_op_config.setdefault(new_key, {})
             for field, value in op_cfg.items():
-                if field in {"comment", "description", "examples"}:
+                if field in {"common", "comment", "description", "examples"}:
                     continue
+                if field == "signed":
+                    if value is None:
+                        continue
+                    if type(value) is not bool:
+                        raise ValueError(f"{config_file} 的 operator_config.{new_key}.signed 请填写 true 或 false。")
+                    field, value = "is_unsigned", not value
+                if field == "granularity":
+                    if value not in ("per_tensor", "per_gate", "per_channel"):
+                        raise ValueError(f"{config_file} 的 operator_config.{new_key}.granularity "
+                                         "请填写 per_tensor、per_gate 或 per_channel。")
+                    field, value = "quantization_granularity", value.upper()
                 if field in point and (type(point[field]) is not type(value) or point[field] != value):
                     raise ValueError(f"Conflicting GRU settings for operator_config.{new_key}.{field}")
                 point[field] = value
@@ -3757,6 +3797,14 @@ class QuantGRU(nn.Module):
                 isinstance(scale, (int, float)) and scale > 0 and math.isfinite(scale)
                 and math.frexp(scale)[0] == 0.5 for scale in scales
             )
+            # ONNX packs native tensor/gate grids as repeated channel values.
+            # Keep the expanded scales for execution and restore the configured grouping.
+            groups = {}
+            for role in ("weight_ih", "weight_hh", "bias_ih", "bias_hh"):
+                prefix = _OPERATOR_MAP[role]["bw_attr"]
+                granularity = getattr(self._bitwidth_config, prefix + "granularity_")
+                if granularity in (0, 1):
+                    groups[role] = (prefix, granularity)
             self._bitwidth_config = gru_ops.OperatorQuantConfig()
             self._bitwidth_config.usePOT2_ = use_pot2
             self._use_pot2_scale = use_pot2
@@ -3782,6 +3830,22 @@ class QuantGRU(nn.Module):
                     with log_details(verbose):
                         print("  ⚠️ 警告：双向模型未找到反向 operators，quant_params_reverse 将保持为空")
             
+            directions = [(operators, self.quant_params)]
+            if self.bidirectional:
+                directions.append((operators_reverse, self.quant_params_reverse))
+            for role, (prefix, granularity) in groups.items():
+                span = self.hidden_size * (3 if granularity == 0 else 1)
+                for records, params in directions:
+                    record = records.get(role)
+                    if not record or record.get("enc_type") != "PER_CHANNEL":
+                        continue
+                    for field in ("scale", "zero_point"):
+                        values = record[field]
+                        if isinstance(values, list) and any(v != values[i // span * span] for i, v in enumerate(values)):
+                            raise ValueError(f"{module_name}.{role} 的 {field} 与配置的 granularity 不一致。")
+                    setattr(self._bitwidth_config, prefix + "granularity_", granularity)
+                    params.bitwidth_config_ = self._bitwidth_config
+
             # 清除脏标志
             self._quant_params_dirty = False
             # 导入网格不包含原始统计，旧统计不能用于重新推导刚导入的模型网格。

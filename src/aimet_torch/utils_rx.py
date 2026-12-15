@@ -1216,7 +1216,7 @@ def check_bn_params_status(model, verbose: bool = True) -> Dict[str, Any]:
     }
 
 
-def _bias_alignment_candidates(model):
+def _bias_alignment_candidates(model, *, calibrated=True):
     import torch.nn as nn
     from aimet_torch.v2.nn import QuantizationMixin
     from aimet_torch.v2.quantization.affine.quantizer import AffineQuantizerBase
@@ -1242,6 +1242,7 @@ def _bias_alignment_candidates(model):
         issues = bias_alignment_issues(
             (('input', input_q), ('weight', weight_q), ('bias', bias_q)),
             lambda quantizer: isinstance(quantizer, AffineQuantizerBase),
+            calibrated=calibrated,
         )
         if issues:
             errors.append(f"{name or '<root>'}: {', '.join(issues)}")
@@ -1267,6 +1268,7 @@ def _align_conv_bias_scale(model, verbose: bool = True, bias_bitwidth: int | Non
     candidates, stats = _bias_alignment_candidates(model)
 
     pending = []
+    shared = {}
     for name, module, input_q, weight_q, bias_q in candidates:
         sx = input_q.get_scale().detach()
         sw = weight_q.get_scale().detach()
@@ -1299,7 +1301,11 @@ def _align_conv_bias_scale(model, verbose: bool = True, bias_bitwidth: int | Non
             aligned.scale.copy_(target)
         if not torch.equal(aligned.get_scale(), target):
             raise ValueError(f"{name}: bias accumulator scale is below the quantizer's representable scale range")
-        pending.append((name, module, aligned, sx, sw, bias_q.get_scale().detach().clone(), target))
+        other, original = shared.setdefault(id(bias_q), (name, aligned))
+        if not torch.equal(original.get_scale(), target):
+            raise ValueError(f"{name} 和 {other} 共享 bias 但 Sx * Sw 不同，请检查"
+                             f"{quantization_config_hint(model)}或关闭 defaults.bias_alignment.enabled。")
+        pending.append((name, module, original, sx, sw, bias_q.get_scale().detach().clone(), target))
 
     for name, module, aligned, sx, sw, previous, target in pending:
         module.param_quantizers['bias'] = aligned

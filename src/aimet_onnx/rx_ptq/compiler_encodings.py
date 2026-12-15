@@ -312,7 +312,7 @@ class CompilerEncodingConverter:
                 continue
             if name not in self.graph.initializers and quantizer.quant_info.usePerChannelMode:
                 raise ValueError(
-                    f"{name} 使用逐通道激活量化。编译器导出需要逐张量激活网格。"
+                    f"{name} 使用逐通道激活量化。编译器导出需要逐张量激活网格（compiler 不支持 per-channel activation）。"
                     f"请在{quantization_config_hint(self.sim)}中将对应算子的 "
                     "input_per_channel_quantization 或 output_per_channel_quantization 设为 false，并重新校准。"
                 )

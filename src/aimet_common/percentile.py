@@ -245,7 +245,8 @@ class HistogramObserver:
             )
 
     def reset_stats(self):
-        self.stats = [Histogram() for _ in self.stats]
+        # A rule can change the observer from per-channel to per-tensor or vice versa.
+        self.stats = [Histogram() for _ in range(np.prod(self.shape, dtype=np.int32))]
 
     def get_stats(self) -> List[Histogram]:
         return self.stats

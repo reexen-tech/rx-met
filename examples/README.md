@@ -7,6 +7,25 @@
 
 这两份示例在模型外完成数据前处理，导出的 ONNX 接收前处理后的特征。接入自己的模型和数据时，由开发者在代码中实现相应的前处理，将与模型输入形状和 dtype 匹配的数据交给 rx-met 校准。校准与实际推理应使用相同的前处理。
 
+## 两端共用的量化步骤
+
+按模型类型从 `aimet_torch.rx_quant` 或 `aimet_onnx.rx_quant` 导入同名接口。以下从已经准备好的模型和输入开始。
+
+```python
+from aimet_torch.rx_quant import (
+    QuantizationSimModel, apply_node_override_config, compute_encodings, export_onnx_json,
+)
+
+sim = QuantizationSimModel(model, dummy_input, base_config_file="examples/config/base_config.json")
+# 可选。需按实例修改位宽或量化开关时，在校准前应用 JSON2。
+apply_node_override_config(sim, node_override_config_file="examples/config/node_override_config.json")
+report = compute_encodings(sim, calibration_data)
+artifacts = export_onnx_json(sim, output_dir="output", filename_prefix="model")
+print(artifacts["onnx"], artifacts["encodings"])
+```
+
+Torch 使用评估模式，校准样本为张量或按位置传参的元组，导出前将模型切到 CPU。ONNX 使用输入名到 NumPy 数组的字典。需要比较中间精度时传入 `on_stage_end(stage, sim)`，用独立验证集只读评估各阶段。
+
 ## KWS：GRU / LSTM
 
 从 [quick_start_kws.py](quick_start_kws.py) 的 `_run_kws()` 开始读。示例量化的是 `AttMHRNN` 分类网络。`SpeechFeatures` 和 `FeatureLoader` 将波形转换为 MFCC，供 QuantSim 的 `dummy_input`、校准前向和 ONNX 导出使用。接入自己的项目时，替换模型、浮点权重、数据加载和验证指标。
@@ -15,11 +34,11 @@
 
 | 代码位置 | 在自己的量化脚本中如何使用 |
 | --- | --- |
-| `prepare_model()` 和 `quantsim.QuantizationSimModel` | 参考示例用 `aimet_torch.model_preparer.prepare_model` 准备模型，再用符合模型输入格式的 `dummy_input` 创建 QuantSim。`prepare_model()` 里的 FX 排除项和 `configure_attention_quantizers()` 中按层名共享编码的处理针对 KWS 网络，换模型时按实际结构决定是否需要。 |
-| 节点级量化覆盖（可选） | 需要为特定节点配置不同位宽或量化开关时，在校准前调用 `apply_node_override_config(sim.model, ...)` 应用 JSON2。 |
-| 校准和 PTQ 评估 | 在 `aimet.nn.compute_encodings(sim.model)` 上下文中，让校准数据经过 `sim.model`，为启用的量化器生成编码，再用验证集评估。脚本中的 `aimet` 是 `aimet_torch.v2` 的导入别名。 |
+| `prepare_model()` 和 `QuantizationSimModel` | 用样例输入创建 QuantSim。KWS 的 FX 排除项和注意力共享网格按网络结构设置。 |
+| 节点级量化覆盖（可选） | 校准前调用 `apply_node_override_config(sim, ...)` 应用 JSON2，再调用 KWS 专用的 `configure_attention_quantizers(sim.model)`。 |
+| 校准和 PTQ 评估 | 调用 `compute_encodings(sim, calibration_data)` 校准所有启用的量化器。用回调评估 PTQ 和可选 Po2 阶段。 |
 | QAT 微调 | 需要 QAT 时，参考 `freeze_quantizer_parameters` 和 `qat_finetune()`，使用项目自己的训练数据、损失函数和优化器微调 `sim.model`。 |
-| 导出和恢复 | 参考 `aimet_torch.rx_export.export_onnx_json` 中的 `export_onnx_json` 导出浮点 ONNX 与配套的量化 JSON。另存模型权重，按相同配置重建 QuantSim，加载权重和编码后继续推理、评估任务精度。 |
+| 导出和恢复 | 用 `export_onnx_json` 导出浮点 ONNX 与配套编码。另存主权重，按相同配置重建 QuantSim，加载权重和编码后继续推理。 |
 
 **试跑 GRU 示例。** 按应用包 README 复制示例并启动 CUDA 容器。将 [Speech Commands v0.02](https://storage.googleapis.com/download.tensorflow.org/data/speech_commands_v0.02.tar.gz) 解压到宿主机挂载的数据目录，然后在容器的 `/workspace` 执行：
 
@@ -37,19 +56,19 @@ python3 examples/quick_start_kws.py \
 
 ## ONNX PTQ：量化已有模型
 
-从 [quick_start_onnx_ptq.py](quick_start_onnx_ptq.py) 的 `_run_onnx_ptq()` 开始读。它以已有的静态 ONNX 为输入，逐步调用 `aimet_onnx.rx_ptq` 中的接口。示例沿用语音模型只是为了提供具体的输入、输出和精度指标，模型可以来自其他项目。
+从 [quick_start_onnx_ptq.py](quick_start_onnx_ptq.py) 的 `_run_onnx_ptq()` 开始读。它以已有的静态 ONNX 为输入，逐步调用 `aimet_onnx.rx_quant` 中的接口。示例沿用语音模型只是为了提供具体的输入、输出和精度指标，模型可以来自其他项目。
 
 1. **准备输入。** 示例用 `load_onnx_ptq_inputs` 读取模型和已完成前处理的样本。写自己的数据加载器时，每次前向将处理后的数组组织成 `{输入名: NumPy 数组}` 字典，各输入的形状（含 batch 维）和 dtype 与 ONNX 一致。验证数据和评估指标按自己的任务准备。
-2. **创建 QuantSim。** 用 `create_onnx_ptq_sim` 传入模型、第一份输入和基础配置。
+2. **创建 QuantSim。** 用 `QuantizationSimModel` 传入模型、第一份输入和基础配置。
 3. **节点级量化覆盖（可选）。** 需要调整特定节点时，在校准前调用 `apply_node_override_config(sim, ...)`。
-4. **校准。** 用 `sim.compute_encodings(feeds)` 为启用的量化器生成编码，包括 bias。Po2 转换和累加器 bias 对齐按目标后端需要选用。
+4. **校准。** 用 `compute_encodings(sim, feeds)` 为启用的量化器生成编码，包括 bias。Po2 转换和累加器 bias 对齐按目标后端需要选用。
 5. **导出和加载。** 用 `export_onnx_json` 导出 ONNX 和编译器量化参数，再用 `load_onnx_ptq_artifacts` 加载同次导出的模型和编码。示例在有分类验证标签时计算 Top-1。换成其他任务时，可用 `evaluate_onnx_dataset` 返回的输出计算自己的指标。
 
 两个脚本默认用随附的 JSON2 展示节点级量化覆盖。只使用基础配置时，可省略源码中的覆盖步骤和对应文件检查。KWS 的重载使用保存侧实际应用的配置。
 
 校准方案、百分位、Po2 策略和 bias 对齐位宽在同一份基础配置中设置。[示例基础配置](config/base_config.json)
 
-示例在校准后直接演示累加器 bias 对齐，Po2 转换后演示按新 scale 重算。目标后端使用独立 bias 网格时，可注释源码中的对齐步骤和 Po2 后的重算调用。
+通过 `defaults.power_of_2.enabled` 和 `defaults.bias_alignment.enabled` 独立开关自动转换。两个开关都关闭时保留校准网格。
 
 已有静态 ONNX 和预处理好的校准样本目录时，也可从 `aimet_onnx.rx_ptq` 调用 `run_onnx_ptq()`。该接口默认使用 CPU provider 并执行 bias 对齐。目标后端使用独立 bias 网格时，传入 `align_bias_scale=False`。示例的 `choose_providers()` 展示了如何选择 CUDA provider。
 

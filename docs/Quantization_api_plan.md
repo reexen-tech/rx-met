@@ -1,6 +1,6 @@
 # PyTorch 与 ONNX 量化配置和接口统一方案
 
-状态为设计提案。下文的统一接口和嵌套配置是目标用法。现行接口见[示例说明](../examples/README.md)，现行字段见[量化配置](Quant_config.md)。
+第一阶段已实施。使用方式见[示例说明](../examples/README.md)，字段与兼容规则见[量化配置](Quant_config.md)。第二阶段保留为设计提案。
 
 ## 1. 实施范围
 
@@ -68,7 +68,7 @@ PyTorch QAT 在校准后、导出前插入冻结量化参数、创建优化器�
   "defaults": {
     "calibration": {
       "method": "percentile",
-      "percentile": 99.99
+      "percentile_value": 99.99
     },
     "power_of_2": {
       "enabled": true,
@@ -99,7 +99,7 @@ PyTorch QAT 在校准后、导出前插入冻结量化参数、创建优化器�
 | 字段 | 第一阶段的含义 |
 | --- | --- |
 | `calibration.method` | 整模型统计方法。支持 `percentile`、`min_max`、`tf_enhanced`，兼容 `tf` 作为 `min_max` 的别名。 |
-| `calibration.percentile` | 仅在百分位校准时生效，取值 50 到 100。 |
+| `calibration.percentile_value` | 仅在百分位校准时生效，取值 50 到 100。 |
 | `power_of_2.enabled` | 控制整模型校准后的 Po2 转换。 |
 | `power_of_2.method`、`tolerance` | 方法可选 `cover_range` 或 `round`。容差是有限非负数，仅供 `cover_range` 使用。 |
 | `bias_alignment.enabled` | 控制普通层的累加器 bias 对齐。 |
@@ -140,7 +140,7 @@ PyTorch QAT 在校准后、导出前插入冻结量化参数、创建优化器�
 | 当前工作树中的 JSON1 字段 | 目标字段 |
 | --- | --- |
 | `calibration.scheme` | `defaults.calibration.method` |
-| `calibration.percentile_value` | `defaults.calibration.percentile` |
+| `calibration.percentile_value` | `defaults.calibration.percentile_value` |
 | `power_of_2.method`、`power_of_2.tolerance` | `defaults.power_of_2` 下同名字段 |
 | `bias_alignment.bitwidth` | `defaults.bias_alignment.bitwidth` |
 
@@ -150,7 +150,7 @@ PyTorch QAT 在校准后、导出前插入冻结量化参数、创建优化器�
 
 原有 `aimet_onnx.rx_ptq`、Torch v2 和导出模块保留各自的参数、调用方式和返回类型。低层手动转换仍由调用方显式触发。两个示例迁移时删除重复的手动转换和对齐调用。ONNX 重载沿用制品保存的有效配置，显式恢复参数优先，缺少配置快照的旧制品才使用外部 JSON1 补齐。模型导出和加载均不再次触发校准或转换。
 
-第一阶段保留原生 GRU/LSTM 的整层开关、内部网格和独立 bias。关闭全局 Po2 转换时，原生层沿用自身 `scale_mode` 的校准结果。开启全局转换时，沿用现有的整网 Po2 策略处理已启用的原生层。
+第一阶段保留原生 GRU/LSTM 的整层开关、内部网格和独立 bias。原生校准使用 `quantization_config.power_of_2` 的 `enabled`、`method`、`tolerance`，兼容旧 `scale_mode`、`po2_method`、`po2_tolerance`。关闭全局 Po2 转换时保留原生校准结果，开启时按整网策略处理已启用的原生层。
 
 第二阶段再设计 `op_type.GRU`、`op_type.LSTM` 与 `defaults` 的逐字段继承。先确定输入、输出、输入权重、循环权重和两组 bias 的角色映射，再为门控、中间乘法和状态更新定义独立量化开关。需要一并定义共享网格的冲突处理、浮点与整数之间的转换、双向层编码、旧配置迁移及编译器支持范围。由于原生 bias 会重缩放到累加域，普通层的对齐开关不能直接套用到循环层内部。
 

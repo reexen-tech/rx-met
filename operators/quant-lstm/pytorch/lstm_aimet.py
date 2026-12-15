@@ -83,8 +83,8 @@ def _merge_stage_overrides(base, overrides, path="", *, reject_conflicts=True):
     return merged
 
 
-def _stage_quantization_config(section):
-    notes = {"comment", "description", "examples"}
+def _stage_quantization_config(section, source="LSTM_config"):
+    notes = {"common", "comment", "description", "examples"}
     if not isinstance(section, dict):
         raise ValueError("LSTM_config must be an object")
     allowed = {"quantization_config", "operator_config", "use_quantization", "quant_config"}
@@ -95,15 +95,17 @@ def _stage_quantization_config(section):
     if not isinstance(options, dict):
         raise ValueError("LSTM quantization_config must be an object")
     fields = {"use_quantization", "scale_mode", "po2_method", "po2_tolerance"}
-    unknown = set(options) - fields - notes
+    unknown = set(options) - fields - notes - {"is_quantized", "power_of_2"}
     if unknown:
         raise ValueError(f"Unknown LSTM quantization_config fields: {sorted(unknown)}")
     if "use_quantization" in section:
         warnings.warn(
-            "LSTM use_quantization has moved to quantization_config.use_quantization.",
+            "LSTM 的 use_quantization 已迁移到 quantization_config.is_quantized。",
             FutureWarning, stacklevel=3,
         )
-    enabled = None
+    enabled = options.get("is_quantized")
+    if enabled is not None and type(enabled) is not bool:
+        raise ValueError(f"{source}.quantization_config.is_quantized 请填写 true 或 false。")
     for block in (section, options):
         if "use_quantization" not in block:
             continue
@@ -111,10 +113,27 @@ def _stage_quantization_config(section):
         if not isinstance(requested, bool):
             raise ValueError("LSTM quantization_config.use_quantization must be boolean")
         if enabled is not None and enabled != requested:
-            raise ValueError("Conflicting LSTM settings for use_quantization and quantization_config.use_quantization")
+            raise ValueError(f"{source}.quantization_config.is_quantized 与旧 use_quantization 冲突，"
+                             "请保留新字段（Conflicting LSTM settings）。")
         enabled = requested
 
     settings = {key: options[key] for key in fields - {"use_quantization"} if key in options}
+    policy = options.get("power_of_2")
+    if policy is not None:
+        path = f"{source}.quantization_config.power_of_2"
+        if not isinstance(policy, dict) or set(policy) - notes - {"enabled", "method", "tolerance"}:
+            raise ValueError(f"{path} 请填写包含 enabled、method、tolerance 的对象。")
+        for key, target in (("enabled", "scale_mode"), ("method", "po2_method"), ("tolerance", "po2_tolerance")):
+            value = policy.get(key)
+            if value is None:
+                continue
+            if key == "enabled":
+                if type(value) is not bool:
+                    raise ValueError(f"{path}.enabled 请填写 true 或 false。")
+                value = "pot2" if value else "affine"
+            if target in settings and settings[target] != value:
+                raise ValueError(f"{path}.{key} 与旧字段 {target} 冲突，请删除旧字段或统一取值。")
+            settings[target] = value
     if "operator_config" in section:
         points = section["operator_config"]
         if not isinstance(points, dict):
@@ -125,7 +144,15 @@ def _stage_quantization_config(section):
                 continue
             if not isinstance(point, dict):
                 raise ValueError(f"LSTM operator_config.{name} must be an object")
-            operators[name] = {key: value for key, value in point.items() if key not in notes}
+            fields = {key: value for key, value in point.items() if key not in notes}
+            signed = fields.pop("signed", None)
+            if signed is not None:
+                if type(signed) is not bool:
+                    raise ValueError(f"{source}.operator_config.{name}.signed 请填写 true 或 false。")
+                if fields.get("is_unsigned") is not None and fields["is_unsigned"] is not (not signed):
+                    raise ValueError(f"{source}.operator_config.{name} 的 signed 与 is_unsigned 冲突。")
+                fields["is_unsigned"] = not signed
+            operators[name] = fields
         if operators:
             settings["operators"] = operators
     if "quant_config" in section:
@@ -311,9 +338,14 @@ class LSTMAimetIntegration:
         config = config_file if isinstance(config_file, dict) else _strict_json_loads(
             Path(config_file).read_text(encoding="utf-8"))
         section = config.get("LSTM_config")
-        if section is None:
+        if "defaults" in config or "op_type" in config:
+            from aimet_common.rx_recurrent_config import standalone_native_section
+            path = "JSON1" if isinstance(config_file, dict) else str(config_file)
+            section = standalone_native_section(config, "LSTM", path)
+        if not section:
             return
-        enabled, settings = _stage_quantization_config(section)
+        source = "LSTM_config" if isinstance(config_file, dict) else f"{config_file}.LSTM_config"
+        enabled, settings = _stage_quantization_config(section, source)
         if settings is not None:
             self.load_quant_config(settings)
         if enabled is not None:
@@ -538,6 +570,16 @@ class LSTMAimetIntegration:
                 raise ValueError(f"Missing LSTM parameter encoding: {key}")
             unpacked = _unpack_parameter(params[key], names, self.hidden_size, directions, key)
             for values, parameters in zip(operators, unpacked):
+                for role, encoding in parameters.items():
+                    granularity = self.get_quant_config(role)["granularity"]
+                    if granularity == "per_channel":
+                        continue
+                    span = self.hidden_size * (4 if granularity == "per_tensor" else 1)
+                    for field in _ENCODING_FIELDS:
+                        rows = encoding[field]
+                        if any(v != rows[i // span * span] for i, v in enumerate(rows)):
+                            raise ValueError(f"{name}.{role} 的 {field} 与配置的 granularity 不一致。")
+                    encoding["enc_type"] = granularity.upper()
                 values.update(parameters)
         scales = [scale for values in operators for encoding in values.values()
                   for scale in (encoding["scale"] if isinstance(encoding["scale"], list)

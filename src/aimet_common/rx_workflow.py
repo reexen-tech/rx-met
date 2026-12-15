@@ -1,0 +1,112 @@
+"""Whole-model PTQ ordering and transaction shared by both RX frontends."""
+
+from contextlib import ExitStack
+from copy import deepcopy
+from itertools import chain
+
+from .rx_config import effective_config, quantization_config_hint
+from .run_context import logged_operation
+from .rx_report import log_quantization_report
+
+
+def _restore_native(module, state, po2_enabled):
+    # Both native operators replace their grids. GRU also mutates a C++ config in place.
+    module.__dict__.clear()
+    module.__dict__.update(state)
+    if hasattr(module, "_set_po2_policy"):
+        module._bitwidth_config.usePOT2_ = po2_enabled
+        module._set_po2_policy(module.po2_method, module.po2_tolerance)
+
+
+def _snapshot_native(modules):
+    return [(m, m.__dict__.copy(), getattr(m, "use_po2_scale", None))
+            for m in modules if m.use_quantization]
+
+
+def _reset_native(states):
+    for module, state, po2_enabled in states:
+        locked = getattr(module, "quant_params_locked", None)
+        if not (locked() if locked else module._quant_params_locked):
+            _restore_native(module, state, po2_enabled)
+
+
+def check_exportable(sim):
+    if getattr(sim, "_rx_calibration_incomplete", False):
+        raise RuntimeError("上次整模型校准未完成，请重新运行 compute_encodings 后再导出。")
+
+
+class Workflow:
+    def __init__(self, sim, model):
+        self.sim = sim
+        self.model = model
+
+    @logged_operation
+    def compute(self, calibration_data, *, on_stage_end=None, **options):
+        sim = self.sim
+        config = effective_config(self.model._rx_quantization_rules, **sim._rx_calibration, **options)
+        power, bias = config["power_of_2"], config["bias_alignment"]
+        po2, align = power["enabled"], bias["enabled"]
+        stages = []
+        report = dict(effective_config=config, stages=stages, po2=None, bias_align=None)
+
+        def stage(name, enabled=True):
+            stages.append(dict(name=name, status="completed" if enabled else "skipped",
+                               reason=None if enabled else f"defaults.{name}.enabled=false"))
+
+        if align:
+            self.preflight()
+        samples = iter(calibration_data)
+        try:
+            first = next(samples)
+        except StopIteration:
+            raise ValueError("校准数据为空，请至少提供一个模型输入。") from None
+
+        self.reset_bias()
+        _reset_native(getattr(sim, "_rx_before_native_po2", ()))
+        sim._rx_before_native_po2 = ()
+        sim._rx_calibration_incomplete = True
+        sim._rx_effective_config = None
+        self.calibrate(chain((first,), samples))
+        self.validate()
+        stage("calibration")
+        with ExitStack() as rollback:
+            native = []
+            if po2:
+                self.check_frozen()
+                native = _snapshot_native(self.native_modules())
+                rollback.callback(_reset_native, native)
+                self.snapshot(rollback)
+            if align:
+                self.save_bias()
+                rollback.callback(self.reset_bias)
+            if po2 and on_stage_end is not None:
+                try:
+                    if align:
+                        report["ptq_bias_align"] = self.align(bias["bitwidth"])
+                    on_stage_end("ptq", sim)
+                finally:
+                    if align:
+                        self.restore_bias()
+            if po2:
+                report["po2"] = self.convert(power["method"], power["tolerance"])
+                if not report["po2"]["all_power_of_2"]:
+                    raise RuntimeError(f"Po2 转换校验失败，请检查{quantization_config_hint(self.model)}"
+                                       "中的 defaults.power_of_2.method 和 tolerance。")
+            stage("power_of_2", po2)
+            if align:
+                report["bias_align"] = self.align(bias["bitwidth"])
+            stage("bias_alignment", align)
+            self.validate()
+            if on_stage_end is not None:
+                on_stage_end("po2" if po2 else "ptq", sim)
+            rollback.pop_all()
+        sim._rx_before_native_po2 = native
+        sim._rx_effective_config = deepcopy(config)
+        sim._rx_calibration_incomplete = False
+        log_quantization_report(sim, "compute_encodings")
+        return report
+
+    def reset_bias(self):
+        if getattr(self.sim, "_rx_before_alignment", None):
+            self.restore_bias()
+            self.sim._rx_before_alignment = None

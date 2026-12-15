@@ -12,6 +12,8 @@
 
 ## 设置类型规则和节点例外
 
+[常用算子填写示例](Quant_config.md#常用算子填写示例)覆盖 Conv、Gemm、MatMul、Add、Mul、Sigmoid、Tanh、GRU 和 LSTM。
+
 假设模型有多个带独立浮点输出的 ReLU。PyTorch 的 `torch.nn.ReLU` 映射为 `Relu`，ONNX 节点的 `op_type` 为 `Relu`。两条路径都在 `base_config.json` 中为这类算子的输出启用 16 位量化。
 
 ```json
@@ -57,7 +59,7 @@
 
 原生 GRU 和 LSTM 的整层开关和内部量化点见专用字段表。普通 `torch.nn.GRU` 和 `torch.nn.LSTM` 的类型键仍是 `GRU` 和 `LSTM`。 [GRU 和 LSTM 配置](Quant_config.md#quantgru-和-quantlstm) · [静态 MatMul](Quant_config.md#静态-matmul-的角色配置)
 
-ONNX 将 MatMul 和 Add 规范化为 Linear 后，JSON2 用原 MatMul 名配置输入、参数和输出。原 Add 名可配置最终输出。从原 Add 名请求 `disable_quantization` 时，原 MatMul 的规则也需要关闭量化。两个名称对同一输出提出冲突设置时会报错。 [Linear 节点规则](../src/aimet_onnx/rx_ptq/rules.py#L397)
+ONNX 将 MatMul 和 Add 规范化为 Linear 后，JSON2 用原 MatMul 名配置输入、参数和输出。原 Add 名可配置最终输出。从原 Add 名请求 `disable_quantization` 时，原 MatMul 的规则也需要关闭量化。两个名称对同一输出提出冲突设置时会报错。 Linear 节点规则见源码 `aimet_onnx/rx_ptq/rules.py`
 
 ## 在模型中核对
 
@@ -80,15 +82,15 @@ pprint(report["encoder_relu"])  # 换成模型中的实际名称
 
 原生循环层使用 `is_quantized` 查看整层开关，使用 `config` 查看合并后的显式设置。遇到规则未命中的告警，先核对报告中的实例名或 `type`。 [普通激活字段](Quant_config.md#普通激活字段) · [原生循环层字段](Quant_config.md#quantgru-和-quantlstm)
 
-运行 ONNX PTQ 后，同一类信息可在输出 `.meta.json` 的 `quantization_report` 中查询。PyTorch 的 JSON2 命中和生效值可在 `run.log` 中用 `quantization_config_match` 查找。 [配置校验与生效记录](Quant_config.md#配置校验与生效记录)
+在 `run.log` 查找 `quantization_operator` 可检查全部节点的生效配置及字段来源。`quantization_config_match` 仅记录命中的 JSON2 规则。ONNX 的 `run_onnx_ptq` 还会在 `.meta.json` 中保存 `quantization_report`。 [配置校验与生效记录](Quant_config.md#配置校验与生效记录)
 
 ## PyTorch 普通算子
 
-表格覆盖 1.2.0 的 CPU、CU118、CU126 和 CU130 发布环境中默认可转换的 237 个普通模块类，共 214 个 `op_type` 键。QuantSim 优先使用主注册表，再尝试旧版伪量化包装。表中以“回退”标记只在后一张注册表中命中的类。普通 `nn.Identity` 和可合并的变换会绕过量化包装。 [PyTorch 模块转换](../src/aimet_torch/v2/quantsim/quantsim.py#L123)
+表格覆盖 1.2.0 的 CPU、CU118、CU126 和 CU130 发布环境中默认可转换的 237 个普通模块类，共 214 个 `op_type` 键。QuantSim 优先使用主注册表，再尝试旧版伪量化包装。表中以“回退”标记只在后一张注册表中命中的类。普通 `nn.Identity` 和可合并的变换会绕过量化包装。 PyTorch 模块转换见源码 `aimet_torch/v2/quantsim/quantsim.py`
 
 `nn` 表示 `torch.nn`，`custom` 表示 rx-met 在模型准备中使用的自定义模块。Transformers 行随该依赖的默认模块注册提供。加载其他适配器或注册自定义类后，从模型诊断报告查找实际类型键。
 
-有多个 ONNX 映射时，普通字段使用第一个匹配的类型名。例如 `nn.Linear` 使用 `Gemm`。没有映射时，使用去掉 `Quantized` 前缀后的量化类名，例如 `Conv3d`。回退类的 `FakeQuantized` 前缀保留，例如 `FakeQuantizedRound`。`supergroups` 等图配置还会校验相应前端的图类型。 [PyTorch 类型解析](../src/aimet_torch/rx_rules.py#L143) · [图规则与可选约束](Quant_config.md#图规则与可选约束)
+有多个 ONNX 映射时，普通字段使用第一个匹配的类型名。例如 `nn.Linear` 使用 `Gemm`。没有映射时，使用去掉 `Quantized` 前缀后的量化类名，例如 `Conv3d`。回退类的 `FakeQuantized` 前缀保留，例如 `FakeQuantizedRound`。`supergroups` 等图配置还会校验相应前端的图类型。 PyTorch 类型解析见源码 `aimet_torch/rx_rules.py` · [图规则与可选约束](Quant_config.md#图规则与可选约束)
 
 旧图配置器遇到无法识别的键时，例如 `Conv3d` 或 `FakeQuantizedRound`，可能报告 `unrecognized graph configuration type; ignored`。普通量化字段由 rx-met 规则应用，实际生效值见上方的模型诊断报告。
 

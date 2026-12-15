@@ -8,6 +8,7 @@ import fnmatch
 import json
 import logging
 import math
+import sys
 import tempfile
 import warnings
 from contextlib import contextmanager
@@ -67,6 +68,11 @@ _REMOVED = {
 }
 
 
+def _is_comment(key, value):
+    # Preserve real parameters and nodes named "common".
+    return key in _COMMENTS or (key == "common" and isinstance(value, str))
+
+
 def _unique(pairs):
     result = {}
     for key, value in pairs:
@@ -93,7 +99,7 @@ def resolve_config_alias(value, legacy_value, name: str, legacy_name: str):
     if legacy_value is None:
         return value
     if value is not None:
-        raise TypeError(f"Specify only one of {name} and {legacy_name}")
+        raise TypeError(f"请只传一个配置参数（Specify only one of {name} and {legacy_name}）")
     warnings.warn(f"{legacy_name} is deprecated; use {name} instead",
                   DeprecationWarning, stacklevel=4)
     return legacy_value
@@ -130,7 +136,7 @@ def read_document(source, label):
 
 def _object(value, path):
     if not isinstance(value, dict):
-        raise ValueError(f"{path}: expected an object")
+        raise ValueError(f"{path} 请填写 JSON 对象（expected an object）")
     return value
 
 
@@ -168,7 +174,7 @@ class Diagnostics:
 
     def keys(self, obj, allowed, path, fallback=None, fallback_path=None):
         for key in _object(obj, path):
-            if key in allowed or key in _COMMENTS:
+            if key in allowed or _is_comment(key, obj[key]):
                 continue
             hint = _REMOVED.get(key)
             if not hint:
@@ -194,7 +200,7 @@ class AimetConfigPath(str):
 
 def _enum(value, choices, path):
     if not isinstance(value, str) or value not in choices:
-        raise ValueError(f"{path}: expected one of {sorted(choices)}, got {value!r}")
+        raise ValueError(f"{path} 请填写 {sorted(choices)} 中的一项，实际为 {value!r}")
     return value
 
 
@@ -203,12 +209,12 @@ def _flag(value, path, *, json1):
         return value
     if json1 and isinstance(value, str) and value in ("True", "False"):
         return value == "True"
-    raise ValueError(f"{path}: expected true or false, got {value!r}")
+    raise ValueError(f"{path} 请填写布尔值（expected true or false），实际为 {value!r}")
 
 
 def _width(value, path):
     if type(value) is not int or not 2 <= value <= 32:
-        raise ValueError(f"{path}: integer bitwidth must be in [2, 32], got {value!r}")
+        raise ValueError(f"{path} 请填写 2 到 32 的整数（integer bitwidth must be in [2, 32]），实际为 {value!r}")
     return value
 
 
@@ -252,7 +258,7 @@ def _values(obj, fields, path, *, json1, vectors=False):
 def _roles(obj, path, diag, *, node=False):
     out = {}
     for role, spec in _object(obj, path).items():
-        if role in _COMMENTS:
+        if _is_comment(role, spec):
             continue
         loc = _path(path, role)
         if role == "*" or role in _PARAM and not isinstance(spec, dict):
@@ -336,6 +342,41 @@ def _constraints(obj, path, diag):
     return bounds
 
 
+def _parse_op_groups(document, path):
+    groups = {}
+    location = path + ".op_group"
+    for name, spec in _object(document.get("op_group", {}), location).items():
+        if _is_comment(name, spec):
+            continue
+        loc = _path(location, name)
+        if name not in ("TE", "VE"):
+            raise ValueError(f"{loc} 分组名称无效，请使用 TE 或 VE。")
+        for key in _object(spec, loc):
+            if key != "is_quantized" and not _is_comment(key, spec[key]):
+                raise ValueError(f"{loc}.{key} 不支持，请使用 {loc}.is_quantized，其他策略写在 defaults。")
+        if spec.get("is_quantized") is not None:
+            groups[name] = _flag(spec["is_quantized"], loc + ".is_quantized", json1=False)
+    return groups
+
+
+def operator_group(op_type, *, groups=1, in_channels=None, weight_shape=None):
+    """Classify ordinary operators after Linear normalization, before port resolution."""
+    if op_type in ("GRU", "LSTM"):
+        return None
+    if op_type in ("MatMul", "Gemm", "Linear"):
+        return "TE"
+    if op_type not in ("Conv", "ConvTranspose"):
+        return "VE"
+    if groups <= 1:
+        return "TE"
+    if weight_shape and len(weight_shape) >= 2:
+        # Conv stores [M, C/group, ...], ConvTranspose stores [C, M/group, ...].
+        channels = weight_shape[1] * groups if op_type == "Conv" else weight_shape[0]
+        if channels:
+            in_channels = channels
+    return "VE" if in_channels == groups else "TE"
+
+
 def _parse_base(document, path, diag):
     graph_fields = {
         "supergroups",
@@ -344,7 +385,7 @@ def _parse_base(document, path, diag):
         "model_output",
     }
     diag.keys(
-        document, {"defaults", "op_type", "params"} | graph_fields | _NATIVE | _WORKFLOW_SECTIONS, path
+        document, {"defaults", "op_group", "op_type", "params"} | graph_fields | _NATIVE | _WORKFLOW_SECTIONS, path
     )
     if "params" in document:
         diag.warn(
@@ -353,7 +394,9 @@ def _parse_base(document, path, diag):
         )
     defaults = _object(document.get("defaults", {}), f"{path}.defaults")
     dp = f"{path}.defaults"
-    diag.keys(defaults, {"activations", "params", "supported_kernels"}, dp)
+    if "op_group" in defaults:
+        raise ValueError(f"{dp}.op_group 请移到 JSON1 顶层 {path}.op_group。")
+    diag.keys(defaults, {"activations", "params", "supported_kernels"} | _WORKFLOW_SECTIONS, dp)
     activations = _object(defaults.get("activations", {}), f"{dp}.activations")
     diag.keys(activations, _PORT | _FLOAT_PORT, f"{dp}.activations")
     groups = {
@@ -387,7 +430,10 @@ def _parse_base(document, path, diag):
         backend["defaults"]["supported_kernels"] = kernels
     types = {}
     for name, rule in _object(document.get("op_type", {}), f"{path}.op_type").items():
+        if _is_comment(name, rule):
+            continue
         loc = _path(f"{path}.op_type", name)
+        _reject_local_policy(rule, loc, path)
         diag.keys(
             rule,
             _PORT
@@ -467,43 +513,95 @@ def _parse_base(document, path, diag):
     return groups, types, backend
 
 
+WORKFLOW_DEFAULTS = {
+    "calibration": {"method": "percentile", "percentile_value": 99.99},
+    "power_of_2": {"enabled": True, "method": "cover_range", "tolerance": 0.02},
+    "bias_alignment": {"enabled": True, "bitwidth": 32},
+}
+_LEGACY_CALIBRATION = {"method": "scheme"}
+
+
+def _reject_local_policy(obj, path, base):
+    for key in _object(obj, path):
+        if key == "op_group":
+            raise ValueError(f"{path}.op_group 请移到 JSON1 顶层 {base}.op_group。")
+        if key in _WORKFLOW_SECTIONS:
+            raise ValueError(f"{path}.{key} 仅支持整网设置，请移到 JSON1 的 {base}.defaults.{key}。")
+
+
+def _workflow_value(section, key, value, loc):
+    if key == "enabled":
+        if type(value) is not bool:
+            raise ValueError(f"{loc} 请填写布尔值 true 或 false，实际为 {value!r}")
+    elif key == "method":
+        choices = ({"min_max", "tf", "tf_enhanced", "percentile"}
+                   if section == "calibration" else {"cover_range", "round"})
+        if not isinstance(value, str) or value not in choices:
+            raise ValueError(f"{loc} 请填写 {sorted(choices)} 中的一项，实际为 {value!r}")
+        return "min_max" if value == "tf" else value
+    elif key == "percentile_value":
+        if type(value) not in (int, float) or not 50 <= value <= 100:
+            raise ValueError(f"{loc} 应为 50 到 100 之间的数值，实际为 {value!r}")
+    elif key == "tolerance":
+        if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
+            raise ValueError(f"{loc} 应为有限的非负数值，实际为 {value!r}")
+    elif key == "bitwidth":
+        return _width(value, loc)
+    return value
+
+
 def _parse_workflow_options(document, path, diag):
-    calibration_path = f"{path}.calibration"
-    calibration = _object(document.get("calibration", {}), calibration_path)
-    diag.keys(calibration, {"scheme", "percentile_value"}, calibration_path)
-    scheme = calibration.get("scheme")
-    percentile = calibration.get("percentile_value")
-    calibration_options = {}
-    if scheme is not None:
-        calibration_options["scheme"] = _enum(
-            scheme, {"min_max", "tf", "tf_enhanced", "percentile"}, f"{calibration_path}.scheme"
-        )
-    if percentile is not None:
-        if type(percentile) not in (int, float) or not 50 <= percentile <= 100:
-            raise ValueError(f"{calibration_path}.percentile_value 应为 50 到 100 之间的数值，实际为 {percentile!r}")
-        calibration_options["percentile_value"] = percentile
+    result = {}
+    for section, fields in WORKFLOW_DEFAULTS.items():
+        aliases = _LEGACY_CALIBRATION if section == "calibration" else {}
+        values, sources = {}, {}
+        for parent, prefix, legacy in ((document, path, True),
+                                       (document.get("defaults", {}), path + ".defaults", False)):
+            loc = f"{prefix}.{section}"
+            block = parent.get(section, {})
+            if block is None:
+                continue
+            names = {(aliases.get(key, key) if legacy else key): key for key in fields}
+            if section == "calibration" and not legacy:
+                names["percentile"] = "percentile_value"
+            diag.keys(block, set(names), loc)
+            for name, key in names.items():
+                if block.get(name) is None:
+                    continue
+                source = f"{loc}.{name}"
+                value = _workflow_value(section, key, block[name], source)
+                dest = aliases.get(key, key)
+                if dest in values and values[dest] != value:
+                    raise ValueError(f"{sources[dest]} 与 {source} 冲突，请删除旧字段或统一取值。")
+                values[dest], sources[dest] = value, source
+        result[section] = values
+    return result["calibration"], result["power_of_2"], result["bias_alignment"]
 
-    po2_path = f"{path}.power_of_2"
-    po2 = _object(document.get("power_of_2", {}), po2_path)
-    diag.keys(po2, {"method", "tolerance"}, po2_path)
-    method = po2.get("method")
-    tolerance = po2.get("tolerance")
-    po2_options = {}
-    if method is not None:
-        po2_options["method"] = _enum(method, {"cover_range", "round"}, f"{po2_path}.method")
-    if tolerance is not None:
-        if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance < 0:
-            raise ValueError(f"{po2_path}.tolerance 应为有限的非负数值，实际为 {tolerance!r}")
-        po2_options["tolerance"] = tolerance
 
-    bias_path = f"{path}.bias_alignment"
-    bias = _object(document.get("bias_alignment", {}), bias_path)
-    diag.keys(bias, {"bitwidth"}, bias_path)
-    bitwidth = bias.get("bitwidth")
-    bias_options = {}
-    if bitwidth is not None:
-        bias_options["bitwidth"] = _width(bitwidth, f"{bias_path}.bitwidth")
-    return calibration_options, po2_options, bias_options
+def effective_config(rules, *, quant_scheme=None, percentile_value=None, enable_po2=None,
+                     po2_method=None, po2_tolerance=None, align_bias_scale=None, bias_bitwidth=None):
+    """Merge explicit API values, validated JSON1 settings and whole-model defaults."""
+    if quant_scheme is not None and not isinstance(quant_scheme, str):
+        from .defs import QuantScheme
+
+        if isinstance(quant_scheme, QuantScheme):
+            quant_scheme = {
+                QuantScheme.min_max: "min_max",
+                QuantScheme.post_training_tf_enhanced: "tf_enhanced",
+                QuantScheme.post_training_percentile: "percentile",
+            }.get(quant_scheme, quant_scheme)
+    overrides = {
+        "calibration": {"method": quant_scheme, "percentile_value": percentile_value},
+        "power_of_2": {"enabled": enable_po2, "method": po2_method, "tolerance": po2_tolerance},
+        "bias_alignment": {"enabled": align_bias_scale, "bitwidth": bias_bitwidth},
+    }
+    for section, options in overrides.items():
+        aliases = _LEGACY_CALIBRATION if section == "calibration" else {}
+        for key, value in options.items():
+            if value is None:
+                value = getattr(rules, section).get(aliases.get(key, key), WORKFLOW_DEFAULTS[section][key])
+            options[key] = _workflow_value(section, key, value, f"API {section}.{key}")
+    return overrides
 
 
 def quantization_option(model, section, field, value, default):
@@ -529,6 +627,7 @@ class NodeRules:
     disabled: bool
     match: str | None
     sources: dict
+    op_group: str | None = None
 
 
 def activation_channel_axis(shape, axis, port):
@@ -571,12 +670,14 @@ class QuantizationRules:
         self.base, self.base_path = read_document(base_file, base_origin)
         self.nodes, self.node_path = read_document(node_file, "JSON2")
         self.diagnostics = diagnostics or Diagnostics()
+        self.op_groups = _parse_op_groups(self.base, self.base_path)
         self.defaults, self.op_types, self.backend = _parse_base(
             self.base, self.base_path, self.diagnostics
         )
         self.calibration, self.power_of_2, self.bias_alignment = _parse_workflow_options(
             self.base, self.base_path, self.diagnostics
         )
+        _reject_local_policy(self.nodes, self.node_path, self.base_path)
         self.diagnostics.keys(
             self.nodes, {"layer_name_config"} | _NATIVE, self.node_path
         )
@@ -587,7 +688,7 @@ class QuantizationRules:
         self.names = {
             n: _object(v, _path(self.node_path + ".layer_name_config", n))
             for n, v in self.names.items()
-            if n not in _COMMENTS
+            if not _is_comment(n, v)
         }
         self._ordinary = {
             name: self._parse_node_settings(name, raw) for name, raw in self.names.items()
@@ -704,6 +805,7 @@ class QuantizationRules:
 
     def _parse_node_settings(self, key, raw):
         path = _path(self.node_path + ".layer_name_config", key)
+        _reject_local_policy(raw, path, self.base_path)
         rule = _values(raw, sorted(_NODE - {"params"}), path, json1=False, vectors=True)
         roles = _roles(raw.get("params", {}), path + ".params", self.diagnostics, node=True)
         if roles:
@@ -715,7 +817,8 @@ class QuantizationRules:
             or rule.get("is_output_quantized")
             or any(v.get("is_quantized") for v in roles.values())
         ):
-            raise ValueError(f"{path}: disable_quantization conflicts with an explicit enable")
+            raise ValueError(f"{path} 请取消 disable_quantization 或删除显式开启项"
+                             "（disable_quantization conflicts with an explicit enable）")
         return rule
 
     def _node_settings(self, key, raw):
@@ -723,16 +826,23 @@ class QuantizationRules:
         return self._ordinary[key]
 
     def resolve(self, name, op_type, input_roles, parameter_roles=(), *, aliases=(),
-                weight_operand=None):
+                weight_operand=None, groups=1, in_channels=None, weight_shape=None):
         """Resolve an ordinary node; input_roles contains 'data' or the protected role name."""
         self._types_seen.add(op_type)
+        group = operator_group(op_type, groups=groups, in_channels=in_channels, weight_shape=weight_shape)
         params = {
             role: dict(self.defaults["params"].get(role, {}))
             for role in parameter_roles
         }
         self._roles_seen.update(params)
         self._type_roles_seen.update((op_type, role) for role in params)
-        layers = [self.defaults["activations"], self.op_types.get(op_type, {})]
+        activations = self.defaults["activations"]
+        group_off = self.op_groups.get(group) is False
+        if group_off:
+            activations = dict(activations, is_input_quantized=False, is_output_quantized=False)
+            for fields in params.values():
+                fields["is_quantized"] = False
+        layers = [activations, self.op_types.get(op_type, {})]
         def applicable(key, raw):
             candidate = self._node_settings(key, raw).copy()
             path = _path(self.node_path + ".layer_name_config", key)
@@ -773,6 +883,10 @@ class QuantizationRules:
         sources = {"input": [{} for _ in input_roles], "output": [{}],
                    "params": {r: {k: _path(self.base_path + ".defaults.params", r) + "." + k for k in cfg}
                               for r,cfg in params.items()}}
+        if group_off:
+            group_source = f"{self.base_path}.op_group.{group}.is_quantized"
+            for fields in sources["params"].values():
+                fields["is_quantized"] = group_source
         for layer, layer_path in zip(layers, origin_paths):
             for side, dests in (("input", inputs), ("output", [output])):
                 for key, dest_key in (
@@ -810,7 +924,10 @@ class QuantizationRules:
                                 )
                             continue
                         dests[idx][dest_key] = v
-                        sources[side][idx][dest_key] = layer_path + "." + key + (f"[{idx}]" if vector else "")
+                        if group_off and layer is activations and dest_key == "is_quantized":
+                            sources[side][idx][dest_key] = group_source
+                        else:
+                            sources[side][idx][dest_key] = layer_path + "." + key + (f"[{idx}]" if vector else "")
             for role, spec in layer.get("params", {}).items():
                 if role in params:
                     params[role].update(spec)
@@ -864,7 +981,7 @@ class QuantizationRules:
             for role, fields in params.items():
                 fields["is_quantized"] = False
                 sources["params"][role]["is_quantized"] = origin
-        return NodeRules(inputs, output, params, disabled, match, sources)
+        return NodeRules(inputs, output, params, disabled, match, sources, group)
 
     def finish(self):
         self.recurrent.finish()

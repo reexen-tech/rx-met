@@ -92,3 +92,5 @@ $HOME/rx-met-user/output/quick_start_kws/gru/<execution-id>/
 ```
 
 示例数据下载、CPU 用法、LSTM 和自定义 ONNX 模型量化见[示例文档](examples/README.md)。
+
+在 [base_config.json](examples/config/base_config.json) 中修改通用规则，只在需要节点例外时使用 [node_override_config.json](examples/config/node_override_config.json)。安装目录中的[量化配置参考](docs/Quant_config.md)提供九种常见算子的填写示例。按模块或节点类型查找配置键时，查看[算子索引](docs/Quant_operators.md)。

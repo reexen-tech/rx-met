@@ -25,6 +25,7 @@ def attach_simulation_metadata(model, sim, bindings, rules):
         "version": 1,
         "bindings": bindings,
         "rules": rules,
+        "effective_config": getattr(sim, "_rx_effective_config", None),
         "param_type": str(sim._param_type),
         "activation_type": str(sim._activation_type),
         "quant_scheme": getattr(sim, "_rx_calibration_scheme", None),

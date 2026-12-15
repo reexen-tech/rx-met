@@ -1,0 +1,110 @@
+"""PyTorch whole-model PTQ. The returned simulator also supports QAT."""
+
+from pathlib import Path
+
+import torch
+
+from aimet_common.rx_config import resolve_config_alias, quantization_config_hint
+from aimet_common.rx_workflow import Workflow, check_exportable
+from aimet_torch import utils_rx
+from aimet_torch.native_recurrent import validate_native_po2_targets
+from aimet_torch.power_of_2_quantization import named_generic_quantizers
+from aimet_torch.rx_export.export_onnx_json import export_onnx_json as _export
+from aimet_torch.v2 import nn, quantsim
+
+
+def QuantizationSimModel(model, dummy_input, *, base_config_file=None, config_file=None, **kwargs):
+    """Create a v2 QuantSim, retaining the input structure for deployment."""
+    base = resolve_config_alias(base_config_file, config_file, "base_config_file", "config_file")
+    sim = quantsim.QuantizationSimModel(model, dummy_input, config_file=base, _rx_whole_model=True, **kwargs)
+    sim._rx_export_input = dummy_input
+    return sim
+
+
+def apply_node_override_config(sim, node_override_config_file, verbose=True):
+    model = sim.model if isinstance(sim, quantsim.QuantizationSimModel) else sim
+    return utils_rx.apply_node_override_config(model, node_override_config_file, verbose=verbose)
+
+
+def export_onnx_json(sim, output_dir, filename_prefix, *, dummy_input_shape=None, opset=18):
+    check_exportable(sim)
+    if dummy_input_shape is None:
+        dummy_input_shape = sim._rx_export_input
+    onnx, encodings = _export(sim, str(output_dir), filename_prefix, dummy_input_shape, opset)
+    return {"onnx": Path(onnx), "encodings": Path(encodings)}
+
+
+def _frozen(q):
+    return not all(q._is_overwrite_allowed.values())
+
+
+def _restore_grid(q, state, values):
+    q.__dict__.clear()
+    q.__dict__.update(state)
+    with torch.no_grad():
+        for param, value in values:
+            param.copy_(value)
+
+
+class _TorchWorkflow(Workflow):
+    def preflight(self):
+        candidates, _ = utils_rx._bias_alignment_candidates(self.model, calibrated=False)
+        for name, _, _, _, q in candidates:
+            if _frozen(q):
+                raise ValueError(f"{name} 的 bias 网格已冻结，请解锁或在{quantization_config_hint(self.model)}"
+                                 "中关闭 defaults.bias_alignment.enabled。")
+
+    def calibrate(self, samples):
+        with torch.no_grad(), nn.compute_encodings(self.model):
+            for sample in samples:
+                self.model(*(sample if isinstance(sample, tuple) else (sample,)))
+
+    def native_modules(self):
+        return (m for _, m, _ in validate_native_po2_targets(self.model))
+
+    def validate(self):
+        validate_native_po2_targets(self.model)
+        for name, q in named_generic_quantizers(self.model):
+            if not q.is_initialized():
+                raise RuntimeError(f"{name} 尚未校准，请检查{quantization_config_hint(self.model)}"
+                                   "的量化开关并提供覆盖该节点的校准输入。")
+            if hasattr(q, "get_scale"):
+                scale = q.get_scale().detach()
+                if not scale.numel() or not (torch.isfinite(scale) & (scale > 0)).all():
+                    raise ValueError(f"{name} 的 scale 必须为有限正数，请检查校准样本。")
+
+    def check_frozen(self):
+        for name, q in named_generic_quantizers(self.model):
+            if _frozen(q):
+                raise ValueError(f"{name} 已冻结，请解锁或在{quantization_config_hint(self.model)}"
+                                 "中关闭 defaults.power_of_2.enabled。")
+
+    def snapshot(self, stack):
+        for q in dict.fromkeys(q for _, q in named_generic_quantizers(self.model)):
+            # Po2 can replace min/max with scale/offset. Preserve original Parameters and aliases.
+            state = q.__dict__.copy()
+            for key in ("_parameters", "_initial_parameters", "_is_overwrite_allowed"):
+                state[key] = state[key].copy()
+            stack.callback(_restore_grid, q, state, [(p, p.detach().clone()) for p in q.parameters()])
+
+    def save_bias(self):
+        candidates, _ = utils_rx._bias_alignment_candidates(self.model)
+        self.sim._rx_before_alignment = [(m, q) for _, m, _, _, q in candidates]
+
+    def restore_bias(self):
+        for m, q in self.sim._rx_before_alignment:
+            current = m.param_quantizers["bias"]
+            if not _frozen(current):
+                m.param_quantizers["bias"] = q.to(m.bias.device)
+
+    def align(self, width):
+        return utils_rx.align_bias_scale(self.model, verbose=False, bias_bitwidth=width)
+
+    def convert(self, method, tolerance):
+        return utils_rx.apply_power_of_2_workflow(self.model, method, tolerance,
+                                                  align_bias_scale=False, verbose=False)
+
+
+def compute_encodings(sim, calibration_data, *, on_stage_end=None, **options):
+    """Calibrate once on tensors or positional tuples and apply the resolved JSON1 policy."""
+    return _TorchWorkflow(sim, sim.model).compute(calibration_data, on_stage_end=on_stage_end, **options)

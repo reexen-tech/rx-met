@@ -20,7 +20,7 @@ runtime。复现项目现成模型时，直接使用[KWS 示例](../examples/REA
 | 浮点检查点 | 本模板约定字典的 `model` 字段是 `build_model()` 对应的浮点 `state_dict` |
 
 校准 loader 使用代表性数据和固定前处理，避免随机训练增强；验证集用于独立评估精度。
-校准与验证 loader 必须非空、可重复遍历。MFCC、归一化等前处理应与实际部署一致，
+校准 loader 只需提供一轮非空数据，验证 loader 需要支持多次评估。前处理应与实际部署一致，
 并明确放在模型内还是模型外；外置前处理的参数需随主权重另行保存。
 随机 Tensor 只适合检查接口和 shape，不能替代正式校准数据。
 
@@ -40,17 +40,11 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-import aimet_torch.v2 as aimet
 from aimet_torch import model_preparer
-from aimet_torch.v2 import quantsim
-from aimet_torch.utils_rx import (
-    align_bias_scale,
-    apply_node_override_config,
-    apply_power_of_2_workflow,
-    freeze_quantizer_parameters,
-    set_train_mode_freeze_bn,
+from aimet_torch.rx_quant import (
+    QuantizationSimModel, apply_node_override_config, compute_encodings, export_onnx_json,
 )
-from aimet_torch.rx_export import export_onnx_json
+from aimet_torch.utils_rx import freeze_quantizer_parameters, set_train_mode_freeze_bn
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
 
 from my_project import build_model, make_loaders
@@ -103,13 +97,13 @@ print("FP32:", evaluate(model))
 
 ```python
 def create_sim(prepared_model):
-    sim = quantsim.QuantizationSimModel(
+    sim = QuantizationSimModel(
         prepared_model,
         dummy_input=dummy_input,
-        config_file=str(base_config),
+        base_config_file=base_config,
     )
     apply_node_override_config(
-        sim.model, node_override_config_file=node_override_config, verbose=True,
+        sim, node_override_config_file=node_override_config,
     )
     return sim
 
@@ -155,48 +149,25 @@ MatMul 不转为 Linear。运行目录的 `config/static_matmul.json` 记录已�
 
 ```python
 sim.model.to(device).eval()
-with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
-    for inputs, _ in calibration_loader:
-        sim.model(inputs.to(device))
-
-# 可选。目标后端需要累加器 bias 编码时执行。
-align_bias_scale(sim.model)
-print("PTQ:", evaluate(sim.model))
+calibration_data = (inputs.to(device) for inputs, _ in calibration_loader)
+report = compute_encodings(sim, calibration_data)
+print(report["effective_config"], report["stages"])
+print(evaluate(sim.model))
 ```
 
-同一次前向校准普通层和原生 QuantGRU/QuantLSTM 的量化点，包括已启用的 bias。
-目标后端需要累加器编码时，校准后用 `align_bias_scale()` 将普通 Conv/Linear 的 bias 按
-`Sb = Sx * Sw` 对齐，再评估 PTQ。对齐位宽在 JSON1 的 `bias_alignment.bitwidth` 中设置。
-只被某些输入触发的分支也需要校准覆盖；启用但未校准的量化点可能在导出时被拒绝。
-修改位宽、对称性、前处理或图结构后，应重新校准并评估；原生算子的配置重置限制见
-[循环算子接入](QuantLSTM_integration.md#使用与配置)。
+输入可以是张量或按位置排列的张量元组。数据只遍历一次，需覆盖所有启用的量化点，包括普通层 bias 和原生循环层。
+需要比较转换前后精度时，在上面的调用中传入 `on_stage_end=lambda stage, s: print(stage, evaluate(s.model))`。回调使用独立验证集，只读评估 `ptq` 和启用时的 `po2` 状态。
 
-## 4. 按部署要求执行 Power-of-2
+## 4. 检查部署策略
 
-Po2 是可选阶段；目标要求 Po2 scale 时，在校准后、参数冻结前转换，并重新评估。
-以下用 `do_po2` 控制校准后的整模型转换；不要求这一步时设为 `False`。
+在 JSON1 设置 `defaults.power_of_2.enabled` 和 `defaults.bias_alignment.enabled`。
+两个开关都开启时，工具先转换 scale，再按最终的 `Sb = Sx * Sw` 对齐普通层 bias。
+仅关闭对齐时，独立 bias 仍参与校准和可选的 Po2 转换。原生 GRU/LSTM 使用各自的 bias 编码和重缩放规则。
+报告的 `po2` 和 `bias_align` 包含实际执行的转换结果，跳过时为 `None`。
+转换失败会恢复到本次校准完成时的网格。校准中断后需要重新完整校准。
+局部校准仍使用 `aimet_torch.v2.nn.compute_encodings(sim.model)`，由调用方选择手动转换时机。
+详见[配置优先级和迁移](Quant_config.md#校准与转换设置)。
 
-```python
-do_po2 = True
-if do_po2:
-    po2_report = apply_power_of_2_workflow(
-        sim.model,
-        align_bias_scale=False,
-        verbose=True,
-    )
-    # 可选。此前选用累加器对齐时，在 Po2 转换后重算 bias。
-    align_bias_scale(sim.model)
-    print("Po2:", evaluate(sim.model))
-```
-
-选用了累加器 bias 时，在 Po2 改变输入和权重 scale 后重新对齐，再评估。
-设 `do_po2 = False` 时，沿用第 3 节的 affine PTQ 网格，随后按需执行 QAT、导出和恢复。
-参数范围与检查规则见[校准和 Power-of-2](Quant_config.md#校准和-power-of-2)。
-原生 GRU/LSTM 使用自己的 bias 编码与重缩放规则，普通层的对齐不改变循环层内部 bias。
-`method` 和 `tolerance` 统一控制普通层与原生 GRU/LSTM；例如 `tolerance=0.0`
-关闭 `cover_range` 的容差分支。比较不同策略时，每次从同一份 Po2 前的校准状态开始，
-不要在已经转换的整模型上反复切换参数。
-应分别记录 PTQ 和实际执行的 Po2 阶段精度，再决定是否需要 QAT。
 
 ## 5. 可选：CUDA QAT
 
@@ -244,13 +215,8 @@ with torch.no_grad():
 
 master_model = sim.get_original_model(sim.model, qdq_weights=False).cpu().eval()
 sim.model.cpu().eval()
-onnx_path, encodings_path = export_onnx_json(
-    sim,
-    export_dir=str(output_root),
-    filename_prefix="model",
-    dummy_input_shape=dummy_input.detach().cpu(),
-    opset=18,
-)
+artifacts = export_onnx_json(sim, output_dir=output_root, filename_prefix="model")
+onnx_path, encodings_path = artifacts["onnx"], artifacts["encodings"]
 weights_path = Path(onnx_path).parent / "model.weights.pth"
 torch.save({"model": master_model.state_dict()}, weights_path)
 print("ONNX:", onnx_path)

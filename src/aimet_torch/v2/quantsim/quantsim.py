@@ -269,10 +269,18 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         in_place: bool = False,
         config_file: Optional[Union[str, os.PathLike[str]]] = None,
         default_data_type: QuantizationDataType = QuantizationDataType.int,
+        *,
+        _rx_whole_model=False,
+        percentile_value=None,
     ):
-        from aimet_common.rx_config import QuantizationRules, resolve_json1_path
+        from aimet_common.rx_config import QuantizationRules, effective_config, resolve_json1_path
 
         rx_rules = QuantizationRules(resolve_json1_path(config_file))
+        if _rx_whole_model:
+            self._rx_calibration = dict(quant_scheme=quant_scheme, percentile_value=percentile_value)
+            calibration = effective_config(rx_rules, **self._rx_calibration)["calibration"]
+            quant_scheme = calibration["method"]
+            percentile_value = calibration["percentile_value"]
         if quant_scheme is None:
             quant_scheme = rx_rules.calibration.get("scheme")
         if not quant_scheme:
@@ -527,8 +535,10 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         self.model._rx_percentile_value = self._percentile_value
         self.model._rx_port_roles, self.model._rx_port_shapes = ports
         apply_rules(self.model, rx_rules)
-        if quant_scheme == QuantScheme.post_training_percentile and "percentile_value" in rx_rules.calibration:
-            self.set_percentile_value(rx_rules.calibration["percentile_value"])
+        if percentile_value is None:
+            percentile_value = rx_rules.calibration.get("percentile_value")
+        if quant_scheme == QuantScheme.post_training_percentile and percentile_value is not None:
+            self.set_percentile_value(percentile_value)
 
     # pylint: disable=arguments-differ
     @overload

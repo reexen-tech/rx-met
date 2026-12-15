@@ -318,16 +318,16 @@ ONNX 和 KWS 示例默认使用同一份基础配置和节点例外配置。
 
 调用库函数 `create_onnx_ptq_sim()` 或 `run_onnx_ptq()` 时，省略 `base_config_file` 或传
 `None` 都使用 RX 内置基础规则，指定文件路径时读取对应 JSON1。逐步编写 PTQ 时，创建
-QuantSim 后按需调用 `apply_node_override_config(sim, ...)`，再用 `sim.compute_encodings(feeds)` 校准。
+QuantSim 后按需调用 `apply_node_override_config(sim, ...)`，再用 `aimet_onnx.rx_quant.compute_encodings(sim, feeds)` 校准并自动转换。
 两个库入口也可通过 `node_override_config_file` 接收节点例外。 [配置参考](Quant_config.md)
 
 示例的默认规则：
 
-- 示例的 `calibration.scheme` 为 `percentile`，`calibration.percentile_value` 为 99.99。Torch 和 ONNX 共用 `aimet_common.percentile` 的 2048 桶动态直方图、样本计数和百分位取点。后续批次超出范围时扩容并合并历史统计，百分位设为 100 时保留完整观测范围。
-- 激活和权重使用对称量化。启用的 bias 参与校准。示例在校准后调用 `align_onnx_bias_scale()`，用 `Sb = Sx * Sw` 演示 INT32 累加器编码。目标后端使用独立 bias 网格时，可省略源码中标记为可选的对齐和重算调用。
+- `defaults.calibration.method` 设为 `percentile` 时读取 `defaults.calibration.percentile_value`，缺省值为 99.99。Torch 和 ONNX 共用 `aimet_common.percentile` 的 2048 桶动态直方图、样本计数和百分位取点。后续批次超出范围时扩容并合并历史统计，百分位设为 100 时保留完整观测范围。
+- 激活和权重使用对称量化。启用的 bias 参与校准。独立 bias 网格可通过 `defaults.bias_alignment.enabled=false` 保留。
 - 默认整数类型固定为 INT；可通过 JSON2 `*_signed=false` 选择 UINT。整数符号与 `*_symmetric` 独立，UINT 对称模式将负值截为零，不自动退回 INT。
-- 示例通过 JSON1 的 `power_of_2.method` 和 `power_of_2.tolerance` 使用 `cover_range` 和 2% 容差。累加器对齐位宽取自 `bias_alignment.bitwidth`。
-- 示例独立调用 Po2 和 bias 对齐。启用对齐时，用转换后的输入和权重 scale 重算 bias，再评估。Po2 接口也支持 `align_bias_scale=True` 的合并调用。
+- `defaults.power_of_2.enabled` 控制整网转换，默认使用 `cover_range` 和 2% 容差。启用对齐时，工具用最终输入与权重 scale 的乘积计算 bias，位宽取自 `defaults.bias_alignment.bitwidth`。
+- `load_onnx_ptq_artifacts` 优先使用显式恢复参数，再读取保存的生效配置。仅缺少规则快照的旧制品使用外部 JSON1。重载直接恢复网格。
 - 权重默认 per-channel；Gemm 保持 per-channel；无 Conv+Relu supergroup
 
 JSON2 的激活位宽和启停独立控制。例如 JSON1 关闭了某普通算子的独立输出量化点，

@@ -1,7 +1,6 @@
 """The ONNX example accepts explicit models and discovers successful KWS exports."""
 
 from pathlib import Path
-import ast
 import json
 import os
 import runpy
@@ -70,7 +69,7 @@ class OnnxExampleCliTest(unittest.TestCase):
         self.assertEqual((attrs['alpha'], attrs['beta']), (1., 1.))
         self.assertEqual(onnx.load(model_path).SerializeToString(), model.SerializeToString())
 
-    def test_removing_entire_po2_stage_preserves_affine_bias_export_and_reload(self):
+    def test_disabling_po2_preserves_affine_bias_export_and_reload(self):
         fixture = fixtures.OnnxFixture(self)
         root = fixture.path
         model_path = root / "linear.onnx"
@@ -81,20 +80,11 @@ class OnnxExampleCliTest(unittest.TestCase):
             np.save(calibration / f"{index}.npy", fixture.feed["x"] + offset)
         mixed = root / "mixed.json"
         mixed.write_text("{}")
-        source = Path(example.__file__).read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        stage, = [node for node in ast.walk(tree) if isinstance(node, ast.With)
-                  and isinstance(node.items[0].context_expr, ast.Call)
-                  and node.items[0].context_expr.args
-                  and isinstance(node.items[0].context_expr.args[0], ast.Constant)
-                  and str(node.items[0].context_expr.args[0].value).startswith("步骤 5:")]
-        lines = source.splitlines(keepends=True)
-        del lines[stage.lineno - 1:stage.end_lineno]
-        source = "".join(lines)
-        command = (f"exec(compile({source!r}, {example.__file__!r}, 'exec'), "
-                   f"{{'__name__': '__main__', '__file__': {example.__file__!r}}})")
+        config = json.loads(fixture.config.read_text())
+        config.setdefault("defaults", {})["power_of_2"] = {"enabled": False}
+        fixture.config.write_text(json.dumps(config))
         result = subprocess.run([
-            sys.executable, "-c", command, "--device", "cpu", "--model", str(model_path),
+            sys.executable, example.__file__, "--device", "cpu", "--model", str(model_path),
             "--calib-dir", str(calibration), "--output-dir", str(root / "output"),
             "--prefix", "affine", "--config-file", str(fixture.config), "--quant-config", str(mixed),
         ], capture_output=True, text=True)

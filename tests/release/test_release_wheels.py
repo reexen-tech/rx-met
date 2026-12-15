@@ -89,6 +89,13 @@ class ReleaseWheelsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'wheel'):
             self.inspect()
 
+    def test_rejects_additional_public_profiles(self):
+        wheel, = self.directory.glob('rx_met-*.whl')
+        with zipfile.ZipFile(wheel, 'a') as archive:
+            archive.writestr('aimet_onnx/rx_ptq/config/extra.json', b'{}')
+        with self.assertRaisesRegex(RuntimeError, 'extra.json'):
+            self.inspect()
+
     def test_rejects_missing_project_wheel(self):
         self.write_wheel('rx-met').unlink()
         with self.assertRaisesRegex(RuntimeError, 'wheel'):

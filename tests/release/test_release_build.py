@@ -35,6 +35,7 @@ class ReleaseBuildTest(unittest.TestCase):
         (self.wheel_dir / 'example.whl').write_bytes(b'wheel fixture')
         for relative in (
             'examples/README.md', 'packaging/release-bundle/README.md.in',
+            *(f'docs/{name}' for name in artifacts.BUNDLE_DOCS),
             'scripts/release/verify_install.py', 'scripts/release/verify_runtime_archive.py',
         ):
             path = self.root / relative
@@ -96,6 +97,10 @@ class ReleaseBuildTest(unittest.TestCase):
         with tarfile.open(self.output / (self.name + '.tar.gz')) as archive:
             readme = archive.extractfile(self.name + '/README.md').read().decode()
             installer = archive.extractfile(self.name + '/install.sh').read().decode()
+            checksums = archive.extractfile(self.name + '/SHA256SUMS').read().decode()
+            for guide in ('Quant_config.md', 'Quant_operators.md', 'TE_VE_quantization_plan.md'):
+                self.assertEqual(archive.extractfile(f'{self.name}/docs/{guide}').read(), b'fixture\n')
+                self.assertIn('docs/' + guide, checksums)
         self.assertIn('rx-quant-env-202610/' + filename, readme)
         self.assertIn('rx-quant-env-runtime:202610-cu118', readme)
         self.assertIn('RUNTIME_ARCHIVE=' + filename, installer)

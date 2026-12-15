@@ -141,7 +141,7 @@ def export_onnx_json(
             for index, quantizer in enumerate(getattr(module, f"{side}_quantizers", ())):
                 if getattr(quantizer, "shape", ()):
                     raise ValueError(
-                        f"{name}.{side}[{index}] 使用逐通道激活量化。编译器导出需要逐张量激活网格。"
+                        f"{name}.{side}[{index}] 使用逐通道激活量化。编译器导出需要逐张量激活网格（compiler 不支持 per-channel activation）。"
                         f"请在{quantization_config_hint(sim.model)}中将对应算子的 "
                         f"{side}_per_channel_quantization 设为 false，并重新校准。"
                     )
@@ -250,4 +250,6 @@ def export_onnx_json(
             source.replace(destination)
         os.replace(onnx_path, final_onnx)
         os.replace(enc_out_path, final_encodings)
+        from aimet_common.rx_report import log_quantization_report
+        log_quantization_report(sim, "export")
         return final_onnx, final_encodings

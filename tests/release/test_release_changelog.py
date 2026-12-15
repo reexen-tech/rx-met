@@ -89,7 +89,8 @@ class ReleaseChangelogTest(unittest.TestCase):
 
     def test_delivery_identity_tracks_current_notes_only(self):
         for name in ['packaging/release-bundle/install.sh.in', 'packaging/release-bundle/README.md.in',
-                     'scripts/release/verify_install.py', 'scripts/release/verify_runtime_archive.py', 'examples/README.md']:
+                     'scripts/release/verify_install.py', 'scripts/release/verify_runtime_archive.py', 'examples/README.md',
+                     *(f'docs/{guide}' for guide in artifacts.BUNDLE_DOCS)]:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
@@ -98,6 +99,9 @@ class ReleaseChangelogTest(unittest.TestCase):
         self.assertEqual(before, artifacts.delivery_digest(artifacts.release_changelog('1.1.0')))
         self.changelog.write_text(DOCUMENT.replace('本版新增功能。', '本版新增功能与修复。'), encoding='utf-8')
         self.assertNotEqual(before, artifacts.delivery_digest(artifacts.release_changelog('1.1.0')))
+        updated = artifacts.delivery_digest(artifacts.release_changelog('1.1.0'))
+        (self.root / 'docs/Quant_config.md').write_text('updated rules')
+        self.assertNotEqual(updated, artifacts.delivery_digest(artifacts.release_changelog('1.1.0')))
 
 
 if __name__ == '__main__':

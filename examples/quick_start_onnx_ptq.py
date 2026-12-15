@@ -1,10 +1,9 @@
 """对已有静态 ONNX 模型做训练后量化（PTQ），导出配套的 ONNX 和编译器 JSON。
 
-将 PTQ 接入自己的项目时，可参照下方示例从 aimet_onnx.rx_ptq 导入各阶段接口。
+将 PTQ 接入自己的项目时，可参照下方示例从 aimet_onnx.rx_quant 导入各阶段接口。
 用模型自己的前处理准备校准样本。每份 feed 是按 ONNX 输入名组织的 NumPy 数组字典，
 包含一次前向所需的全部输入。用首份 feed 创建 QuantSim，按需应用节点级量化覆盖，再将
-校准 feeds 交给 sim.compute_encodings，为启用的量化器生成编码并比较浮点和量化输出。
-示例展示了按目标后端选用的累加器 bias 对齐和 Power-of-2 转换。
+校准 feeds 交给 compute_encodings。JSON1 控制整模型校准后的 Po2 转换和普通层 bias 对齐。
 export_onnx_json 导出产物，load_onnx_ptq_artifacts 加载后可继续推理和评估任务精度。
 已有 ONNX 和校准目录的项目也可直接调用 aimet_onnx.rx_ptq.run_onnx_ptq。
 
@@ -43,14 +42,14 @@ _SRC = _ROOT / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aimet_onnx.rx_ptq import (
-    align_onnx_bias_scale,
+from aimet_onnx.rx_quant import (
+    QuantizationSimModel,
     apply_node_override_config,
-    apply_power_of_2_workflow,
-    create_onnx_ptq_sim,
-    evaluate_onnx_dataset,
+    compute_encodings,
     export_onnx_json,
-    force_model_io_quantizers,
+)
+from aimet_onnx.rx_ptq import (
+    evaluate_onnx_dataset,
     load_onnx_ptq_artifacts,
     load_onnx_ptq_inputs,
     load_onnx_validation_inputs,
@@ -355,7 +354,7 @@ def _run_onnx_ptq(run, args) -> None:
     with stage("步骤 3: 创建 sim", timings):
         args.output_dir.mkdir(parents=True, exist_ok=True)
         # 首份样本提供建图输入，JSON1 定义仿真量化器的基础设置。
-        sim = create_onnx_ptq_sim(
+        sim = QuantizationSimModel(
             original_model,
             feeds[0],
             base_config_file=args.base_config,
@@ -366,77 +365,45 @@ def _run_onnx_ptq(run, args) -> None:
 
     # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时可省略此步骤。
     with stage("节点级量化覆盖（可选）", timings):
-        apply_node_override_config(sim, args.node_overrides, verbose=True)
-    force_model_io_quantizers(sim, original_model)
-    print(f"quantizer 数量: {len(sim.qc_quantize_op_dict)}")
+        apply_node_override_config(sim, node_override_config_file=args.node_overrides)
 
-    # ------------------------------------------------------------------
-    # 步骤 4: 校准 (PTQ)
-    # ------------------------------------------------------------------
-    with stage("步骤 4: 校准 (PTQ)", timings):
-        # 为已启用的输入、输出和参数量化器采集统计并生成编码。
-        sim.compute_encodings(feeds)
-    bias_reports = {}
-    # 目标后端需要累加器 bias 网格时执行。使用独立 bias 网格时，省略此步骤和 Po2 后的重算。
-    with stage("累加器 bias 对齐（可选）", timings):
-        bias_reports["ptq"] = align_onnx_bias_scale(sim)
-    _, ptq_evaluation = evaluate_onnx_dataset(
-        sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
-    )
-    ptq_report = ptq_evaluation["comparison"]
-    print_compare_report("PTQ vs FP32", ptq_report)
-    print_accuracy_report("PTQ 验证", ptq_evaluation)
+    # 可选回调用独立样本比较各阶段。只关心最终模型时可省略 on_stage_end。
+    evaluations = {"fp32": fp32_evaluation}
 
-    po2_report = None
+    def evaluate_stage(name, current):
+        _, result = evaluate_onnx_dataset(
+            current, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
+        )
+        evaluations[name] = result
+        print_compare_report(f"{name} vs FP32", result["comparison"])
+        print_accuracy_report(f"{name} 验证", result)
+
+    with stage("步骤 4: 整模型校准和自动转换", timings):
+        # 每个 feed 是一次推理的输入字典。JSON1 决定 Po2 和 bias 对齐是否执行。
+        report = compute_encodings(sim, feeds, on_stage_end=evaluate_stage)
+    policy = report["effective_config"]
+    ptq_report = evaluations["ptq"]["comparison"]
     po2_metadata = {}
-    evaluations = {"fp32": fp32_evaluation, "ptq": ptq_evaluation}
-
-    # ------------------------------------------------------------------
-    # 步骤 5: Power-of-2 量化（可选）
-    #   仅在后端要求时采用该转换。跳过整块将保留步骤 4 的 PTQ 编码。
-    # ------------------------------------------------------------------
-    with stage("步骤 5: Power-of-2 量化（可选）", timings):
-        print("按目标后端要求选用 Power-of-2；本示例执行转换演示。")
-        po2_report = apply_power_of_2_workflow(
-            sim,
-            align_bias_scale=False,
-            verbose=True,
-        )
-        # 可选。选用了累加器对齐时，用转换后的输入和权重 scale 重算 bias。
-        bias_reports["po2"] = align_onnx_bias_scale(sim)
-        _, po2_evaluation = evaluate_onnx_dataset(
-            sim, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
-        )
-        po2_eval = po2_evaluation["comparison"]
-        print_compare_report("Po2 vs FP32", po2_eval)
-        print_accuracy_report("Po2 验证", po2_evaluation)
-        evaluations["po2"] = po2_evaluation
+    po2_report = report["po2"]
+    if po2_report is not None:
         po2_metadata = {
             "po2_method": po2_report["method"],
             "po2_tolerance": po2_report["tolerance"],
-            "po2_vs_fp32": po2_eval,
-            "po2_bias_align": bias_reports.get("po2"),
+            "po2_vs_fp32": evaluations["po2"]["comparison"],
+            "po2_bias_align": report["bias_align"],
             "po2_changes": po2_report["po2_changes"],
             "all_power_of_2": po2_report["all_power_of_2"],
         }
 
-    # ------------------------------------------------------------------
-    # 步骤 6: 保存量化产物
-    #   导出供编译器使用的 ONNX，量化参数由配套的编码 JSON 提供。
-    # ------------------------------------------------------------------
-    with stage("步骤 6: 保存量化产物", timings):
-        artifacts = export_onnx_json(
-            sim, original_model, run.exports, prefix
-        )
+    # 导出静态 ONNX 和配套编码，后续直接恢复网格。
+    with stage("步骤 5: 保存量化产物", timings):
+        artifacts = export_onnx_json(sim, output_dir=run.exports, filename_prefix=prefix)
         print("最终产物请配套使用 .onnx 模型和 .json 量化参数：")
         print(f"ONNX 模型 (.onnx): {artifacts['onnx']}")
         print(f"量化参数 (.json):  {artifacts['encodings']}")
 
-    # ------------------------------------------------------------------
-    # 步骤 7: 重新加载并评估
-    #   从导出产物重建会话并恢复编码，再用同一批评估样本验证产物可以推理。
-    # ------------------------------------------------------------------
-    with stage("步骤 7: 重新加载并评估", timings):
+    # 从制品恢复会话，用相同的验证样本评估。
+    with stage("步骤 6: 重新加载并评估", timings):
         restored = load_onnx_ptq_artifacts(artifacts, evaluation_feeds[0], providers=providers)
         _, reload_evaluation = evaluate_onnx_dataset(
             restored, evaluation_feeds, labels=validation_labels, providers=providers)
@@ -467,10 +434,11 @@ def _run_onnx_ptq(run, args) -> None:
             "evaluation": evaluations,
             "quant_scheme": sim._rx_calibration_scheme,
             "percentile_value": getattr(sim, "_percentile_value", None),
-            "align_bias_scale": bool(bias_reports),
-            "bias_bitwidth": sim._rx_quantization_rules.bias_alignment.get("bitwidth", 32),
+            "effective_config": policy,
+            "align_bias_scale": policy["bias_alignment"]["enabled"],
+            "bias_bitwidth": policy["bias_alignment"]["bitwidth"],
             "ptq_vs_fp32": ptq_report,
-            "bias_align": bias_reports.get("ptq"),
+            "bias_align": report.get("ptq_bias_align", report["bias_align"]),
             **po2_metadata,
             "onnx": str(artifacts["onnx"]),
             "compiler_encodings": str(artifacts["encodings"]),

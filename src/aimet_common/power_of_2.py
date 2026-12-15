@@ -188,7 +188,7 @@ def validate_bias_bitwidth(bitwidth: int) -> Tuple[int, int]:
     return -(2 ** (bitwidth - 1)), 2 ** (bitwidth - 1) - 1
 
 
-def bias_alignment_issues(quantizers, is_integer):
+def bias_alignment_issues(quantizers, is_integer, *, calibrated=True):
     issues = []
     roles = {"input": "输入", "weight": "权重", "bias": "bias"}
     for role, quantizer in quantizers:
@@ -197,7 +197,7 @@ def bias_alignment_issues(quantizers, is_integer):
             issues.append(f"{label}量化已关闭或缺少可用量化器")
         elif not is_integer(quantizer):
             issues.append(f"{label}量化器没有整数 scale")
-        elif not quantizer.is_initialized():
+        elif calibrated and not quantizer.is_initialized():
             issues.append(f"{label}量化器已启用，尚未校准")
     return issues
 
@@ -212,7 +212,7 @@ def raise_bias_alignment_errors(errors, model):
         "\n保留浮点 bias 时，将 op_type.<算子类型>.params.bias.is_quantized 设为 false，"
         "例如 Conv 对应 op_type.Conv.params.bias.is_quantized。"
         "\n需要对齐时，检查对应算子的 is_input_quantized 和 params.weight.is_quantized，"
-        "并校准已启用的量化器。"
+        "设为 true，并校准已启用的量化器。若保留独立 bias 网格，将 defaults.bias_alignment.enabled 设为 false。"
     )
     rules = getattr(model, "_rx_quantization_rules", None)
     if rules is not None and rules.names:

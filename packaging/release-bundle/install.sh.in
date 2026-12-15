@@ -243,14 +243,15 @@ for name, version in manifest['compatibility']['packages'].items():
 subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-index', '--no-deps',
                 '--no-compile', '--no-cache-dir', '--target', '/install/python',
                 *[str(bundle / 'wheels' / item['filename']) for item in manifest['wheels']]], check=True)
-shutil.copytree(bundle / 'examples', '/install/examples')
+for directory in ('examples', 'docs'):
+    shutil.copytree(bundle / directory, Path('/install') / directory)
 for name in ('manifest.json', 'README.md', 'CHANGELOG.md'):
     shutil.copy2(bundle / name, Path('/install') / name)
 PY
     verify_installation "$STAGING"
     (
         cd "$STAGING"
-        find python examples -type f -print0 | sort -z | xargs -0 sha256sum > INSTALL_SHA256SUMS
+        find python examples docs -type f -print0 | sort -z | xargs -0 sha256sum > INSTALL_SHA256SUMS
         sha256sum manifest.json README.md CHANGELOG.md >> INSTALL_SHA256SUMS
     )
     if [[ -e "$DESTINATION" ]]; then

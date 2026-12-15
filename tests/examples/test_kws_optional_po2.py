@@ -1,12 +1,9 @@
-"""Run the KWS entry point after deleting its optional Po2 stage from the AST."""
-import ast
+"""Exercise both KWS entry points with actual JSON1 workflow switches."""
 import contextlib
 import io
 import json
 from pathlib import Path
-import sys
 import tempfile
-import types
 import unittest
 from unittest.mock import patch
 
@@ -21,50 +18,6 @@ from aimet_torch.native_recurrent import named_native_recurrent
 from aimet_torch.v2.nn import QuantizationMixin
 from examples import quick_start_kws as kws
 
-
-def load_example(test, function_name, *, skip_po2, align_bias):
-    """Compile the example with the selected optional source steps removed."""
-    tree = ast.parse(Path(kws.__file__).read_text())
-    removed = []
-
-    class RemoveStage(ast.NodeTransformer):
-        def visit_FunctionDef(self, node):
-            if node.name != function_name:
-                return node
-            return self.generic_visit(node)
-
-        def visit_With(self, node):
-            for item in node.items:
-                call = item.context_expr
-                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-                        and call.func.id == 'stage' and call.args
-                        and isinstance(call.args[0], ast.Constant)):
-                    label = str(call.args[0].value)
-                    if skip_po2 and 'Power-of-2' in label:
-                        removed.append(node)
-                        return None
-                    if not align_bias and '累加器 bias 对齐' in label:
-                        return None
-            return self.generic_visit(node)
-
-        def visit_Expr(self, node):
-            call = node.value
-            if (not align_bias and isinstance(call, ast.Call)
-                    and isinstance(call.func, ast.Name) and call.func.id == 'align_bias_scale'):
-                return None
-            return node
-
-    tree = RemoveStage().visit(tree)
-    if skip_po2:
-        test.assertEqual(len(removed), 1, f'{function_name} must have one removable Po2 stage')
-    name = 'examples._kws_without_po2'
-    module = types.ModuleType(name)
-    module.__file__ = kws.__file__
-    module.__package__ = 'examples'
-    sys.modules[name] = module
-    test.addCleanup(sys.modules.pop, name, None)
-    exec(compile(ast.fix_missing_locations(tree), kws.__file__, 'exec'), module.__dict__)
-    return module
 
 
 class KwsOptionalPo2Test(unittest.TestCase):
@@ -104,8 +57,7 @@ class KwsOptionalPo2Test(unittest.TestCase):
     def check_workflow(self, *, ptq_only, skip_po2=True, align_bias=True):
         if not ptq_only and self.device.type != 'cuda':
             self.skipTest('Floating-point training and QAT require the CUDA recurrent wheel')
-        example = load_example(self, '_run_kws_ptq' if ptq_only else '_run_kws',
-                               skip_po2=skip_po2, align_bias=align_bias)
+        example = kws
         original_export = example.export_onnx_json
         original_evaluate = example.evaluate
         original_load = example.load_quantizer_encodings
@@ -161,11 +113,16 @@ class KwsOptionalPo2Test(unittest.TestCase):
                 self.assertEqual(bool(np.any(np.abs(logarithms - np.rint(logarithms)) > 1e-4)),
                                  skip_po2, name)
             result = original_export(sim, *args, **kwargs)
-            exported.append(result)
+            exported.append((result['onnx'], result['encodings']))
             return result
 
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
+            config = json.loads(kws.BASE_CONFIG_FILE.read_text())
+            config["defaults"]["power_of_2"]["enabled"] = not skip_po2
+            config["defaults"]["bias_alignment"]["enabled"] = align_bias
+            base = directory / "base.json"
+            base.write_text(json.dumps(config))
             calib, validation = directory / 'feeds/calib', directory / 'feeds/val'
             for folder in (calib, validation):
                 folder.mkdir(parents=True)
@@ -184,7 +141,7 @@ class KwsOptionalPo2Test(unittest.TestCase):
                      patch.object(example, 'load_quantizer_encodings', side_effect=load), \
                      patch.object(example, 'export_onnx_json', side_effect=export):
                     arguments = ['--rnn_type', rnn_type, '--device', str(self.device),
-                                 '--output-dir', str(directory / 'runs')]
+                                 '--output-dir', str(directory / 'runs'), '--base-config', str(base)]
                     if ptq_only:
                         checkpoint = directory / f'{rnn_type}.pth'
                         example.save_checkpoint(new_model(rnn_type), checkpoint, rnn_type)
@@ -214,7 +171,9 @@ class KwsOptionalPo2Test(unittest.TestCase):
                         self.assertTrue((root / 'checkpoints/att_mh_rnn_kws_qat.pth').is_file())
 
     def test_ptq_only_without_optional_po2_exports_and_restores(self):
-        self.check_workflow(ptq_only=True)
+        for align_bias in (False, True):
+            with self.subTest(align_bias=align_bias):
+                self.check_workflow(ptq_only=True, align_bias=align_bias)
 
     def test_qat_without_optional_po2_exports_and_restores(self):
         self.check_workflow(ptq_only=False)

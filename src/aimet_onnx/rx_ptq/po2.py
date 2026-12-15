@@ -177,7 +177,7 @@ def _scalar_scale(encodings: Sequence[Any], name: str, sim: Any) -> float:
     return scales[0]
 
 
-def _bias_alignment_candidates(sim, temporarily_disabled):
+def _bias_alignment_candidates(sim, temporarily_disabled, *, calibrated=True):
     report: Dict[str, Any] = {
         "total": 0,
         "modified": 0,
@@ -212,6 +212,7 @@ def _bias_alignment_candidates(sim, temporarily_disabled):
         issues = bias_alignment_issues(
             (("input", input_q), ("weight", weight_quantizer)),
             lambda q: q.data_type == QuantizationDataType.int,
+            calibrated=calibrated,
         )
         if issues:
             errors.append(f"{op.name or op.type} ({bias.name}): {', '.join(issues)}")
@@ -348,9 +349,11 @@ def align_sim_encodings_to_po2(
     expected = {name for name, quantizer in sim.qc_quantize_op_dict.items() if quantizer.enabled}
     expected.update(temporarily_disabled)
     changes: List[Dict[str, Any]] = []
+    seen = set()
     for name, quantizer in sim.qc_quantize_op_dict.items():
-        if not quantizer.enabled or name in bias_names:
+        if not quantizer.enabled or name in bias_names or id(quantizer) in seen:
             continue
+        seen.add(id(quantizer))
         if quantizer.data_type != QuantizationDataType.int:
             continue
         encodings = quantizer.get_encodings()

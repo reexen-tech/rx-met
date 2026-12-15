@@ -22,8 +22,7 @@ QuantGRU 和 QuantLSTM 自行完成内部量化，AIMET 管理模型其余部分
 AIMET 对普通 GRU/LSTM 的默认包装在整个循环算子调用前后，对输入、初始状态、参数、
 输出和最终状态执行量化与反量化（QDQ）。QuantGRU / QuantLSTM 进一步在循环计算中
 校准和量化每个时间步的门控、中间结果及状态更新，并导出相应的 `internal_ops` 编码。
-这些内部量化点默认采用算子自身配置，可通过 `GRU_config` / `LSTM_config` 覆盖，
-用于模拟循环过程中的量化误差。
+内部量化点继承可用的全局属性和类型规则，按需用 `GRU_config.operator_config` 或 `LSTM_config.operator_config` 覆盖。LSTM 的 `cell_state` 继承全局输出位宽、符号和对称性，独立统计自己的 scale 与零点。
 RX-MET 编译器导出校验要求已量化的标准 GRU/LSTM 节点具有原生打包编码，只有普通
 输入、输出和参数编码时会报错。因此，这条部署路径需要使用对应的原生循环算子。
 
@@ -96,11 +95,9 @@ model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn)
    `layer_name_config`。 [量化配置](Quant_config.md) · [示例配置](../examples/config/README.md)
 4. 使用同一次 `compute_encodings` 前向校准整模型。量化方案和 Percentile 值传入
    原生收集器，已锁定参数跳过收集，异常时恢复校准标志。新建原生循环层默认使用
-   affine 网格。目标后端需要普通层的累加器 bias 网格时，调用
-   `align_bias_scale(sim.model)`，再评估 PTQ。对齐位宽取自 JSON1 的 `bias_alignment.bitwidth`。
+   affine 网格。整模型入口按 `defaults.bias_alignment.enabled` 对齐普通层 bias。
    原生循环层内部 bias 使用自身网格和累加域重缩放。
-5. 如需统一转换到 Po2，调用 `apply_power_of_2_workflow(..., align_bias_scale=False)`，
-   已选用累加器 bias 的流程在转换后重新对齐。Po2 转换与评估在冻结参数和 QAT 前完成。
+5. `defaults.power_of_2.enabled` 控制整网 Po2。关闭时原生层沿用自身 `quantization_config.power_of_2.enabled` 决定的校准结果。
    该入口分别处理普通量化器与原生循环层；模型只有循环层时仍执行并验证原生 Po2。
    `method`、`tolerance` 对两类目标统一生效，并覆盖循环层的初始 Po2 策略。
    默认 `"cover_range"`、`0.02` 保持不变；可设 `tolerance=0.0` 关闭容差分支。

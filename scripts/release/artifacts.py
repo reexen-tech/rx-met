@@ -25,6 +25,13 @@ from internal import prepare_packaging
 from release import delivery, environment_archives
 
 
+BUNDLE_DOCS = (
+    'Quant_config.md', 'Quant_operators.md', 'TE_VE_quantization_plan.md',
+    'PyTorch_quantization.md', 'ONNX_PTQ_COMPILER.md', 'Export_and_reload.md',
+    'QuantLSTM_integration.md', 'Runtime_outputs.md', 'User_guide.md',
+)
+
+
 def run(*args, **kwargs):
     print('+', shlex.join(map(str, args)), flush=True)
     return subprocess.run(list(map(str, args)), check=True, **kwargs)
@@ -51,7 +58,10 @@ def source_digest():
     paths = subprocess.check_output(['git', 'ls-files', '-co', '--exclude-standard'], cwd=ROOT).decode().splitlines()
     digest = hashlib.sha256()
     for name in sorted(set(paths)):
-        if name.startswith(('src/', 'native/', 'operators/', 'scripts/internal/')) or name in ('VERSION', 'pyproject.toml', 'setup.py', 'scripts/build_aimet_native.sh'):
+        if name.startswith(('src/', 'native/', 'operators/', 'scripts/internal/')) or name in (
+            'VERSION', 'pyproject.toml', 'setup.py', 'scripts/build_aimet_native.sh',
+            'examples/config/base_config.json', 'examples/config/node_override_config.json',
+        ):
             path = ROOT / name
             if path.is_file():
                 digest.update(name.encode() + b'\0' + bytes.fromhex(sha256(path)))
@@ -79,6 +89,7 @@ def delivery_digest(changelog):
     digest.update(b'CHANGELOG.md' + hashlib.sha256(changelog.encode('utf-8')).digest())
     paths = [ROOT / 'packaging/release-bundle/install.sh.in', ROOT / 'packaging/release-bundle/README.md.in', ROOT / 'scripts/release/verify_install.py', ROOT / 'scripts/release/verify_runtime_archive.py']
     paths += sorted(p for p in (ROOT / 'examples').rglob('*') if p.is_file() and '__pycache__' not in p.parts and 'output' not in p.parts)
+    paths.extend(ROOT / 'docs' / name for name in BUNDLE_DOCS)
     for path in paths:
         digest.update(str(path.relative_to(ROOT)).encode() + bytes.fromhex(sha256(path)))
     return digest.hexdigest()
@@ -119,6 +130,11 @@ def inspect_wheels(directory, wheel_version, python_version):
                                    'aimet_onnx/rx_ptq/config/node_override_config.json']}[name]
             if not all(item in wheel.namelist() for item in required):
                 raise RuntimeError(f'wheel 缺少资源: {path.name}')
+            if name == 'rx-met':
+                configs = {item for item in wheel.namelist()
+                           if item.startswith('aimet_onnx/rx_ptq/config/') and item.endswith('.json')}
+                if configs != set(required):
+                    raise RuntimeError(f'wheel 包含多余的量化配置文件: {sorted(configs - set(required))}')
             unpacked_size = sum(item.file_size for item in wheel.infolist())
             names.add(name)
         wheels.append({'name': name, 'filename': path.name, 'sha256': sha256(path), 'size_bytes': path.stat().st_size, 'unpacked_size_bytes': unpacked_size})
@@ -165,6 +181,9 @@ def assemble(args, matrix, variant, runtime, build, runtime_record, archive, whe
         for wheel in wheels:
             shutil.copy2(wheel_dir / wheel['filename'], staged / 'wheels' / wheel['filename'])
         shutil.copytree(ROOT / 'examples', staged / 'examples', ignore=shutil.ignore_patterns('__pycache__', 'output', '*.pyc'))
+        (staged / 'docs').mkdir()
+        for filename in BUNDLE_DOCS:
+            shutil.copy2(ROOT / 'docs' / filename, staged / 'docs' / filename)
         write_json(staged / 'manifest.json', manifest)
         bootstrap = {'BUNDLE_NAME': name, 'MANIFEST_SHA256': sha256(staged / 'manifest.json'),
                      'RUNTIME_ENV_DIR': f"{runtime_record['environment_name']}-{env_version}",

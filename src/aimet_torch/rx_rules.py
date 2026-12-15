@@ -291,7 +291,12 @@ def apply_rules(model, rules, *, verbose=False):
             roles[index] = "parameter"
         typ = _onnx_type(mod)
         fused = getattr(mod, "_rx_fused_ports", ())
-        node = rules.resolve(name, typ, roles, keys)
+        convolution = isinstance(mod, torch.nn.modules.conv._ConvNd)
+        node = rules.resolve(
+            name, typ, roles, keys,
+            groups=mod.groups if convolution else 1,
+            in_channels=mod.in_channels if convolution else None,
+        )
         for side, index in fused:
             validate_fused_port(name, side, index, node, rules.base_path)
         previous = getattr(mod, "_rx_applied_node_rules", None)
@@ -301,6 +306,7 @@ def apply_rules(model, rules, *, verbose=False):
         new_in, new_out, new_params = [], [], {}
         entry = {
             "type": typ,
+            "op_group": node.op_group,
             "match": node.match,
             "sources": node.sources,
             "inputs": [],

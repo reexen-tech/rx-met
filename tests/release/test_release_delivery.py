@@ -454,7 +454,19 @@ class ReleaseDeliveryTest(unittest.TestCase):
         with patch('sys.argv', ['artifacts.py', 'build', *arguments]):
             artifacts.main()
 
-    def test_cli_cpu_with_environment_then_default_cuda_preserves_both(self):
+    def test_cli_default_build_includes_cpu_and_protects_existing_archives(self):
+        output = self.root / '.release/export' / (self.product + '-v1.1.0')
+        variants = list(artifacts.dependencies.load_matrix()['variants'])
+        self.assertIn('cpu', variants)
+        with self.mocked_build():
+            self.run_build_cli()
+            self.assert_product_checksums(output, variants)
+            before = self.snapshot(output)
+            with self.assertRaisesRegex(RuntimeError, '已存在'):
+                self.run_build_cli('cpu')
+            self.assertEqual(self.snapshot(output), before)
+
+    def test_cli_cpu_with_environment_then_explicit_cuda_preserves_both(self):
         output = self.root / '.release/export' / (self.product + '-v1.1.0')
         environment = output.parent / self.environment.name
         defaults = artifacts.common.default_variants(artifacts.dependencies.load_matrix())
@@ -465,7 +477,7 @@ class ReleaseDeliveryTest(unittest.TestCase):
             cpu_before = (cpu_archive.read_bytes(),
                           cpu_archive.with_name(cpu_archive.name + '.sha256').read_bytes())
             environment_before = self.snapshot(environment)
-            self.run_build_cli()
+            self.run_build_cli(*defaults)
         self.assertEqual((cpu_archive.read_bytes(),
                           cpu_archive.with_name(cpu_archive.name + '.sha256').read_bytes()), cpu_before)
         self.assertEqual([call.args[2] for call in mocks['assemble'].call_args_list], ['cpu', *defaults])
@@ -475,11 +487,11 @@ class ReleaseDeliveryTest(unittest.TestCase):
         self.assert_product_checksums(output, ['cpu', *defaults])
         self.assert_checksums(environment)
 
-    def test_cli_default_cuda_then_cpu_appends_without_replace(self):
+    def test_cli_explicit_cuda_then_cpu_appends_without_replace(self):
         output = self.root / '.release/export' / (self.product + '-v1.1.0')
         defaults = artifacts.common.default_variants(artifacts.dependencies.load_matrix())
         with self.mocked_build():
-            self.run_build_cli()
+            self.run_build_cli(*defaults)
             before = self.snapshot(output)
             self.run_build_cli('cpu')
         self.assertTrue(all((output / name).read_bytes() == contents

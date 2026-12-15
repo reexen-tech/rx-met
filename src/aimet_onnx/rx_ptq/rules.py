@@ -365,8 +365,14 @@ def _apply_rules(sim, rules, backup):
         group = sim._rx_linear_groups.get(name)
         aliases = (group["matmul"],) if group and group["matmul"] != name else ()
         left_weight = n.op_type == "MatMul" and n.input and roles[0] == "weight"
+        conv = {}
+        if n.op_type in ("Conv", "ConvTranspose"):
+            shape = sim._rx_activation_shapes.get(n.input[0])
+            conv = dict(groups=next((a.i for a in n.attribute if a.name == "group"), 1),
+                        in_channels=shape[1] if shape and len(shape) > 1 else None,
+                        weight_shape=weight.shape if weight is not None else None)
         settings = rules.resolve(
-            name, n.op_type, roles, parameters.values(), aliases=aliases,
+            name, n.op_type, roles, parameters.values(), aliases=aliases, **conv,
             weight_operand=0 if left_weight else None,
         )
         for side, names in (("input", n.input), ("output", n.output)):
@@ -514,6 +520,7 @@ def _apply_rules(sim, rules, backup):
                 _request(plan, q, fields, f"{n.name}.params.{role}")
         entry = {
             "type": n.op_type,
+            "op_group": settings.op_group,
             "match": settings.match,
             "sources": settings.sources,
             "inputs": [],

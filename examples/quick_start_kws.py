@@ -59,17 +59,16 @@ for path in (_ROOT, _SRC):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-import aimet_torch.v2 as aimet
-from aimet_torch.rx_export.export_onnx_json import export_onnx_json
-from aimet_torch.staged_quantization_utils import load_quantizer_encodings
-from aimet_torch.utils_rx import (
-    align_bias_scale,
+from itertools import islice
+
+from aimet_torch.rx_quant import (
+    QuantizationSimModel,
     apply_node_override_config,
-    apply_power_of_2_workflow,
-    freeze_quantizer_parameters,
-    set_train_mode_freeze_bn,
+    compute_encodings,
+    export_onnx_json,
 )
-from aimet_torch.v2 import quantsim
+from aimet_torch.staged_quantization_utils import load_quantizer_encodings
+from aimet_torch.utils_rx import freeze_quantizer_parameters, set_train_mode_freeze_bn
 from aimet_common.run_context import execution
 from examples.common.kws_data import (
     FEATURE_SHAPE,
@@ -451,43 +450,40 @@ def _run_kws_ptq(args, run):
     # 将函数式算子展开为可设置量化器的模块，使用真实 MFCC 形状构建 QuantSim。
     prepared = prepare_model(model.cpu()).to(DEVICE).eval()
     dummy = torch.from_numpy(feeds[0]["input"]).to(DEVICE)
-    sim_options = dict(dummy_input=dummy, config_file=str(args.base_config))
-    sim = quantsim.QuantizationSimModel(prepared, **sim_options)
+    sim_options = dict(dummy_input=dummy, base_config_file=args.base_config)
+    sim = QuantizationSimModel(prepared, **sim_options)
     # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时，省略此步骤和重载处的对应调用。
     with stage("节点级量化覆盖（可选）", {}):
-        apply_node_override_config(sim.model, args.node_overrides, verbose=True)
+        apply_node_override_config(sim, node_override_config_file=args.node_overrides)
+    # KWS 注意力分支需要共享网格，覆盖节点后再绑定。
     configure_attention_quantizers(sim.model)
     sim.model.eval()
-    # 用校准集的前向计算采集统计，建立输入、输出和参数的量化编码。
-    with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
-        for feed in tqdm(feeds, desc="PTQ calibration"):
-            sim.model(torch.from_numpy(feed["input"]).to(DEVICE))
-    # 目标后端需要累加器 bias 网格时执行。使用独立 bias 网格时，省略此步骤和 Po2 后的重算。
-    with stage("累加器 bias 对齐（可选）", {}):
-        align_bias_scale(sim.model)
-    stage_outputs["ptq"] = outputs(sim.model)
-    po2_report = None
-    with stage("Power-of-2 量化（可选）", {}):
-        # 目标后端要求 Po2 时，将校准得到的量化步长转换成 2 的幂。
-        po2_report = apply_power_of_2_workflow(sim.model, align_bias_scale=False, verbose=True)
-        # 可选。选用了累加器对齐时，用转换后的输入和权重 scale 重算 bias。
-        align_bias_scale(sim.model)
-        stage_outputs["po2"] = outputs(sim.model)
+
+    # 可选回调只读评估各阶段。只需要最终网格时省略 on_stage_end。
+    def evaluate_stage(name, current):
+        stage_outputs[name] = outputs(current.model)
+
+    calibration_data = (torch.from_numpy(feed["input"]).to(DEVICE) for feed in feeds)
+    report = compute_encodings(sim, calibration_data, on_stage_end=evaluate_stage)
+    po2_report = report["po2"]
+    if po2_report is not None:
+        print("Power-of-2 转换已完成")
     checkpoint = run.checkpoints / "att_mh_rnn_kws_ptq.pth"
     # 独立保存未经 QDQ 处理的主权重，恢复时再加载对应的量化编码。
     save_checkpoint(sim.get_original_model(sim.model, qdq_weights=False), checkpoint, args.rnn_type,
                     speech_features=frontend)
     sim.model.cpu().eval()
     # 导出接受单条 MFCC 的静态 ONNX，并写出供编译器使用的量化编码 JSON。
-    onnx_path, enc_path = export_onnx_json(
-        sim, export_dir=str(run.exports), filename_prefix="att_mh_rnn_kws_ptq",
-        dummy_input_shape=(1, *FEATURE_SHAPE), opset=18)
+    artifacts = export_onnx_json(
+        sim, output_dir=run.exports, filename_prefix="att_mh_rnn_kws_ptq",
+        dummy_input_shape=(1, *FEATURE_SHAPE))
+    onnx_path, enc_path = artifacts["onnx"], artifacts["encodings"]
     # 复用模型准备和量化配置，使恢复端按相同的模块名建立量化点。
     fresh = prepare_model(_new_model(args.rnn_type).eval())
     load_checkpoint(fresh, checkpoint, args.rnn_type, DEVICE, speech_features=frontend)
-    restored = quantsim.QuantizationSimModel(fresh, **sim_options)
+    restored = QuantizationSimModel(fresh, **sim_options)
     # 保存侧应用过节点级覆盖时，重载前应用相同的 JSON2。
-    apply_node_override_config(restored.model, args.node_overrides, verbose=True)
+    apply_node_override_config(restored, node_override_config_file=args.node_overrides)
     configure_attention_quantizers(restored.model)
     # 加载所有对应的编码并锁定，直接评估导出时确定的量化网格。
     load_quantizer_encodings(restored.model, load_path=str(enc_path), skip_if_not_found=False,
@@ -586,54 +582,36 @@ def _run_kws(args, run):
         dummy_input = sample_input.to(DEVICE)
 
         # dummy_input 提供样例输入，JSON1 决定基础量化点和精度。
-        sim = quantsim.QuantizationSimModel(
-            prepared_model,
-            dummy_input=dummy_input,
-            config_file=str(args.base_config),
-        )
+        sim = QuantizationSimModel(prepared_model, dummy_input, base_config_file=args.base_config)
 
     # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时，省略此步骤和重载处的对应调用。
     with stage("节点级量化覆盖（可选）", timings):
-        apply_node_override_config(sim.model, args.node_overrides, verbose=True)
+        apply_node_override_config(sim, node_override_config_file=args.node_overrides)
+    # KWS 特有步骤。让注意力分支使用同一量化网格。
     configure_attention_quantizers(sim.model)
 
-    with stage("步骤 4: 校准 (PTQ)", timings):
+    # 可选评估使用独立验证集，校准数据只遍历一次。
+    accuracy = {}
+
+    def evaluate_stage(name, current):
+        accuracy[name] = evaluate(current.model, loaders["test"], DEVICE)
+
+    with stage("步骤 4: 整模型校准和自动转换", timings):
         sim.model.to(DEVICE).eval()
-        # 用校准集在推理模式下执行前向，只收集量化统计并初始化编码。
-        with torch.no_grad(), aimet.nn.compute_encodings(sim.model):
-            for idx, (x, _) in enumerate(tqdm(loaders["calib"], desc="校准", total=MAX_CALIB_BATCHES)):
-                if idx >= MAX_CALIB_BATCHES:
-                    break
-                sim.model(x.to(DEVICE))
+        # 去掉标签并放到模型所在设备。JSON1 控制校准、Po2 和普通层 bias 对齐。
+        calibration_data = (x.to(DEVICE) for x, _ in islice(loaders["calib"], MAX_CALIB_BATCHES))
+        compute_encodings(sim, calibration_data, on_stage_end=evaluate_stage)
+    ptq_accuracy = accuracy["ptq"]
+    po2_accuracy = accuracy.get("po2")
 
-    # 目标后端需要累加器 bias 网格时执行。使用独立 bias 网格时，省略此步骤和 Po2 后的重算。
-    with stage("累加器 bias 对齐（可选）", timings):
-        align_bias_scale(sim.model)
-    ptq_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
-    print(f"PTQ 量化精度: {ptq_accuracy * 100:.2f}%")
-
-    po2_accuracy = None
-    with stage("步骤 5: Power-of-2 量化（可选）", timings):
-        print("按目标后端要求选用 Power-of-2；本示例执行转换演示。")
-        # 在 QAT 前转换步长，让后续冻结的量化编码对应部署格式。
-        apply_power_of_2_workflow(
-            sim.model,
-            align_bias_scale=False,
-            verbose=True,
-        )
-        # 可选。选用了累加器对齐时，用转换后的输入和权重 scale 重算 bias。
-        align_bias_scale(sim.model)
-        po2_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
-        print(f"Power-of-2 量化精度: {po2_accuracy * 100:.2f}%")
-
-    with stage("步骤 6: QAT 微调", timings):
+    with stage("步骤 5: QAT 微调（仅训练时需要）", timings):
         # 固定量化器和 BN 的仿射参数，让其余可训练参数适应已经选定的量化网格。
         freeze_quantizer_parameters(sim.model, verbose=True, freeze_bn_affine=True)
         qat_finetune(sim, loaders["train"], DEVICE)
         qat_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
         print(f"QAT 微调后精度: {qat_accuracy * 100:.2f}%")
 
-    with stage("步骤 7: 保存量化产物", timings):
+    with stage("步骤 6: 保存量化产物", timings):
         output_dir.mkdir(parents=True, exist_ok=True)
         qat_state_pth = run.checkpoints / "att_mh_rnn_kws_qat.pth"
         # 检查点保存未经 QDQ 的主权重，量化编码由导出的 JSON 单独保存。
@@ -641,31 +619,25 @@ def _run_kws(args, run):
         save_checkpoint(original_model, qat_state_pth, args.rnn_type, speech_features=frontend)
         sim.model.cpu().eval()
         # 将分类器及其量化编码导出为编译器配套使用的 ONNX 和 JSON。
-        onnx_path, enc_path = export_onnx_json(
-            sim,
-            export_dir=str(output_dir),
-            filename_prefix="att_mh_rnn_kws",
+        artifacts = export_onnx_json(
+            sim, output_dir=output_dir, filename_prefix="att_mh_rnn_kws",
             dummy_input_shape=(1, *FEATURE_SHAPE),
-            opset=18,
         )
+        onnx_path, enc_path = artifacts["onnx"], artifacts["encodings"]
         sim.model.to(DEVICE)
         print(f"训练态权重: {qat_state_pth}")
         print("最终产物请配套使用 .onnx 模型和 .json 量化参数：")
         print(f"ONNX 模型 (.onnx): {onnx_path}")
         print(f"量化参数 (.json):  {enc_path}")
 
-    with stage("步骤 8: 重新加载并评估", timings):
+    with stage("步骤 7: 重新加载并评估", timings):
         # 沿用保存时的模型准备与配置，按相同的名称和精度重建量化器。
         fresh_model = _new_model(args.rnn_type).eval()
         fresh_prepared = prepare_model(fresh_model)
         load_checkpoint(fresh_prepared, qat_state_pth, args.rnn_type, DEVICE, speech_features=frontend)
-        fresh_sim = quantsim.QuantizationSimModel(
-            fresh_prepared,
-            dummy_input=dummy_input,
-            config_file=str(args.base_config),
-        )
+        fresh_sim = QuantizationSimModel(fresh_prepared, dummy_input, base_config_file=args.base_config)
         # 保存侧应用过节点级覆盖时，重载前应用相同的 JSON2。
-        apply_node_override_config(fresh_sim.model, args.node_overrides, verbose=True)
+        apply_node_override_config(fresh_sim, node_override_config_file=args.node_overrides)
         configure_attention_quantizers(fresh_sim.model)
 
         # 量化器都已建好，按名称装入并锁定编码，再测恢复后的精度。

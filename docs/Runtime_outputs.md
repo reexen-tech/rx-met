@@ -101,6 +101,21 @@ ONNX PTQ 示例默认读取当前工作目录 `output/quick_start_kws/gru/` 下�
 传入 `--calib-dir` 时直接读取指定的预处理样本。示例的 `exports/<prefix>.meta.json`
 记录评估指标和重载后的推理结果。库函数 `run_onnx_ptq()` 另记录导出前后输出的比较。
 
+## 逐算子量化报告
+
+在 `run.log` 搜索 `quantization_report` 查看阶段、框架、配置路径及节点总数，再用 `quantization_operator` 或节点名定位单行 JSON。报告只写入文件。整模型校准后再次导出时，相同配置只记录一次。重新校准或重载会产生新的报告。
+
+- 普通节点的 `op_group`、`inputs`、`outputs`、`params` 表示实际分组和量化格式。关闭的端口显示浮点格式。对齐后若位宽发生变化，`requested_bitwidth` 是请求值，`bitwidth` 是实际值。
+- 原生节点的 `operator_config` 展开各内部点的位宽、符号、对称性和可用的参数粒度。`power_of_2` 表示实际原生策略。
+- `match` 给出命中的 JSON2 规则，`sources` 指向各属性的配置来源。没有显式规则时使用前端初值。状态位宽若来自 JSON2，检查 `sources.cell_state.bitwidth`。
+
+在运行目录里可以按关键字筛选。
+
+```bash
+grep 'quantization_operator ' run.log
+grep 'quantization_operator .*"node":"lstms.0"' run.log
+```
+
 ## 日志与失败处理
 
 `verbose=False` 保持终端的简略行为，详细诊断仍写入 UTF-8 日志；`verbose=True`
