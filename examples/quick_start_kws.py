@@ -454,7 +454,7 @@ def _run_kws_ptq(args, run):
     sim = QuantizationSimModel(prepared, **sim_options)
     # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时，省略此步骤和重载处的对应调用。
     with stage("节点级量化覆盖（可选）", {}):
-        apply_node_override_config(sim, node_override_config_file=args.node_overrides)
+        apply_node_override_config(sim, node_override_config_file=args.node_overrides, verbose=False)
     # KWS 注意力分支需要共享网格，覆盖节点后再绑定。
     configure_attention_quantizers(sim.model)
     sim.model.eval()
@@ -483,11 +483,11 @@ def _run_kws_ptq(args, run):
     load_checkpoint(fresh, checkpoint, args.rnn_type, DEVICE, speech_features=frontend)
     restored = QuantizationSimModel(fresh, **sim_options)
     # 保存侧应用过节点级覆盖时，重载前应用相同的 JSON2。
-    apply_node_override_config(restored, node_override_config_file=args.node_overrides)
+    apply_node_override_config(restored, node_override_config_file=args.node_overrides, verbose=False)
     configure_attention_quantizers(restored.model)
     # 加载所有对应的编码并锁定，直接评估导出时确定的量化网格。
     load_quantizer_encodings(restored.model, load_path=str(enc_path), skip_if_not_found=False,
-                             allow_overwrite=False, verbose=True)
+                             allow_overwrite=False, verbose=False)
     stage_outputs["restored"] = outputs(restored.model)
     metadata = {
         "quantization_rules": sim.model._rx_quantization_rules.recurrent.snapshot(),
@@ -586,7 +586,7 @@ def _run_kws(args, run):
 
     # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时，省略此步骤和重载处的对应调用。
     with stage("节点级量化覆盖（可选）", timings):
-        apply_node_override_config(sim, node_override_config_file=args.node_overrides)
+        apply_node_override_config(sim, node_override_config_file=args.node_overrides, verbose=False)
     # KWS 特有步骤。让注意力分支使用同一量化网格。
     configure_attention_quantizers(sim.model)
 
@@ -606,7 +606,7 @@ def _run_kws(args, run):
 
     with stage("步骤 5: QAT 微调（仅训练时需要）", timings):
         # 固定量化器和 BN 的仿射参数，让其余可训练参数适应已经选定的量化网格。
-        freeze_quantizer_parameters(sim.model, verbose=True, freeze_bn_affine=True)
+        freeze_quantizer_parameters(sim.model, verbose=False, freeze_bn_affine=True)
         qat_finetune(sim, loaders["train"], DEVICE)
         qat_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
         print(f"QAT 微调后精度: {qat_accuracy * 100:.2f}%")
@@ -637,7 +637,7 @@ def _run_kws(args, run):
         load_checkpoint(fresh_prepared, qat_state_pth, args.rnn_type, DEVICE, speech_features=frontend)
         fresh_sim = QuantizationSimModel(fresh_prepared, dummy_input, base_config_file=args.base_config)
         # 保存侧应用过节点级覆盖时，重载前应用相同的 JSON2。
-        apply_node_override_config(fresh_sim, node_override_config_file=args.node_overrides)
+        apply_node_override_config(fresh_sim, node_override_config_file=args.node_overrides, verbose=False)
         configure_attention_quantizers(fresh_sim.model)
 
         # 量化器都已建好，按名称装入并锁定编码，再测恢复后的精度。
@@ -646,7 +646,7 @@ def _run_kws(args, run):
             load_path=str(enc_path),
             skip_if_not_found=False,
             allow_overwrite=False,
-            verbose=True,
+            verbose=False,
         )
 
         reload_accuracy = evaluate(fresh_sim.model, loaders["test"], DEVICE)

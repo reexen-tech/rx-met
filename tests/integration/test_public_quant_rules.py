@@ -53,7 +53,7 @@ class PortPolicyTest(unittest.TestCase):
         model = nn.Sequential(nn.ReLU(), nn.Conv1d(1, 1, 1)).eval()
         x = torch.from_numpy(self.x)
         sim = QuantizationSimModel(model, x, config_file=self.config_file, quant_scheme="tf")
-        with self.assertLogs("rx_met.config", level="WARNING"):
+        with self.assertRaisesRegex(ValueError, "output_bitwdith.*output_bitwidth"):
             apply_mixed_precision_bitwidth(
                 sim.model,
                 {

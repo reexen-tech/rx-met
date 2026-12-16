@@ -51,10 +51,11 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
             self.assertEqual(record['config'][name]['sha256'], runtime._sha256(snapshot))
 
     def assert_config_match(self, root, node, output_bitwidth):
-        text = (root / 'run.log').read_text()
+        text = (root / 'debug.log').read_text()
         matches = [json.loads(line.split('quantization_config_match ', 1)[1])
                    for line in text.splitlines() if 'quantization_config_match ' in line]
         self.assertIn('quantization_config_applied ', text)
+        self.assertNotIn('quantization_config_match ', (root / 'run.log').read_text())
         self.assertEqual(len(matches), 1)
         match = matches[0]
         self.assertEqual((match['node'], match['rule']), (node, node))
@@ -88,6 +89,81 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
                                             activation_type='int16', quant_scheme='tf', **kwargs)
         return create_onnx_ptq_sim(fixtures.make_graph(), self.fixture.feed, activation_type='int16',
                                    quant_scheme='tf', **kwargs)
+
+    def test_config_summary_before_first_sample(self):
+        from aimet_torch import rx_quant as tq
+        from aimet_onnx import rx_quant as oq
+
+        for backend, api in (("torch", tq), ("onnx", oq)):
+            with self.subTest(backend=backend):
+                console = io.StringIO()
+                base = self.path / "base.json"
+                nodes = self.path / "nodes.json"
+                base.write_text(json.dumps({"op_type": {"Add": {"output_bitwidth": 10},
+                                                        "Gemm": {"input_bitwidth": 8}}}))
+                nodes.write_text(json.dumps({"layer_name_config": {
+                    "*": {"output_bitwidth": 8}, "absent": {"output_bitwidth": 16},
+                    "missing*": {"weight_bitwidth": 8}}}))
+                sample = torch.ones(1, 4) if api is tq else self.fixture.feed
+                model = nn.Sequential(nn.Linear(4, 2)).eval() if api is tq else fixtures.make_graph()
+                with contextlib.redirect_stdout(console), runtime.execution(self.path / backend) as run:
+                    sim = api.QuantizationSimModel(model, sample, base_config_file=base)
+                    api.apply_node_override_config(sim, nodes, verbose=False)
+
+                    def samples():
+                        self.assertIn("配置检查", console.getvalue())
+                        yield sample
+
+                    api.compute_encodings(sim, samples(), enable_po2=False, align_bias_scale=False)
+                summary = json.loads((run.root / "run.json").read_text())["config_check"]
+                self.assertEqual(summary["op_type"], {"total": 2, "matched": 1})
+                self.assertEqual(summary["layer_name_config"], {"total": 3, "matched": 1})
+                self.assertEqual(summary["unmatched_types"], ["Add"])
+                self.assertEqual(summary["unmatched_rules"], ["absent", "missing*"])
+                self.assertEqual(summary["errors"], 0)
+                self.assertEqual(console.getvalue().count("配置检查"), 1)
+                for log in ("run.log", "debug.log"):
+                    text = (run.root / log).read_text()
+                    self.assertIn(str(base) + ".op_type.Add", text)
+                    self.assertIn(str(nodes) + ".layer_name_config.absent", text)
+                    self.assertIn("missing*", text)
+                self.assertIn("配置检查", (run.root / "run.log").read_text())
+                self.assertIn("config_check ", (run.root / "debug.log").read_text())
+
+    def test_unknown_fields_and_operators_are_fatal_and_visible(self):
+        from aimet_torch import rx_quant as tq
+        from aimet_onnx import rx_quant as oq
+
+        for backend, api in (("torch", tq), ("onnx", oq)):
+            for field, hint in (("Ad1d", "Add"), ("output_bitwdith", "output_bitwidth"),
+                                ("weight_bitwdith", "weight_bitwidth")):
+                with self.subTest(backend=backend, field=field):
+                    model = nn.Sequential(nn.Linear(4, 2)).eval() if api is tq else fixtures.make_graph()
+                    sample = torch.ones(1, 4) if api is tq else self.fixture.feed
+                    path = self.path / (field + ".json")
+                    config = {"op_type": {field: {"output_bitwidth": 8}}}
+                    if field.startswith("output"):
+                        config = {"defaults": {"activations": {field: 8}}}
+                    if field.startswith("weight"):
+                        config = {"layer_name_config": {"missing": {field: 8}}}
+                    path.write_text(json.dumps(config))
+                    errors = io.StringIO()
+                    with contextlib.redirect_stderr(errors), self.assertRaises(ValueError), \
+                            runtime.execution(self.path / backend) as run:
+                        if "layer_name_config" in config:
+                            sim = api.QuantizationSimModel(model, sample)
+                            api.apply_node_override_config(sim, path, verbose=False)
+                        else:
+                            api.QuantizationSimModel(model, sample, base_config_file=path)
+                    for text in (errors.getvalue(), (run.root / "run.log").read_text(),
+                                 (run.root / "debug.log").read_text()):
+                        self.assertIn(str(path), text)
+                        self.assertIn(field, text)
+                        self.assertIn(hint, text)
+                        self.assertIn("未知", text)
+                    record = json.loads((run.root / "run.json").read_text())
+                    self.assertEqual(record["status"], "failed")
+                    self.assertEqual(record["config_check"]["errors"], 1)
 
     def test_quantsim_snapshots_path_and_rx_defaults_once(self):
         for backend in ('torch', 'onnx', 'onnx_ptq'):
@@ -159,7 +235,8 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
             if not verbose:
                 self.assertEqual(report['issues'], [])
                 self.assertNotIn('Power-of-2 转换前后对比', console.getvalue())
-            self.assertIn('Power-of-2 转换前后对比', (run.root / 'run.log').read_text())
+            self.assertIn('Power-of-2 转换前后对比', (run.root / 'debug.log').read_text())
+            self.assertNotIn('Channel ', (run.root / 'run.log').read_text())
         torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
 
     def test_operator_configuration_is_logged_without_console_details(self):
@@ -171,7 +248,7 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
             with contextlib.redirect_stdout(console), runtime.execution(self.path / kind.__name__) as run:
                 operator = kind(4, 2, batch_first=True)
                 operator.load_bitwidth_config(str(config), verbose=False)
-            text = (run.root / 'run.log').read_text()
+            text = (run.root / 'debug.log').read_text()
             expected = 'GRU 量化配置' if kind is QuantGRU else '[QuantLSTM]'
             self.assertIn(expected, text)
             self.assertNotIn('configuration loaded', console.getvalue())

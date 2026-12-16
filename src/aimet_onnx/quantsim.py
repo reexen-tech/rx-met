@@ -323,6 +323,8 @@ def compute_encodings(sim: "QuantizationSimModel"):
         ...     for input in dataset:
         ...         _ = sim.session.run(None, {"input": input})
     """
+    if hasattr(sim, "_rx_quantization_rules"):
+        sim._rx_quantization_rules.log_check(sim)
     with contextlib.ExitStack() as stack:
         if getattr(sim, "_rx_rounding_active", False):
             from .rx_ptq.rules import set_float_rounding
@@ -398,7 +400,9 @@ class QuantizationSimModel:
         from aimet_common.rx_config import AimetConfigPath, QuantizationRules, resolve_json1_path
 
         rules = (None if isinstance(config_file, AimetConfigPath)
-                 else QuantizationRules(resolve_json1_path(config_file)))
+                 else QuantizationRules(resolve_json1_path(config_file), operator_types=(
+                     n.op_type for n in (model.graph if isinstance(model, ModelProto) else model.graph()).node
+                 )))
         if isinstance(quant_scheme, str):
             quant_scheme = QuantScheme.from_str(quant_scheme)
 

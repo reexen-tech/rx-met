@@ -63,6 +63,8 @@ def compute_encodings(model: torch.nn.Module):
     from aimet_torch.native_recurrent import calibrate_native_recurrent
     from aimet_torch.rx_rules import calibration
 
+    if hasattr(model, "_rx_quantization_rules"):
+        model._rx_quantization_rules.log_check(model)
     with (
         calibration(),
         calibrate_native_recurrent(model),

@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 import builtins
 import contextlib
+import copy
 import contextvars
 import datetime
 import errno
@@ -90,7 +91,8 @@ def _output_state(root):
 
 
 def _prepare_fixed_directory(root):
-    for name in ('run.log', 'run.json', 'config', 'exports', 'checkpoints', '_work'):
+    for name in ('run.log', 'debug.log', 'run.json', 'quantization_report.json',
+                 'config', 'exports', 'checkpoints', '_work'):
         path = root / name
         if path.is_symlink():
             raise ValueError(f'固定输出目录中的工具路径不能是符号链接: {path}')
@@ -198,6 +200,9 @@ class Execution:
         self.closed = False
         self._lock = threading.RLock()
         self._errors = set()
+        self._warnings = {}
+        self._warning_paths = {}
+        self.quantization = {'schema_version': 1, 'events': [], 'operators': {}}
         self._started = time.monotonic()
         self._temporary_root = None
         self._run_dir = None
@@ -216,25 +221,28 @@ class Execution:
                 self.output_root = Path(tempfile.mkdtemp(prefix='rx-met-run-'))
                 self._temporary_root = self.output_root
                 self._reserve(timestamp)
-            self._handler = self._open_handler(fresh=not self.timestamp_output)
+            self._open_logs(fresh=not self.timestamp_output)
             self.record = {'schema_version': 1, 'execution_id': self.execution_id, 'task': task,
                            'status': 'running', 'started_at': started_at.isoformat(timespec='microseconds'), 'pid': self.pid,
                            'thread_id': threading.get_ident(),
                            'session_token': _session_token,
                            'output_config': {'timestamp_output': self.timestamp_output},
                            'tool': _tool_identity(), 'inputs': {}, 'config': {}, 'outputs': {}, 'operations': {}}
+            self.record['reports'] = {'summary': 'run.log', 'debug': 'debug.log',
+                                      'quantization': 'quantization_report.json'}
             self.save()
+            self.save_quantization()
         except BaseException:
             self.closed = True
-            if hasattr(self, '_handler'):
-                self._handler.close()
+            self._close_logs()
             self._release_directory()
             if self._temporary_root is not None:
                 shutil.rmtree(self._temporary_root, ignore_errors=True)
             raise
         _runs.add(self)
         self.message(f'RX-MET execution {self.execution_id}: {task}', console=False)
-        self.message('Tool identity: ' + json.dumps(self.record['tool'], ensure_ascii=False), console=False)
+        self.message('Tool identity: ' + json.dumps(self.record['tool'], ensure_ascii=False),
+                     console=False, level=logging.DEBUG)
         builtins.print(f'[rx-met] 日志: {self.root / "run.log"}', flush=True)
 
     def __del__(self, _getpid=os.getpid, _close=os.close):
@@ -254,9 +262,7 @@ class Execution:
             descriptor = getattr(self, '_directory_lock', None)
             self._directory_lock = None
             try:
-                handler = getattr(self, '_handler', None)
-                if handler is not None:
-                    handler.close()
+                self._close_logs()
             finally:
                 if descriptor is not None:
                     _close(descriptor)
@@ -322,15 +328,31 @@ class Execution:
                 tempfile.mkdtemp(prefix='run-', dir=parent))
         return self._work_dir
 
-    def _open_handler(self, *, fresh=False):
-        if fresh:
-            with (self.root / 'run.log').open('w', encoding='utf-8'):
-                pass
-        # Append handlers can reopen after an external logging.dictConfig closes them.
-        handler = logging.FileHandler(self.root / 'run.log', mode='a', encoding='utf-8')
-        formatter = _PlainFormatter('%(asctime)s %(levelname)s %(name)s: %(message)s')
-        handler.setFormatter(formatter)
-        return handler
+    def _close_logs(self):
+        for name in ('_handler', '_debug_handler'):
+            handler = getattr(self, name, None)
+            if handler is not None:
+                handler.close()
+
+    def _open_logs(self, *, fresh=False):
+        # Append mode lets logging.dictConfig close and reopen both streams.
+        try:
+            for attr, name in (('_handler', 'run.log'), ('_debug_handler', 'debug.log')):
+                path = self.root / name
+                if fresh:
+                    path.write_text('', encoding='utf-8')
+                handler = logging.FileHandler(path, mode='a', encoding='utf-8')
+                setattr(self, attr, handler)
+                handler.setFormatter(_PlainFormatter('%(asctime)s %(levelname)s %(name)s: %(message)s'))
+        except BaseException:
+            self._close_logs()
+            raise
+
+    def save_quantization(self):
+        with self._lock:
+            self._assert_current()
+            self.quantization.update(execution_id=self.execution_id, status=self.record['status'])
+            _atomic_json(self.root / 'quantization_report.json', self.quantization)
 
     def bind_root(self, output_root):
         """Move early library diagnostics with the task once its export root is known."""
@@ -366,7 +388,7 @@ class Execution:
                 except BaseException:
                     os.close(directory_lock)
                     raise
-            self._handler.close()
+            self._close_logs()
             try:
                 if not self.timestamp_output:
                     # Keep the user's output root permissions when merging a private stage.
@@ -390,7 +412,7 @@ class Execution:
                     shutil.rmtree(candidate, ignore_errors=True)
                 elif directory_lock is not None:
                     os.close(directory_lock)
-                self._handler = self._open_handler()
+                self._open_logs()
                 raise
             self.output_root = output_root
             self._run_dir = candidate
@@ -401,7 +423,7 @@ class Execution:
             if self.timestamp_output:
                 self.execution_id = candidate.name
             try:
-                self._handler = self._open_handler()
+                self._open_logs()
             except BaseException:
                 self._release_directory()
                 raise
@@ -414,6 +436,7 @@ class Execution:
                 self._temporary_root = None
             self.record['execution_id'] = self.execution_id
             self.save()
+            self.save_quantization()
             builtins.print(f'[rx-met] 日志: {self.root / "run.log"}', flush=True)
 
     def save(self):
@@ -422,10 +445,31 @@ class Execution:
             _atomic_json(self.root / 'run.json', self.record)
 
     def emit(self, record):
+        """Keep diagnostic records in debug.log and actionable information in run.log."""
         with self._lock:
-            if not self.closed:
-                self._handler.handle(record)
-                self._handler.flush()
+            if self.closed:
+                return
+            if record.levelno < logging.WARNING:
+                if record.levelno < logging.INFO or getattr(record, 'rx_diagnostic', False):
+                    self._debug_handler.handle(record)
+                    return
+            else:
+                self._debug_handler.handle(record)
+                record = copy.copy(record)
+                if record.exc_info:
+                    record.msg = f'{record.exc_info[0].__name__}: {record.getMessage()} (详见 debug.log)'
+                    record.args = ()
+                    record.exc_info = record.exc_text = record.stack_info = None
+                elif record.levelno == logging.WARNING:
+                    message = record.getMessage().strip()
+                    key = (record.name, getattr(record, 'rx_warning_group', message))
+                    if hasattr(record, 'rx_warning_path'):
+                        self._warning_paths.setdefault(key, set()).add(record.rx_warning_path)
+                    self._warnings[key] = self._warnings.get(key, 0) + 1
+                    if self._warnings[key] > 1:
+                        return
+                    record.msg, record.args = message, ()
+            self._handler.handle(record)
 
     def message(self, message, *, console=True, level=logging.INFO):
         self.emit(logging.LogRecord('rx-met', level, '', 0, message, (), None))
@@ -519,7 +563,20 @@ class Execution:
                             except (OSError, ValueError):
                                 pass
                         self.record['outputs'][name] = identity
+                for (name, message), count in self._warnings.items():
+                    if count > 1:
+                        paths = sorted(self._warning_paths.get((name, message), ()))
+                        affected = f" | 涉及 {len(paths)} 处 " + ", ".join(paths[:3]) if paths else ""
+                        self.message(f'重复告警共 {count} 次 [{name}] {message.splitlines()[0]}{affected}',
+                                     console=False)
+                self.record['warning_count'] = sum(self._warnings.values())
+                if self.record['outputs']:
+                    self.message('制品 ' + ', '.join(self.record['outputs']), console=False)
+                self.message(f"状态 {self.record['status']} | 耗时 {self.record['elapsed_s']:.3f}s | "
+                             f"告警 {self.record['warning_count']} 次 | 制品 {len(self.record['outputs'])} 个",
+                             console=False)
                 self.save()
+                self.save_quantization()
                 if self.record['status'] == 'success':
                     if self.timestamp_output:
                         shutil.rmtree(self.root / '_work', ignore_errors=True)
@@ -530,7 +587,7 @@ class Execution:
                         except OSError:
                             pass
             finally:
-                self._handler.close()
+                self._close_logs()
                 self.closed = True
                 self._release_directory()
                 # Finalization proves _implicit holds no strong reference to
@@ -716,7 +773,7 @@ class _Tee:
             while '\n' in text:
                 line, text = text.split('\n', 1)
                 if line:
-                    run.message(line, console=False)
+                    run.message(line, console=False, level=logging.DEBUG if quiet else logging.INFO)
             pending[run] = text
             self._local.pending = pending
         return result
@@ -788,7 +845,7 @@ def _record_failure(run, error, *, finish=False):
             run.exception(error)
     except Exception as logging_error:
         if finish:
-            run._handler.close()
+            run._close_logs()
             run.closed = True
         with console_passthrough():
             builtins.print(f'[rx-met] 无法完成日志记录: {logging_error}', file=sys.stderr)
@@ -1040,7 +1097,9 @@ class _FileRelay(logging.Handler):
     def emit(self, record):
         run = active_run() or _implicit.get(_key())
         if run is not None and not run.closed:
-            run.emit(record)
+            diagnostic = copy.copy(record)
+            diagnostic.rx_diagnostic = True
+            run.emit(diagnostic)
 
 
 class _ConsoleFilter(logging.Filter):
@@ -1052,7 +1111,10 @@ class _ConsoleFilter(logging.Filter):
     def filter(self, record):
         if record.name != self.logger_name and not record.name.startswith(self.logger_name + '.'):
             return True
-        return _details.get() is not False and record.levelno >= self.minimum
+        minimum = self.minimum
+        if active_run() is not None and self.logger_name in ('Quant', 'ModelPreparer', 'ConnectedGraph', 'Winnow'):
+            minimum = max(logging.WARNING, minimum)
+        return _details.get() is not False and record.levelno >= minimum
 
 
 def attach_aimet_logger(logger):
@@ -1079,7 +1141,9 @@ def set_console_level(logger, level):
 
 class _Route(logging.Handler):
     def emit(self, record):
-        get_run().emit(record)
+        diagnostic = copy.copy(record)
+        diagnostic.rx_diagnostic = True
+        get_run().emit(diagnostic)
         if _details.get() is not False and record.levelno >= logging.INFO:
             with console_passthrough():
                 builtins.print(self.format(record), file=sys.stderr if record.levelno >= logging.WARNING else sys.stdout)

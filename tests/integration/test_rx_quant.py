@@ -246,12 +246,20 @@ class UnifiedTest(unittest.TestCase):
                         sim.model.cpu()
                     api.export_onnx_json(sim, run.exports, "conv")
                 self.assertNotIn("quantization_operator ", console.getvalue())
-                lines = (run.root / "run.log").read_text().splitlines()
-                header, = [json.loads(s.split("quantization_report ", 1)[1])
-                           for s in lines if "quantization_report {" in s]
+                summary = (run.root / "run.log").read_text()
+                self.assertEqual(summary.count("Node"), 1)
+                self.assertIn("INT32", summary)
+                header = json.loads((run.root / "quantization_report.json").read_text())
                 self.assertEqual(header["effective_config"], report["effective_config"])
-                node, = [json.loads(s.split("quantization_operator ", 1)[1])
-                         for s in lines if "quantization_operator {" in s]
+                self.assertEqual(header["events"][-1]["changed_nodes"], [])
+                self.assertFalse(header["events"][-1]["previous"])
+                node, = header["operators"].values()
+                calibrated = header["events"][0]["before_conversion"][node["node"]]
+                self.assertIn("scale", calibrated["params"]["weight"])
+                self.assertEqual(header["events"][0]["before_alignment"][node["node"]]["params"]["bias"]["bitwidth"], 8)
+                for role in ("weight", "bias"):
+                    self.assertEqual(len(node["params"][role]["scale"]), 2)
+                    self.assertEqual(node["params"][role]["zero_point"], [0, 0])
                 self.assertEqual(node["op_group"], "TE")
                 self.assertEqual(node["params"]["bias"]["requested_bitwidth"], 8)
                 self.assertEqual(node["params"]["bias"]["dtype"], "INT32")
@@ -305,9 +313,8 @@ class UnifiedTest(unittest.TestCase):
                         report = api.compute_encodings(
                             sim, [sample], on_stage_end=lambda stage, _: check(module, stage == "po2")
                         )
-                    lines = (run.root / "run.log").read_text().splitlines()
-                    entries = [json.loads(s.split("quantization_operator ", 1)[1])
-                               for s in lines if "quantization_operator {" in s]
+                    saved = json.loads((run.root / "quantization_report.json").read_text())
+                    entries = saved["operators"].values()
                     expected = sim.model if api is tq else sim
                     self.assertEqual({item["node"] for item in entries}, set(expected._rx_quantization_report))
                     native, = [item for item in entries if item["type"] == kind.upper()]

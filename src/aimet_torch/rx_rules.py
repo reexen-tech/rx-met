@@ -140,12 +140,24 @@ def _cast_outputs(mod, args, output):
     return output
 
 
+def registered_operator_types():
+    from aimet_torch.v2.nn import QuantizationMixin
+    from aimet_torch.v2.nn.fake_quant import _legacy_impl
+
+    return {_operator_type(cls) for registry in (QuantizationMixin, _legacy_impl.FakeQuantizationMixin)
+            for cls in registry.cls_to_qcls.values()}
+
+
 def _onnx_type(module):
-    for cls in type(module).__mro__:
+    return _operator_type(type(module))
+
+
+def _operator_type(module_type):
+    for cls in module_type.__mro__:
         names = map_torch_types_to_onnx.get(cls)
         if names:
             return names[0]
-    return type(module).__name__.removeprefix("Quantized")
+    return module_type.__name__.removeprefix("Quantized")
 
 
 def _make_grid(module, role, original, fields, default_bw, scheme=None, percentile=None,

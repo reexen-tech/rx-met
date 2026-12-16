@@ -7,7 +7,9 @@ RX-MET 在库内部自动创建运行记录，用户无需初始化 logger 或�
 <output_root>/
   20261027_105308_820401/
     run.log
+    debug.log
     run.json
+    quantization_report.json
     config/
     exports/
       <prefix>.onnx
@@ -39,7 +41,9 @@ configure_output(timestamp_output=False)
 ```text
 <output_root>/
   run.log
+  debug.log
   run.json
+  quantization_report.json
   config/
   exports/
   checkpoints/
@@ -48,7 +52,7 @@ configure_output(timestamp_output=False)
 
 - 默认值为 `True`；`configure_output(timestamp_output=True)` 或 `configure_output()` 恢复默认。
 - 参数只接受 `bool`。配置是当前进程的默认值，任务创建时保存快照，已开始的任务不变。
-- 固定目录模式重写 `run.log`、`run.json`，覆盖同名产物和配置快照；其他文件保留，根目录不会被清空。
+- 固定目录模式重写 `run.log`、`debug.log`、`run.json`、`quantization_report.json`，覆盖同名产物和配置快照。其他文件保留。
 - `run.json` 的 `output_config.timestamp_output` 记录实际策略，`outputs` 只记录本次产生或改写的产物。
 - `models/`、`datasets/` 和用户其他文件保留。固定模式不保留逐次运行历史，失败也会覆盖同名日志和已写出的产物。
 - 同一固定目录同时只允许一个任务写入，冲突时在覆盖日志前报错；不同目录的任务可以并行。
@@ -63,7 +67,9 @@ configure_output(timestamp_output=False)
 
 | 路径 | 内容 |
 | --- | --- |
-| `run.log` | 详细运行日志，独立于终端 verbose 设置 |
+| `run.log` | 执行进度、量化配置概览、节点表格、评估输出、告警汇总、错误原因和制品路径 |
+| `debug.log` | 每次运行自动生成，保存 AIMET 诊断、节点规则命中、原生算子详情、全部告警和异常堆栈 |
+| `quantization_report.json` | 最近一次逐算子配置、实际网格、校准与转换的数值变化和重载差异 |
 | `run.json` | 输出策略、状态、开始结束时间、工具与依赖版本、构建来源、配置快照和产物校验值 |
 | `config/` | JSON 配置快照；配置内容改变时保留另一份快照 |
 | `exports/` | 最终模型、编码及配套产物 metadata |
@@ -103,24 +109,35 @@ ONNX PTQ 示例默认读取当前工作目录 `output/quick_start_kws/gru/` 下�
 
 ## 逐算子量化报告
 
-在 `run.log` 搜索 `quantization_report` 查看阶段、框架、配置路径及节点总数，再用 `quantization_operator` 或节点名定位单行 JSON。报告只写入文件。整模型校准后再次导出时，相同配置只记录一次。重新校准或重载会产生新的报告。
+从 `run.log` 查看普通层的输入、输出、权重、bias 类型和原生 GRU/LSTM 的内部点表格。第一次展示全部节点，后续导出和恢复只打印变化数量和发生变化的节点。来源文件路径改变不算量化网格变化。
 
-- 普通节点的 `op_group`、`inputs`、`outputs`、`params` 表示实际分组和量化格式。关闭的端口显示浮点格式。对齐后若位宽发生变化，`requested_bitwidth` 是请求值，`bitwidth` 是实际值。
-- 原生节点的 `operator_config` 展开各内部点的位宽、符号、对称性和可用的参数粒度。`power_of_2` 表示实际原生策略。
-- `match` 给出命中的 JSON2 规则，`sources` 指向各属性的配置来源。没有显式规则时使用前端初值。状态位宽若来自 JSON2，检查 `sources.cell_state.bitwidth`。
+`quantization_report.json` 从运行开始就存在。通过 `execution_id` 和 `status` 与 `run.json` 核对。没有完成量化的任务可能只有空的 `operators` 和 `events`。该文件用于诊断，部署和恢复仍使用 `exports/` 下的 ONNX 与配套编码。
 
-在运行目录里可以按关键字筛选。
+| 字段 | 内容 |
+| --- | --- |
+| `base_config`、`node_config`、`effective_config` | 配置来源和最近一次生效的整网策略 |
+| `operators` | 以节点名为键的最新量化配置。普通层查看 `inputs`、`outputs`、`params`，原生层查看 `operator_config` |
+| `match`、`sources` | 节点命中的 JSON2 规则和各属性来源。JSON1、JSON2 路径前缀仅在报告头记录一次 |
+| `bitwidth`、`requested_bitwidth` | 当前实际位宽，以及实际值不同时的原始请求位宽 |
+| `scale`、`zero_point` | 已初始化整数网格的逐通道数值。双向循环层另有 `scale_reverse`、`zero_point_reverse` |
+| `events` | 每次整网校准、导出或 ONNX 重载的阶段、节点数、变化节点和差异 |
 
-```bash
-grep 'quantization_operator ' run.log
-grep 'quantization_operator .*"node":"lstms.0"' run.log
+变化以旧值保存。要还原校准状态，先从最新的 `operators` 开始，逆序应用后续事件中 `previous` 的旧值，再在目标校准事件内依次应用 `before_alignment`、`before_conversion`。字典按字段合并，数组整体替换，未出现的字段保持不变。未执行的步骤没有对应差异。可在运行目录用 Python 查看单个节点。
+
+```python
+import json
+from pathlib import Path
+
+report = json.loads(Path("quantization_report.json").read_text(encoding="utf-8"))
+print(report["effective_config"])
+for event in report["events"]:
+    print(event["stage"], event["changed_nodes"])
+print(report["operators"].get("lstms.0"))
 ```
 
 ## 日志与失败处理
 
-`verbose=False` 保持终端的简略行为，详细诊断仍写入 UTF-8 日志；`verbose=True`
-同时在终端显示详情。AIMET 各日志区域也接入同一个文件，终端级别与文件级别独立。
-完整流程捕获 Python stdout/stderr、警告和异常堆栈；进度条刷新字符不写入文件。
+四个文件无需额外参数。终端显示关键进度和结果，`verbose=False` 不会关闭 `debug.log`。同一告警在主日志中首次出现时提示，重复次数在结束时汇总。相同原因的配置告警还会列出涉及的配置路径样例，全部位置保存在调试日志。失败时先看 `run.log` 中的错误原因，再查看 `debug.log` 的堆栈。Python 进度条的刷新字符不写入日志。
 原生 C++/CUDA 直接写入操作系统文件描述符的文本不经过 Python 日志通路。
 
 已结束的任务不由全局历史索引长期持有；仍存活的模型或显式上下文继续保留其运行记录。

@@ -63,8 +63,8 @@ _REMOVED = {
     "default_bitwidth": "JSON1 defaults.activations and defaults.params",
     "layer_type_config": "JSON1 op_type",
     "default_config": "JSON1 defaults",
-    "hw_version": "removed AIMET hardware-version setting",
-    "strict_symmetric": "ordinary signed symmetric quantization",
+    "hw_version": "当前支持的算子规则",
+    "strict_symmetric": "普通有符号对称量化",
 }
 
 
@@ -100,7 +100,7 @@ def resolve_config_alias(value, legacy_value, name: str, legacy_name: str):
         return value
     if value is not None:
         raise TypeError(f"请只传一个配置参数（Specify only one of {name} and {legacy_name}）")
-    warnings.warn(f"{legacy_name} is deprecated; use {name} instead",
+    warnings.warn(f"{legacy_name} 已弃用（deprecated），请使用 {name}。",
                   DeprecationWarning, stacklevel=4)
     return legacy_value
 
@@ -110,12 +110,11 @@ def resolve_json1_path(config_file: str | PathLike[str] | None, *, argument_name
     if config_file is None:
         return None
     if not isinstance(config_file, (str, PathLike)):
-        raise TypeError(f"{argument_name} must be a JSON1 file path or None")
+        raise TypeError(f"{argument_name} 请填写 JSON1 文件路径或 None。")
     path = Path(config_file)
     if not path.is_file():
         raise FileNotFoundError(
-            f"{argument_name} {config_file!r} does not name a file. "
-            f"Omit {argument_name} to use the RX defaults."
+            f"{argument_name} 指定的 JSON1 文件不存在：{path.resolve()}。请修正路径或省略参数以使用内置设置。"
         )
     return path.resolve()
 
@@ -126,11 +125,13 @@ def read_document(source, label):
         return {}, label
     if isinstance(source, dict):
         return copy.deepcopy(source), label
-    path = Path(source)
+    path = Path(source).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} 文件不存在：{path}。请检查配置路径。")
     try:
         doc = _parse_json(path.read_text(encoding="utf-8"))
     except (UnicodeError, ValueError) as error:
-        raise ValueError(f"{path}: {error}") from error
+        raise ValueError(f"{label} 文件 {path} 无法解析，请检查 JSON 语法、重复键和数值。{error}") from error
     return _object(doc, str(path)), str(path)
 
 
@@ -146,6 +147,33 @@ def _path(path, key):
     return f"{path}[{json.dumps(key, ensure_ascii=False)}]"
 
 
+def _unknown(path, key, choices, kind="字段"):
+    choices = sorted(choices)
+    matches = difflib.get_close_matches(key, choices, n=1, cutoff=0.6)
+    hint = f"是否要填写 {matches[0]}？" if matches else "请核对名称、大小写及配置层级。"
+    raise ValueError(f"{_path(path, key)} 未知{kind} {key!r}。{hint}请修正或删除该项。")
+
+
+def _check_operator(name, path, extra_types):
+    import onnx
+
+    if name in extra_types or onnx.defs.has(name):
+        return
+    # Public configs can be reused between ONNX and Torch, including registered
+    # Torch modules without an ONNX mapping.
+    try:
+        from aimet_torch.rx_rules import registered_operator_types
+    except ModuleNotFoundError as error:
+        if error.name not in ("torch", "aimet_torch"):
+            raise
+        torch_types = set()
+    else:
+        torch_types = registered_operator_types()
+    if name not in torch_types:
+        known = {s.name for s in onnx.defs.get_all_schemas()} | torch_types | extra_types
+        _unknown(path, name, known, "算子类型")
+
+
 class Diagnostics:
     def __init__(self):
         self.messages = []
@@ -156,8 +184,10 @@ class Diagnostics:
         if item not in self._seen:
             self._seen.add(item)
             self.messages.append({"path": path, "reason": reason})
-            _LOG.warning("%s: %s", path, reason)
-            from .run_context import active_run
+            from .run_context import active_run, console_passthrough
+
+            with console_passthrough():
+                _LOG.warning("%s: %s", path, reason)
 
             run = active_run()
             if run is not None:
@@ -170,23 +200,21 @@ class Diagnostics:
                     (path, reason),
                     None,
                 )
+                record.rx_warning_group = reason
+                record.rx_warning_path = path
                 run.emit(record)
 
-    def keys(self, obj, allowed, path, fallback=None, fallback_path=None):
-        for key in _object(obj, path):
-            if key in allowed or _is_comment(key, obj[key]):
+    def keys(self, obj, allowed, path):
+        for key, value in _object(obj, path).items():
+            if key in allowed or _is_comment(key, value):
                 continue
-            hint = _REMOVED.get(key)
-            if not hint:
-                matches = difflib.get_close_matches(key, sorted(allowed), n=1)
-                hint = matches[0] if matches else None
-            suffix = f"; check {hint}" if hint else ""
-            if fallback and hint in fallback:
-                suffix += f"; inheriting {fallback_path}.{hint} = {fallback[hint]!r}"
-            self.warn(
-                _path(path, key),
-                f"unrecognized field; ignored, inheriting prior settings{suffix}",
-            )
+            if key == "per_channel_quantization" and (path.endswith(".defaults") or ".op_type." in path):
+                self.warn(_path(path, key), "旧字段已忽略，请改为 params.<参数角色>.per_channel_quantization。")
+                continue
+            if key in _REMOVED:
+                self.warn(_path(path, key), f"旧字段已停用，已忽略。请改用 {_REMOVED[key]}。")
+                continue
+            _unknown(path, key, allowed)
 
 
 class AimetConfigPath(str):
@@ -236,7 +264,7 @@ def _values(obj, fields, path, *, json1, vectors=False):
                     return _width(v, where)
                 if key.endswith("channel_axis"):
                     if type(v) is not int:
-                        raise ValueError(f"{where}: expected an integer channel axis")
+                        raise ValueError(f"{where} 通道轴请填写整数（expected an integer channel axis）。")
                     return v
                 return _flag(v, where, json1=json1)
 
@@ -262,7 +290,7 @@ def _roles(obj, path, diag, *, node=False):
             continue
         loc = _path(path, role)
         if role == "*" or role in _PARAM and not isinstance(spec, dict):
-            diag.warn(loc, "use a concrete parameter role; ignored")
+            diag.warn(loc, "请填写实际的参数角色，如 weight 或 bias。本项已忽略。")
             continue
         spec = _object(spec, loc)
         fields = {"is_quantized"} if node else _PARAM
@@ -277,21 +305,19 @@ def _kernels(obj, path, diag, *, default):
     if obj is None:
         return []
     if not isinstance(obj, list):
-        raise ValueError(f"{path}: expected a list of candidate kernels")
+        raise ValueError(f"{path} 请填写候选内核列表。")
     out = []
     for i, candidate in enumerate(obj):
         loc = f"{path}[{i}]"
         diag.keys(candidate, {"activation", "param"}, loc)
         item = {}
         incomplete = False
-        typo = bool(set(candidate) - {"activation", "param"} - _COMMENTS)
         for role in ("activation", "param"):
             spec = candidate.get(role)
             if spec is None:
                 continue
             rloc = f"{loc}.{role}"
             diag.keys(spec, {"bitwidth", "dtype"}, rloc)
-            typo |= bool(set(spec) - {"bitwidth", "dtype"} - _COMMENTS)
             if spec.get("bitwidth") is None and spec.get("dtype") is None:
                 continue
             width, dtype = spec.get("bitwidth"), spec.get("dtype")
@@ -299,7 +325,7 @@ def _kernels(obj, path, diag, *, default):
                 type(width) is not int or width not in (4, 8, 16, 32)
             ):
                 raise ValueError(
-                    f"{rloc}.bitwidth: unsupported kernel bitwidth {width!r}"
+                    f"{rloc}.bitwidth 请填写 4、8、16 或 32，实际为 {width!r}。"
                 )
             if dtype is not None:
                 dtype = _enum(dtype, ("int", "float"), f"{rloc}.dtype")
@@ -310,13 +336,7 @@ def _kernels(obj, path, diag, *, default):
         if not item and not incomplete:
             continue
         if incomplete or "activation" not in item or default and "param" not in item:
-            if typo:
-                diag.warn(
-                    loc,
-                    "incomplete kernel after unknown field; ignored candidate",
-                )
-                continue
-            raise ValueError(f"{loc}: incomplete kernel candidate")
+            raise ValueError(f"{loc} 候选内核不完整，请补齐 activation 和所需的 param 的 bitwidth、dtype。")
         out.append(item)
     return out
 
@@ -331,14 +351,11 @@ def _constraints(obj, path, diag):
     if any(
         type(n) not in (int, float) or not math.isfinite(n) for n in bounds.values()
     ):
-        raise ValueError(f"{path}: expected finite encoding bounds")
+        raise ValueError(f"{path} 编码上下界请填写有限数值。")
     if "min" not in bounds:
-        if set(obj) - {"min", "max"} - _COMMENTS:
-            diag.warn(path, "incomplete range after unknown field; ignored")
-            return None
-        raise ValueError(f"{path}: min is required")
+        raise ValueError(f"{path} 请填写编码下界 min（min is required）。")
     if bounds.get("max", math.inf) <= bounds["min"]:
-        raise ValueError(f"{path}: max must exceed min")
+        raise ValueError(f"{path} 上界须大于下界（max must exceed min）。")
     return bounds
 
 
@@ -377,7 +394,7 @@ def operator_group(op_type, *, groups=1, in_channels=None, weight_shape=None):
     return "VE" if in_channels == groups else "TE"
 
 
-def _parse_base(document, path, diag):
+def _parse_base(document, path, diag, *, extra_types=frozenset()):
     graph_fields = {
         "supergroups",
         "supergroup_pass_list",
@@ -390,7 +407,7 @@ def _parse_base(document, path, diag):
     if "params" in document:
         diag.warn(
             f"{path}.params",
-            "removed top-level params; migrate roles to defaults.params",
+            "顶层 params 已停用，请将参数角色移到 defaults.params。",
         )
     defaults = _object(document.get("defaults", {}), f"{path}.defaults")
     dp = f"{path}.defaults"
@@ -432,6 +449,7 @@ def _parse_base(document, path, diag):
     for name, rule in _object(document.get("op_type", {}), f"{path}.op_type").items():
         if _is_comment(name, rule):
             continue
+        _check_operator(name, f"{path}.op_type", extra_types)
         loc = _path(f"{path}.op_type", name)
         _reject_local_policy(rule, loc, path)
         diag.keys(
@@ -440,8 +458,6 @@ def _parse_base(document, path, diag):
             | _FLOAT_PORT
             | {"params", "supported_kernels", "encoding_constraints"},
             loc,
-            groups["activations"],
-            dp + ".activations",
         )
         spec = _values(
             rule, sorted(_PORT | _FLOAT_PORT), loc, json1=True, vectors=True
@@ -480,7 +496,7 @@ def _parse_base(document, path, diag):
             val = _flag(val, loc + "." + field, json1=True)
             if val is False:
                 raise ValueError(
-                    f"{loc}.{field}: only true is supported on a model boundary"
+                    f"{loc}.{field} 模型边界仅支持 true，也可省略（only true is supported on a model boundary）。"
                 )
             if val:
                 backend[key][field] = "True"
@@ -490,12 +506,12 @@ def _parse_base(document, path, diag):
         if raw is None:
             continue
         if not isinstance(raw, list):
-            raise ValueError(f"{path}.{key}: expected list")
+            raise ValueError(f"{path}.{key} 请填写列表（expected list）。")
         for i, item in enumerate(raw):
             loc = f"{path}.{key}[{i}]"
             if key == "supergroup_pass_list":
                 if not isinstance(item, str):
-                    raise ValueError(f"{loc}: expected pass name")
+                    raise ValueError(f"{loc} 请填写图处理名称字符串。")
                 backend[key].append(item)
             else:
                 diag.keys(item, {"op_list"}, loc)
@@ -507,8 +523,10 @@ def _parse_base(document, path, diag):
                         or not all(isinstance(k, str) for k in ops)
                     ):
                         raise ValueError(
-                            f"{loc}.op_list: expected at least two operator names"
+                            f"{loc}.op_list 请按连接顺序填写至少两个算子名称。"
                         )
+                    for op in ops:
+                        _check_operator(op, f"{loc}.op_list", extra_types)
                     backend[key].append({"op_list": ops})
     return groups, types, backend
 
@@ -665,14 +683,22 @@ class QuantizationRules:
     """Resolve one immutable pair of public configuration documents for one graph."""
 
     def __init__(
-        self, base_file=None, node_file=None, *, diagnostics=None, base_origin="JSON1"
+        self, base_file=None, node_file=None, *, diagnostics=None, base_origin="JSON1", operator_types=()
     ):
+        self.operator_types = frozenset(operator_types)
+        self.diagnostics = diagnostics or Diagnostics()
+        try:
+            self._load(base_file, node_file, base_origin)
+        except (ValueError, OSError, TypeError) as error:
+            self._report_error(error)
+            raise
+
+    def _load(self, base_file, node_file, base_origin):
         self.base, self.base_path = read_document(base_file, base_origin)
         self.nodes, self.node_path = read_document(node_file, "JSON2")
-        self.diagnostics = diagnostics or Diagnostics()
         self.op_groups = _parse_op_groups(self.base, self.base_path)
         self.defaults, self.op_types, self.backend = _parse_base(
-            self.base, self.base_path, self.diagnostics
+            self.base, self.base_path, self.diagnostics, extra_types=self.operator_types
         )
         self.calibration, self.power_of_2, self.bias_alignment = _parse_workflow_options(
             self.base, self.base_path, self.diagnostics
@@ -702,6 +728,53 @@ class QuantizationRules:
 
         self.recurrent = RecurrentRules(self)
 
+    def _report_error(self, error):
+        from .run_context import active_run, console_passthrough
+
+        run = active_run()
+        message = f"配置检查失败 | 配置错误 1 | 已停止加载。{error}"
+        with console_passthrough():
+            print(message, file=sys.stderr)
+        if run is not None:
+            summary = {"errors": 1, "warnings": len(self.diagnostics.messages), "error": str(error)}
+            run.record["config_check"] = summary
+            run.message("配置检查失败 | 配置错误 1 | 已停止加载", console=False)
+            run.message("config_check " + json.dumps(summary, ensure_ascii=False),
+                        console=False, level=logging.DEBUG)
+            run.exception(error)
+
+    def log_check(self, owner=None):
+        """Count rule matches, separately from the number of affected nodes."""
+        from .run_context import active_run, get_run
+
+        run = active_run() or (get_run(owner) if owner is not None else None)
+        if run is None or getattr(self, "_checked_run", None) == run.execution_id:
+            return
+        self._checked_run = run.execution_id
+        types = set(self.op_types)
+        names = set(self.names)
+        matched_types = len(types & self._types_seen)
+        matched_names = len(names & self._names_seen)
+        summary = {
+            "op_type": {"total": len(types), "matched": matched_types},
+            "layer_name_config": {"total": len(names), "matched": matched_names},
+            "selected_nodes": len(self._selected_rules),
+            "unmatched_types": sorted(types - self._types_seen),
+            "unmatched_rules": sorted(names - self._names_seen),
+            "warnings": len(self.diagnostics.messages),
+            "diagnostics": list(self.diagnostics.messages),
+            "errors": 0,
+        }
+        run.record["config_check"] = summary
+        run.save()
+        matched = matched_types + matched_names
+        run.message(f"配置检查 | JSON1 算子规则 {len(types)}（匹配 {matched_types}） | "
+                    f"JSON2 节点规则 {len(names)}（匹配 {matched_names}） | "
+                    f"成功匹配 {matched} | 未匹配 {len(types) + len(names) - matched} | "
+                    f"节点覆盖 {len(self._selected_rules)} 个 | 告警 {summary['warnings']} | 配置错误 0")
+        run.message("config_check " + json.dumps(summary, ensure_ascii=False),
+                    console=False, level=logging.DEBUG)
+
     @contextmanager
     def aimet_config_file(self, frontend=None):
         """Supply the legacy graph configurator only the fields it owns."""
@@ -712,7 +785,7 @@ class QuantizationRules:
             if not onnx.defs.has(key):
                 self.diagnostics.warn(
                     _path(self.base_path + ".op_type", key),
-                    "unrecognized graph configuration type; ignored",
+                    "此类型没有标准 ONNX 图规则，已跳过图级设置，继续应用端口规则。",
                 )
                 del config["op_type"][key]
         patterns = []
@@ -727,7 +800,7 @@ class QuantizationRules:
             if unknown:
                 self.diagnostics.warn(
                     f"{self.base_path}.supergroups[{index}].op_list",
-                    f"unrecognized types {unknown}; ignored group",
+                    f"当前前端不支持融合 {unknown}，已跳过该组合。",
                 )
             else:
                 patterns.append(group)
@@ -742,7 +815,7 @@ class QuantizationRules:
                 else:
                     self.diagnostics.warn(
                         f"{self.base_path}.supergroup_pass_list[{index}]",
-                        f"no {frontend} graph pass {name!r}; ignored",
+                        f"当前前端 {frontend} 未注册图处理 {name!r}，已跳过。",
                     )
             config["supergroup_pass_list"] = selected
         with tempfile.TemporaryDirectory(prefix="rx-met-rules-") as directory:
@@ -762,6 +835,7 @@ class QuantizationRules:
             node_file,
             diagnostics=self.diagnostics,
             base_origin=self.base_path,
+            operator_types=self.operator_types,
         )
 
     def match(self, name, aliases, parser):
@@ -794,18 +868,24 @@ class QuantizationRules:
         aliases = aliases or {}
         summary = {"source": self.node_path, "matches": len(self._selected_rules)}
         run.message("quantization_config_applied " + json.dumps(summary, ensure_ascii=False),
-                    console=verbose)
+                    console=verbose, level=logging.DEBUG)
         for name, rule in self._selected_rules.items():
             effect = report.get(aliases.get(name, name))
             if effect is None:
                 continue
             details = {"node": name, "rule": rule, "effective": effect}
             run.message("quantization_config_match " + json.dumps(details, ensure_ascii=False, default=str),
-                        console=verbose)
+                        console=False, level=logging.DEBUG)
+            if verbose:
+                from .run_context import console_passthrough
+                with console_passthrough():
+                    print(f"quantization_config_match {name} <- {rule}")
 
     def _parse_node_settings(self, key, raw):
         path = _path(self.node_path + ".layer_name_config", key)
         _reject_local_policy(raw, path, self.base_path)
+        self.diagnostics.keys(raw, _NODE | {"operator_config", "quantization_config", "quant_config",
+                                           "use_quantization", "default_config"}, path)
         rule = _values(raw, sorted(_NODE - {"params"}), path, json1=False, vectors=True)
         roles = _roles(raw.get("params", {}), path + ".params", self.diagnostics, node=True)
         if roles:
@@ -853,7 +933,7 @@ class QuantizationRules:
                         supported[role] = spec
                     else:
                         self.diagnostics.warn(_path(path + ".params", role),
-                                              f"no matching parameter in {name}; ignored")
+                                              f"节点 {name} 不存在该参数，请检查参数角色，已跳过。")
                 if supported:
                     candidate["params"] = supported
             for field in _INPUT_VECTOR:
@@ -864,7 +944,7 @@ class QuantizationRules:
                         port = input_roles[index] if index < len(input_roles) else "no matching port"
                         weight_alias = index == weight_operand and field in ("input_bitwidth", "input_signed")
                         if value is not None and port != "data" and not weight_alias:
-                            self.diagnostics.warn(f"{path}.{field}[{index}]", f"{name}: {port}; ignored")
+                            self.diagnostics.warn(f"{path}.{field}[{index}]", f"节点 {name} 无对应数据输入（{port}），已跳过。")
                             value = None
                         valid.append(value)
                     if any(v is not None for v in valid):
@@ -920,7 +1000,7 @@ class QuantizationRules:
                                 )
                                 self.diagnostics.warn(
                                     f"{origin}.{key}[{idx}]",
-                                    f"{name}: {input_roles[idx] if idx < len(dests) else 'no matching port'}; ignored",
+                                    f"节点 {name} 无对应数据端口，请检查输入下标，已跳过。",
                                 )
                             continue
                         dests[idx][dest_key] = v
@@ -939,7 +1019,7 @@ class QuantizationRules:
                             + ".params",
                             role,
                         ),
-                        f"no matching parameter in {name}; ignored",
+                        f"节点 {name} 不存在该参数，请检查参数角色，已跳过。",
                     )
         for role, fields in params.items():
             prefix = role if role in ("weight", "bias") else "param"
@@ -985,30 +1065,22 @@ class QuantizationRules:
 
     def finish(self):
         self.recurrent.finish()
-        for key, raw in self.names.items():
-            if raw and key not in self._names_seen:
+        for key in self.names:
+            if key not in self._names_seen:
                 self.diagnostics.warn(
                     _path(self.node_path + ".layer_name_config", key),
-                    "matched 0 nodes; ignored",
+                    "未匹配任何节点，已忽略。请检查实际节点名或通配符。",
                 )
         for key in self.defaults["params"].keys() - self._roles_seen:
             self.diagnostics.warn(
                 _path(self.base_path + ".defaults.params", key),
-                "matched 0 parameter roles; ignored",
+                    "未匹配任何参数，请检查角色名称，已忽略。",
             )
         for key, rule in self.op_types.items():
             if key not in self._types_seen:
-                import onnx
-
-                if (
-                    not rule
-                    and key not in self.backend["op_type"]
-                    and onnx.defs.has(key)
-                ):
-                    continue
                 self.diagnostics.warn(
                     _path(self.base_path + ".op_type", key),
-                    "matched 0 operator types; ignored",
+                    "当前模型未匹配该算子类型，已忽略。请核对建图后的算子类型。",
                 )
             else:
                 for role in rule.get("params", {}):
@@ -1018,5 +1090,5 @@ class QuantizationRules:
                                 _path(self.base_path + ".op_type", key) + ".params",
                                 role,
                             ),
-                            "matched 0 parameter roles; ignored",
+                            "该算子未匹配此参数，请检查角色名称，已忽略。",
                         )

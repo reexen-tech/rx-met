@@ -365,7 +365,7 @@ def _run_onnx_ptq(run, args) -> None:
 
     # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时可省略此步骤。
     with stage("节点级量化覆盖（可选）", timings):
-        apply_node_override_config(sim, node_override_config_file=args.node_overrides)
+        apply_node_override_config(sim, node_override_config_file=args.node_overrides, verbose=False)
 
     # 可选回调用独立样本比较各阶段。只关心最终模型时可省略 on_stage_end。
     evaluations = {"fp32": fp32_evaluation}

@@ -110,7 +110,7 @@ ONNX 示例从 Speech Commands v0.02 抽样并提取 MFCC，数据集和前处�
 默认输出根目录为当前运行目录下的 `output/quick_start_onnx_ptq/`，可用
 `--output-dir` 覆盖。每次量化在该根目录下创建北京时间运行目录，
 格式为 `YYYYMMDD_HHMMSS_ffffff`，例如 `20261027_105308_820401`。
-产物写入其中的 `exports/`，日志和运行信息写入 `run.log`、`run.json`。
+产物写入其中的 `exports/`，简报、调试日志、运行记录和量化详情分别写入 `run.log`、`debug.log`、`run.json`、`quantization_report.json`。
 自动生成的校准与验证 MFCC 分别写入 `mfcc_feeds/calib/` 和 `mfcc_feeds/val/`，标签记录在 `mfcc_feeds/manifest.json`。
 
 命令退出码为 0，日志输出“量化流程完成”及 metadata 路径，并生成下述配套文件，

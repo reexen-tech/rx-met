@@ -232,6 +232,7 @@ def create_onnx_ptq_sim(
     rules = QuantizationRules(
         resolve_json1_path(base_config_file, argument_name="base_config_file"),
         node_override_config_file,
+        operator_types=(node.op_type for node in original_model.graph.node),
     )
     get_run().snapshot_config(node_override_config_file, "config_file")
     return _create_onnx_ptq_sim_from_rules(
@@ -421,10 +422,12 @@ def load_onnx_ptq_artifacts(
         percentile_value = calibration.get(
             "percentile_value", calibration.get("percentile", constructor.get("percentile_value"))
         )
+    operator_types = {node.op_type for node in model.graph.node}
     if snapshot is None:
-        rules = QuantizationRules(resolve_json1_path(base_config_file, argument_name="base_config_file"))
+        rules = QuantizationRules(resolve_json1_path(base_config_file, argument_name="base_config_file"),
+                                  operator_types=operator_types)
     else:
-        rules = QuantizationRules(snapshot["base"], snapshot["nodes"])
+        rules = QuantizationRules(snapshot["base"], snapshot["nodes"], operator_types=operator_types)
         get_run().snapshot_config(rules.nodes, "config_file")
     if saved:
         rules.power_of_2 = saved["power_of_2"]

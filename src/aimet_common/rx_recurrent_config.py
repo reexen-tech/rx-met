@@ -7,7 +7,7 @@ import math
 
 from .rx_config import (
     Diagnostics, WORKFLOW_DEFAULTS, _is_comment, _enum, _flag, _object, _parse_base, _parse_json,
-    _parse_workflow_options, _path, _workflow_value,
+    _parse_workflow_options, _path, _unknown, _workflow_value,
     read_document,
 )
 
@@ -69,8 +69,8 @@ def merge_native(base, override, *, conflict=None, prefix=""):
         elif conflict and key in result and result[key] != value:
             first, second = conflict
             raise ValueError(
-                f"Conflicting native settings: {first}{path}={result[key]!r}, "
-                f"{second}{path}={value!r}; put type settings in JSON1 or use a named exception"
+                f"原生配置冲突（Conflicting native settings）{first}{path}={result[key]!r}，"
+                f"{second}{path}={value!r}。请统一 JSON1 类型配置，或在 JSON2 使用命名节点例外。"
             )
         else:
             result[key] = value
@@ -91,7 +91,7 @@ def _point_spec(kind, key):
 def _point_value(attr, value, path):
     if attr == "bitwidth":
         if type(value) is not int or not 1 <= value <= 32:
-            raise ValueError(f"{path}: unsupported native bitwidth {value!r}")
+            raise ValueError(f"{path} 原生量化位宽请填写 1 到 32 的整数，实际为 {value!r}。")
         return value
     if attr in _GRANULARITIES:
         return _enum(value, _GRANULARITIES[attr], path)
@@ -114,12 +114,15 @@ def _normalize_sign(attrs, path):
     return attrs
 
 
-def _validate_named_points(data, path):
+def _validate_named_points(data, path, diag):
     for key, attrs in _object(data, path).items():
         allowed = _point_spec("GRU", key)[1] | _point_spec("LSTM", key)[1]
-        if not allowed:
+        if _is_comment(key, attrs):
             continue
+        if not allowed:
+            _unknown(path, key, _POINTS["GRU"] | _POINTS["LSTM"] | set(_GRU_ALIASES), "原生量化点")
         loc = _path(path, key)
+        diag.keys(attrs, allowed, loc)
         for attr, value in _normalize_sign(_object(attrs, loc), loc).items():
             if attr in allowed and value is not None:
                 _point_value(attr, value, _path(loc, attr))
@@ -133,8 +136,8 @@ def _native_points(kind, data, path, diag):
         name, allowed = _point_spec(kind, key)
         loc = _path(path, key)
         if not allowed:
-            diag.warn(loc, f"unknown {kind} quantization point; inherited")
-            continue
+            _unknown(path, key, _POINTS[kind] | (set(_GRU_ALIASES) if kind == "GRU" else set()),
+                     f"{kind} 量化点")
         diag.keys(attrs, allowed, loc)
         attrs = _normalize_sign(attrs, loc)
         item = {}
@@ -144,9 +147,9 @@ def _native_points(kind, data, path, diag):
             at = _path(loc, attr)
             v = _point_value(attr, v, at)
             if attr == "bitwidth" and kind == "LSTM" and name in _PARAMS and v < 2:
-                raise ValueError(f"{at}: unsupported native bitwidth {v!r}")
+                raise ValueError(f"{at} LSTM 参数位宽请填写 2 到 32 的整数，实际为 {v!r}。")
             if name in _PARAMS and attr == "is_symmetric" and v is False:
-                raise ValueError(f"{at}: GRU weight and bias calibration requires symmetry")
+                raise ValueError(f"{at} GRU 权重和 bias 仅支持对称校准，请设为 true。")
             if kind == "GRU" and attr == "granularity":
                 attr, v = "quantization_granularity", v.upper()
             if attr in item and item[attr] != v:
@@ -174,7 +177,7 @@ def _quantization_settings(raw, path, diag):
                 at,
             )
         elif type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-            raise ValueError(f"{at}: invalid Po2 tolerance")
+            raise ValueError(f"{at} Po2 容差须为非负有限数，实际为 {value!r}。")
         settings[key] = value
 
     if raw.get("is_quantized") is not None:
@@ -205,7 +208,7 @@ def _legacy_gru_settings(raw, path, diag):
     if "default_config" not in raw:
         return {}
     loc = path + ".default_config"
-    diag.warn(loc, "deprecated field. Use quantization_config")
+    diag.warn(loc, "旧字段（deprecated），请改用 quantization_config。")
     config = raw["default_config"]
     aliases = {"disable_quantization", "use_po2_scale", "use_pot2_scale"}
     policy = {"po2_method", "po2_tolerance"}
@@ -241,7 +244,7 @@ def _legacy_lstm_settings(raw, path, diag):
     if "quant_config" not in raw:
         return settings, points, expanded
     loc = path + ".quant_config"
-    diag.warn(loc, "deprecated field. Use quantization_config and operator_config")
+    diag.warn(loc, "旧字段（deprecated），请改用 quantization_config 和 operator_config。")
     config = raw["quant_config"]
     if isinstance(config, str):
         if config.lstrip().startswith("{"):
@@ -424,7 +427,7 @@ class RecurrentRules:
                     raw["quantization_config"], loc + ".quantization_config", rules.diagnostics
                 )
             if "operator_config" in raw:
-                _validate_named_points(raw["operator_config"], loc + ".operator_config")
+                _validate_named_points(raw["operator_config"], loc + ".operator_config", rules.diagnostics)
 
     @staticmethod
     def _record_sources(sources, section, prefix):
@@ -475,7 +478,7 @@ class RecurrentRules:
                     ", ".join(_path(path, kind + "_config") for path, source in
                               zip((self.rules.base_path, self.rules.node_path), self.source_sections)
                               if source[kind + "_config"]),
-                    "matched 0 native nodes; no instance to configure"
+                    f"当前模型中没有可配置的 {kind} 节点，已忽略此规则。"
                 )
 
     def snapshot(self):

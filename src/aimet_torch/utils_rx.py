@@ -422,7 +422,7 @@ def apply_power_of_2_workflow(sim_model, method: str | None = None, tolerance: f
             print("原生 GRU/LSTM 的实际 Po2 编码已同步并通过验证")
         if not generic_targets and not native_targets:
             print("没有启用的量化目标，Po2 工作流不适用")
-        detailed_issues = compare_quantizers(before_po2_info, after_po2_info)
+        detailed_issues = compare_quantizers(before_po2_info, after_po2_info, show_details=verbose)
     results['issues'] = detailed_issues if verbose else []
     return results
 

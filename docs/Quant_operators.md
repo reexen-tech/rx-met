@@ -82,7 +82,7 @@ pprint(report["encoder_relu"])  # 换成模型中的实际名称
 
 原生循环层使用 `is_quantized` 查看整层开关，使用 `config` 查看合并后的显式设置。遇到规则未命中的告警，先核对报告中的实例名或 `type`。 [普通激活字段](Quant_config.md#普通激活字段) · [原生循环层字段](Quant_config.md#quantgru-和-quantlstm)
 
-在 `run.log` 查找 `quantization_operator` 可检查全部节点的生效配置及字段来源。`quantization_config_match` 仅记录命中的 JSON2 规则。ONNX 的 `run_onnx_ptq` 还会在 `.meta.json` 中保存 `quantization_report`。 [配置校验与生效记录](Quant_config.md#配置校验与生效记录)
+在 `run.log` 查找节点名查看实际量化格式，`quantization_report.json` 的 `operators` 保存完整配置和字段来源。`debug.log` 中的 `quantization_config_match` 记录命中的 JSON2 规则。ONNX 的 `run_onnx_ptq` 还会在 `.meta.json` 中保存 `quantization_report`。 [配置校验与生效记录](Quant_config.md#配置校验与生效记录)
 
 ## PyTorch 普通算子
 

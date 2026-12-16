@@ -14,7 +14,9 @@
 
 示例脚本用 `--base-config` 和 `--node-override-config` 指定配置路径。自己编写脚本时，将 JSON1 路径传给 `QuantizationSimModel(..., base_config_file=...)`。需要节点例外时，再调用 `apply_node_override_config(sim, node_override_config_file=...)`。省略 JSON1 路径时使用内置规则。
 
-整数 QuantSim 默认启用原生循环层。LSTM 的 `cell_state` 继承全局输出激活格式，单独统计 scale 和零点。随附 JSON2 将 `lstms.0` 的状态覆盖到 16 位。在 `run.log` 搜索 `quantization_operator` 可核对每个节点实际使用的配置。
+校准前检查终端的“配置检查”汇总。算子类型或字段拼写错误会停止加载，并提示相近名称。合法算子、节点名或通配符未匹配时会告警并继续。详细规则见[配置校验与生效记录](../../docs/Quant_config.md#配置校验与生效记录)。
+
+整数 QuantSim 默认启用原生循环层。LSTM 的 `cell_state` 继承全局输出激活格式，单独统计 scale 和零点。随附 JSON2 将 `lstms.0` 的状态覆盖到 16 位。在 `run.log` 搜索节点名查看量化格式。在 `quantization_report.json` 的 `operators` 中查看每个节点的配置来源和实际编码。
 
 [九种算子的 JSON 示例](../../docs/Quant_config.md#常用算子填写示例) · [字段与取值](../../docs/Quant_config.md) · [算子名称索引](../../docs/Quant_operators.md) · [示例运行方式](../README.md)
 

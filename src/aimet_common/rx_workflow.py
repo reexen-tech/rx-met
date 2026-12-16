@@ -6,7 +6,7 @@ from itertools import chain
 
 from .rx_config import effective_config, quantization_config_hint
 from .run_context import logged_operation
-from .rx_report import log_quantization_report
+from .rx_report import log_quantization_report, operator_snapshot
 
 
 def _restore_native(module, state, po2_enabled):
@@ -43,6 +43,7 @@ class Workflow:
     @logged_operation
     def compute(self, calibration_data, *, on_stage_end=None, **options):
         sim = self.sim
+        self.model._rx_quantization_rules.log_check()
         config = effective_config(self.model._rx_quantization_rules, **sim._rx_calibration, **options)
         power, bias = config["power_of_2"], config["bias_alignment"]
         po2, align = power["enabled"], bias["enabled"]
@@ -69,6 +70,8 @@ class Workflow:
         self.calibrate(chain((first,), samples))
         self.validate()
         stage("calibration")
+        calibrated = operator_snapshot(sim) if po2 or align else None
+        converted = None
         with ExitStack() as rollback:
             native = []
             if po2:
@@ -93,6 +96,8 @@ class Workflow:
                     raise RuntimeError(f"Po2 转换校验失败，请检查{quantization_config_hint(self.model)}"
                                        "中的 defaults.power_of_2.method 和 tolerance。")
             stage("power_of_2", po2)
+            if po2 and align:
+                converted = operator_snapshot(sim)
             if align:
                 report["bias_align"] = self.align(bias["bitwidth"])
             stage("bias_alignment", align)
@@ -103,7 +108,8 @@ class Workflow:
         sim._rx_before_native_po2 = native
         sim._rx_effective_config = deepcopy(config)
         sim._rx_calibration_incomplete = False
-        log_quantization_report(sim, "compute_encodings")
+        log_quantization_report(sim, "compute_encodings", workflow=report,
+                                calibrated=calibrated, converted=converted)
         return report
 
     def reset_bias(self):

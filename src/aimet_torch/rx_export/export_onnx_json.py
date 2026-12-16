@@ -27,7 +27,7 @@ import torch
 from aimet_common.compiler_encoding_coverage import attach_compiler_encoding_coverage
 from aimet_common.compiler_encodings import finalize_compiler_encodings
 from aimet_common.rx_config import quantization_config_hint
-from aimet_common.run_context import logged_export, log_print as print
+from aimet_common.run_context import log_details, logged_export, log_print as print
 from .custom_gru_onnx import (
     ensure_custom_gru_op_registered,
     replace_optimized_gru_modules,
@@ -106,10 +106,12 @@ def _postprocess_with_retry(
         )
 
     try:
-        _postprocess_and_verify("first")
+        with log_details(False):
+            _postprocess_and_verify("first")
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ 第一次后处理失败：{e}，尝试再次后处理…")
-        _postprocess_and_verify("second")
+        with log_details(False):
+            _postprocess_and_verify("second")
 
 
 # ---------- Public API ----------

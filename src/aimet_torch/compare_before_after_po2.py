@@ -109,7 +109,7 @@ def safe_reciprocal(value):
     return _calc(value)
 
 
-def compare_quantizers(before_list, after_list):
+def compare_quantizers(before_list, after_list, *, show_details=True):
     """Compare matching snapshots; an absent generic branch has no differences."""
     before_names = [item['name'] for item in before_list]
     after_names = [item['name'] for item in after_list]
@@ -146,7 +146,7 @@ def compare_quantizers(before_list, after_list):
                 issues.append(f"{name}: max向下移动了！{before['max']:.6f} -> {after['max']:.6f}")
         
         # 打印前几个详细对比（示例）
-        if i < 5:
+        if show_details and i < 5:
             print(f"\n[{i+1}] {name}:")
             print(f"  {'':20s} {'修改前':>25s} {'修改后':>25s}")
             print(f"  {'Qmin':20s} {before['qmin']:>25d} {after['qmin']:>25d}")
