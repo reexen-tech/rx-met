@@ -1,6 +1,6 @@
 {
   "description": "节点级量化配置，用于按节点设置混合精度和量化开关。省略的属性继承基础规则。",
-  "common": "使用准备后的 Torch 模块名或 ONNX 节点名。精确名优先，通配规则按文件顺序取首条有效匹配。",
+  "common": "使用准备后的 Torch 模块名或 ONNX 节点名。is_quantized 控制整个节点，params.<角色>.is_quantized 只控制指定参数。精确名优先，通配规则按文件顺序取首条有效匹配。",
   "layer_name_config": {
     "convs.0.conv": {
       "output_bitwidth": 16

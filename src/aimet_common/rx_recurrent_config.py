@@ -426,6 +426,13 @@ class RecurrentRules:
                 self.named_settings[name] = _quantization_settings(
                     raw["quantization_config"], loc + ".quantization_config", rules.diagnostics
                 )
+            switch = rules._ordinary[name].get("is_quantized")
+            if switch is not None:
+                settings = self.named_settings.setdefault(name, {})
+                if settings.get("use_quantization", switch) != switch:
+                    raise ValueError(f"{loc}.is_quantized 与 {loc}.quantization_config 的整层开关冲突，"
+                                     "请只保留节点的 is_quantized。")
+                settings["use_quantization"] = switch
             if "operator_config" in raw:
                 _validate_named_points(raw["operator_config"], loc + ".operator_config", rules.diagnostics)
 
@@ -448,7 +455,7 @@ class RecurrentRules:
         def parse(key, raw):
             section, expanded = _section(
                 kind,
-                raw,
+                {k: v for k, v in raw.items() if k not in ("is_quantized", "disable_quantization")},
                 _path(rules.node_path + ".layer_name_config", key),
                 rules.diagnostics,
                 settings=self.named_settings.get(key),

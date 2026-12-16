@@ -5,7 +5,7 @@ from copy import deepcopy
 from itertools import chain
 
 from .rx_config import effective_config, quantization_config_hint
-from .run_context import logged_operation
+from .run_context import get_run, logged_operation
 from .rx_report import log_quantization_report, operator_snapshot
 
 
@@ -35,14 +35,41 @@ def check_exportable(sim):
         raise RuntimeError("上次整模型校准未完成，请重新运行 compute_encodings 后再导出。")
 
 
+def _batch_size(sample):
+    """Infer a leading batch axis only when all non-scalar inputs agree."""
+    if isinstance(sample, dict):
+        values = sample.values()
+    elif isinstance(sample, tuple):
+        values = sample
+    else:
+        values = (sample,)
+    shapes = [value.shape for value in values if getattr(value, "ndim", 0)]
+    if not shapes or not any(len(shape) > 1 for shape in shapes):
+        return None
+    sizes = {int(shape[0]) for shape in shapes}
+    return sizes.pop() if len(sizes) == 1 else None
+
+
+def _count_inputs(samples, counts):
+    for sample in samples:
+        size = _batch_size(sample)
+        counts["batches"] += 1
+        if size is None:
+            counts["samples"] = None
+        elif counts["samples"] is not None:
+            counts["samples"] += size
+        yield sample
+
+
 class Workflow:
     def __init__(self, sim, model):
         self.sim = sim
         self.model = model
 
-    @logged_operation
+    @logged_operation(owner_attr="sim")
     def compute(self, calibration_data, *, on_stage_end=None, **options):
         sim = self.sim
+        run = get_run()
         self.model._rx_quantization_rules.log_check()
         config = effective_config(self.model._rx_quantization_rules, **sim._rx_calibration, **options)
         power, bias = config["power_of_2"], config["bias_alignment"]
@@ -54,21 +81,34 @@ class Workflow:
             stages.append(dict(name=name, status="completed" if enabled else "skipped",
                                reason=None if enabled else f"defaults.{name}.enabled=false"))
 
-        if align:
-            self.preflight()
-        samples = iter(calibration_data)
-        try:
-            first = next(samples)
-        except StopIteration:
-            raise ValueError("校准数据为空，请至少提供一个模型输入。") from None
+        counts = report["calibration"] = {"batches": 0, "samples": 0}
+        with run.step("calibration", "整模型校准") as calibration:
+            calibration["counts"] = counts
+            if align:
+                self.preflight()
+            samples = iter(calibration_data)
+            try:
+                first = next(samples)
+            except StopIteration:
+                raise ValueError("校准数据为空，请至少提供一个模型输入。") from None
 
-        self.reset_bias()
-        _reset_native(getattr(sim, "_rx_before_native_po2", ()))
-        sim._rx_before_native_po2 = ()
-        sim._rx_calibration_incomplete = True
-        sim._rx_effective_config = None
-        self.calibrate(chain((first,), samples))
-        self.validate()
+            self.reset_bias()
+            _reset_native(getattr(sim, "_rx_before_native_po2", ()))
+            sim._rx_before_native_po2 = ()
+            sim._rx_calibration_incomplete = True
+            sim._rx_effective_config = None
+            try:
+                self.calibrate(_count_inputs(chain((first,), samples), counts))
+                self.validate()
+            except Exception:
+                # An incomplete grid must not obscure the original calibration error.
+                try:
+                    log_quantization_report(sim, "calibration_failed", workflow=report)
+                except Exception as error:
+                    run.message(f"无法记录中断时的量化状态：{error}", console=False)
+                raise
+            count = counts["samples"] if counts["samples"] is not None else "无法从输入形状推断"
+            run.message(f"校准样本 {count} | 前向批次 {counts['batches']}")
         stage("calibration")
         calibrated = operator_snapshot(sim) if po2 or align else None
         converted = None
@@ -86,24 +126,29 @@ class Workflow:
                 try:
                     if align:
                         report["ptq_bias_align"] = self.align(bias["bitwidth"])
-                    on_stage_end("ptq", sim)
+                    with run.step("evaluate_ptq", "评估回调 PTQ"):
+                        on_stage_end("ptq", sim)
                 finally:
                     if align:
                         self.restore_bias()
             if po2:
-                report["po2"] = self.convert(power["method"], power["tolerance"])
-                if not report["po2"]["all_power_of_2"]:
-                    raise RuntimeError(f"Po2 转换校验失败，请检查{quantization_config_hint(self.model)}"
-                                       "中的 defaults.power_of_2.method 和 tolerance。")
+                with run.step("power_of_2", "Power-of-2 转换"):
+                    report["po2"] = self.convert(power["method"], power["tolerance"])
+                    if not report["po2"]["all_power_of_2"]:
+                        raise RuntimeError(f"Po2 转换校验失败，请检查{quantization_config_hint(self.model)}"
+                                           "中的 defaults.power_of_2.method 和 tolerance。")
             stage("power_of_2", po2)
             if po2 and align:
                 converted = operator_snapshot(sim)
             if align:
-                report["bias_align"] = self.align(bias["bitwidth"])
+                with run.step("bias_alignment", "普通层 bias 对齐"):
+                    report["bias_align"] = self.align(bias["bitwidth"])
             stage("bias_alignment", align)
             self.validate()
             if on_stage_end is not None:
-                on_stage_end("po2" if po2 else "ptq", sim)
+                name = "po2" if po2 else "ptq"
+                with run.step("evaluate_" + name, "评估回调 " + ("Po2" if po2 else "PTQ")):
+                    on_stage_end(name, sim)
             rollback.pop_all()
         sim._rx_before_native_po2 = native
         sim._rx_effective_config = deepcopy(config)

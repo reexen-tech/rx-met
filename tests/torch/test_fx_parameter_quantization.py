@@ -45,6 +45,17 @@ class Affine(nn.Module):
         return x * self.weight.view(1, -1, 1, 1) + self.bias.view(1, -1, 1, 1)
 
 
+class CustomParameters(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.mean_weight = nn.Parameter(torch.tensor([.1, .2, .3]))
+        self.var_weight = nn.Parameter(torch.tensor([.5, .6, .7]))
+        self.bias1 = nn.Parameter(torch.tensor([.4, .5, .6]))
+
+    def forward(self, x):
+        return (x - self.mean_weight) * self.var_weight + self.bias1
+
+
 class SchemeModel(nn.Module):
     def __init__(self):
         super().__init__()
@@ -57,6 +68,49 @@ class SchemeModel(nn.Module):
 
 
 class FxParameterQuantizationTest(unittest.TestCase):
+    def test_unknown_parameter_owner_does_not_guess_roles(self):
+        from aimet_torch import rx_quant as api
+        from aimet_common.rx_report import operator_snapshot, _coverage
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "base.json"
+            path.write_text(json.dumps({
+                "defaults": {"params": {"weight": {"is_quantized": False},
+                                         "bias": {"is_quantized": False},
+                                         "var_weight": {"is_quantized": False}}},
+                "op_group": {"TE": {"is_quantized": True}, "VE": {"is_quantized": False}},
+            }))
+            x = torch.randn(2, 3)
+            prepared = prepare_model(nn.Sequential(CustomParameters()).eval())
+            with self.assertLogs("rx_met.config", level="WARNING") as log:
+                sim = api.QuantizationSimModel(prepared, x, base_config_file=path)
+            self.assertIn("无法判断 TE/VE", "\n".join(log.output))
+            message, = [s for s in log.output if "无法判断 TE/VE" in s and "bias1" in s]
+            hint = json.loads(message.split("示例：", 1)[1])
+            self.assertEqual(hint, {"layer_name_config": {"0": {"is_quantized": False}}})
+            owner = sim.model.get_submodule("0")
+            self.assertIsNone(owner.param_quantizers["var_weight"])
+            self.assertIsNotNone(owner.param_quantizers["mean_weight"])
+            self.assertIsNotNone(owner.param_quantizers["bias1"])
+            api.compute_encodings(sim, [x])
+            entries = operator_snapshot(sim)
+            entry = entries["0"]
+            self.assertEqual(entry["op_group"], "UNKNOWN")
+            self.assertEqual(entry["json2_key"], "0")
+            self.assertEqual(entry["status"], "PARTIAL")
+            self.assertEqual(entry["sources"]["params"]["bias1"]["is_quantized"], "frontend")
+            self.assertTrue(entry["params"]["bias1"]["is_quantized"])
+            coverage = _coverage(entries)
+            self.assertEqual(coverage["points"]["other_params"]["enabled"], 2)
+            self.assertEqual(coverage["points"]["other_params"]["disabled"], 1)
+            self.assertEqual(coverage["excluded"]["parameter"], 3)
+            api.apply_node_override_config(sim, {"layer_name_config": {
+                entry["json2_key"]: {"params": {"bias1": {"is_quantized": False}}}}}, verbose=False)
+            self.assertIsNone(owner.param_quantizers["bias1"])
+            self.assertIsNotNone(owner.param_quantizers["mean_weight"])
+            api.apply_node_override_config(sim, hint, verbose=False)
+            self.assertTrue(all(q is None for q in owner.param_quantizers.values()))
+
     def test_auto_created_parameters_follow_selected_scheme(self):
         cases = (
             ('tf', MinMaxEncodingAnalyzer),

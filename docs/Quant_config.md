@@ -34,7 +34,7 @@ rx-met 通过 Python API 提供量化功能。PyTorch v2 和 ONNX PTQ 使用同�
 
 每组只接受 `is_quantized`。设为 `false` 时，组内普通算子的输入、输出和参数量化默认关闭。`true`、`null` 或省略时沿用已有设置，包括在 `defaults` 中关闭的端口。`op_type` 和 JSON2 可以逐项重新启用量化。位宽、符号、粒度、校准和 bias 对齐沿用原有配置。
 
-TE 包含普通卷积、非深度分组卷积、MatMul 和 Gemm（含 Linear）。深度卷积和其他普通算子归 VE。原生 GRU/LSTM 使用各自的 `quantization_config.is_quantized`。详见[分组判定和覆盖示例](TE_VE_quantization_plan.md)。
+普通卷积、非深度分组卷积、MatMul 和 Gemm（含 Linear）归 TE。深度卷积和其他已识别的普通计算归 VE。无法归类时标为 `UNKNOWN`，给出告警并沿用 `defaults` 和前端初值。原生 GRU/LSTM 继续独立启停。详见[分组判定和覆盖示例](TE_VE_quantization_plan.md)。
 
 ## 校准与转换设置
 
@@ -229,6 +229,22 @@ Tanh 输出包含负值，采用有符号对称 8 位。该输出规则也适用
 | `is_symmetric` | `true` 使用对称标定，`false` 使用非对称标定。 | `true` |
 | `per_channel_quantization` | `true` 在该算子支持的参数通道轴上逐通道设置量化参数，`false` 使用逐张量设置。 | `true` |
 
+遇到 `UNKNOWN` 分组时，告警会给出 JSON2 可用的精确节点键。将对应规则合并到 `layer_name_config`，再检查该节点的实际量化状态。详见[用 JSON2 调整未知节点](TE_VE_quantization_plan.md#用-json2-调整未知节点)。
+
+### 自定义参数
+
+普通参数按前端识别的角色名精确匹配。Torch 中的 `bias1`、`mean_weight`、`var_weight` 不会按名称后缀自动归入 `bias` 或 `weight`。例如只关闭 `defaults.params.bias.is_quantized` 时，自动创建的 `bias1` 量化器仍可能开启。ONNX 使用图中识别出的语义角色，初始化器名为 `bias1` 的卷积偏置仍可对应 `bias`。
+
+检查 `run.log` 的 `Other params` 和 `quantization_report.json` 的 `operators.<节点名>.sources.params.<角色>.is_quantized`。`frontend` 表示开关取自前端初值。仅关闭某个实际参数，可按参数持有者的名称在 JSON2 填写规则。
+
+```json
+{
+  "layer_name_config": {
+    "encoder.norm": {"params": {"bias1": {"is_quantized": false}}}
+  }
+}
+```
+
 ### JSON1 类型规则示例
 
 这份 JSON1 先关闭常见普通量化点，再为 Conv 启用 A16W8 和 bias 量化。未整数量化的输入使用 BF16 评估，输出使用缺省的 FP32。原生 GRU 单独设置为 16 位输入和输出、8 位权重，其余内部点继承适用的类型和全局配置，没有对应配置时保留实例初值。
@@ -309,12 +325,14 @@ Conv 仅启用 W8 权重时，在 `op_type.Conv` 关闭输入、输出的整数�
 
 | JSON2 字段 | 作用 |
 | --- | --- |
-| `disable_quantization` | `true` 关闭该节点自身的普通输入、输出和参数量化。在同一规则里显式开启其中任一项会报冲突。`false` 与省略等效。 |
+| `is_quantized` | `false` 关闭整个节点的量化。`true` 允许普通节点参与量化，即使其分组已关闭，具体端口和参数仍按各自的规则决定。省略或 `null` 继承上一级。 |
 | `params.<角色>.is_quantized` | 单独开启或关闭指定参数角色。 |
 | `weight_bitwidth`、`bias_bitwidth`、`param_bitwidth` | 分别覆盖权重、偏置和其他参数角色的整数位宽，取值与 JSON1 的参数 `bitwidth` 相同。 |
 | `weight_signed`、`bias_signed`、`param_signed` | 分别覆盖权重、偏置和其他参数角色的符号，`true` 对应 INT，`false` 对应 UINT。 |
 | `weight_symmetric`、`bias_symmetric`、`param_symmetric` | 分别设置权重、偏置和其他参数角色的标定方式，`true` 为对称，`false` 为非对称。 |
 | `per_channel_quantization` | 覆盖权重粒度，`true` 为逐通道，`false` 为逐张量。偏置粒度可在 JSON1 对应类型或默认角色中设置。 |
+
+同一条规则中，`is_quantized: false` 与显式开启输入、输出或参数的设置冲突。只想关闭某个参数时，用 `params.<角色>.is_quantized`。GRU 和 LSTM 节点也接受直接的 `is_quantized`，与旧的 `quantization_config.is_quantized` 同时填写时须一致。
 
 下面的 JSON2 可与前面的 JSON1 示例配合使用。节点名按实际模型填写。
 
@@ -323,7 +341,7 @@ Conv 仅启用 W8 权重时，在 `op_type.Conv` 关闭输入、输出的整数�
   "layer_name_config": {
     "conv0": {"output_bitwidth": 8},
     "conv1": {"params": {"bias": {"is_quantized": false}}},
-    "conv2": {"disable_quantization": true},
+    "conv2": {"is_quantized": false},
     "gru0": {"operator_config": {"output": {"bitwidth": 8}}}
   }
 }
@@ -510,6 +528,7 @@ JSON1 的 `op_type` 使用归一化后的算子类型。Torch 静态 MatMul 转�
 | JSON1 `defaults.unsigned_symmetric` | 旧值为 `true` 时，对受影响的端口和角色设置 `input_signed`、`output_signed` 或参数的 `signed` 为 `false`。对称性使用对应的对称字段单独设置。 |
 | JSON1 `defaults.strict_symmetric`、`defaults.hw_version` | 删除旧入口。按需要在实际端口或参数角色指定符号、对称性和位宽。普通有符号对称 INT8 使用 `[-128, 127]`。已有 ONNX 严格对称编码可随制品恢复。 |
 | 普通 JSON2 `default_bitwidth.output`、`default_bitwidth.weight` | 将拟用作全局基线的旧 `output` 迁入 JSON1 两侧激活位宽，将旧 `weight` 迁入 `defaults.params.weight.bitwidth`。核对旧节点例外中未指定的输入和输出位宽。 |
+| JSON2 节点的旧 `disable_quantization` | 原值为 `true` 时改成 `is_quantized: false`。原值为 `false` 时省略该字段即可保留原有继承行为。新旧开关同时填写时必须互为反值。 |
 | 普通 JSON2 `default_config.signed`、`default_config.disable_quantization` | 按旧范围将符号迁入 JSON1 的输入、输出和参数角色。旧配方默认关闭时，显式关闭对应端口和角色，再为实际需要量化的类型或节点开启。 |
 | 普通 JSON2 顶层 `layer_type_config` | 类型设置迁到 JSON1 的 `op_type`，例如 `QuantizedConv2d` 改为 `Conv`，`QuantizedLinear` 改为 `Gemm`。将参数属性放入对应类型的 `params.<角色>`。旧 `param_bitwidth`、`param_signed`、`param_symmetric` 对应权重和 bias 之外的角色，分别写为该角色的 `bitwidth`、`signed`、`is_symmetric`。 |
 | `input_bitwidths`、`input_signeds` | 将实际生效的列表写入 `input_bitwidth`、`input_signed`。旧标量键和复数键同时存在时，以旧列表为起点，核对 `null` 或未列下标原本继承的值。新列表的 `null` 从上一级继承。 |

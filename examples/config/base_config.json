@@ -55,7 +55,7 @@
     }
   },
   "op_group": {
-    "common": "is_quantized 为 false 时默认关闭组内普通算子的输入、输出和参数量化，true 或 null 沿用 defaults。op_type 和 JSON2 可逐项覆盖。TE 包含普通卷积、MatMul 和 Gemm，深度卷积及其他普通算子归 VE。",
+    "common": "false 默认关闭本组输入、输出和参数量化，true 或 null 沿用 defaults。TE 包含普通卷积、MatMul 和 Gemm，深度卷积及其他已识别的普通计算归 VE。无法归类时告警并继承 defaults。op_type 和 JSON2 可逐项覆盖。",
     "TE": {"is_quantized": true},
     "VE": {"is_quantized": false}
   },

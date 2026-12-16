@@ -70,6 +70,18 @@ class NormalizedLinearConfigurationTest(unittest.TestCase):
         }})
         self.assertTrue(all(not sim.qc_quantize_op_dict[name].enabled for name in ('x', 'w', 'b', 'y')))
 
+    def test_is_quantized_switch_and_legacy_linear_aliases(self):
+        sim = self.sim()
+        with self.assertRaisesRegex(ValueError, "add.*is_quantized"):
+            self.fixture.apply_config(sim, {"layer_name_config": {"add": {"is_quantized": False}}})
+        self.assertTrue(sim.qc_quantize_op_dict["w"].enabled)
+        self.fixture.apply_config(sim, {"layer_name_config": {
+            "fc": {"is_quantized": False}, "add": {"disable_quantization": True},
+        }})
+        self.assertTrue(all(not sim.qc_quantize_op_dict[k].enabled for k in ("x", "w", "b", "y")))
+        self.fixture.apply_config(sim, {"layer_name_config": {"fc": {"is_quantized": True}}})
+        self.assertTrue(all(sim.qc_quantize_op_dict[k].enabled for k in ("x", "w", "b", "y")))
+
     def test_original_matrix_node_name_can_set_linear_weight_independently(self):
         sim = self.sim()
         self.fixture.apply_config(sim, {'layer_name_config': {'fc': {

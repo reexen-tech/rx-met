@@ -63,6 +63,18 @@ configure_output(timestamp_output=False)
 时间戳仅从目录结构中移除，执行 ID、日志时间和运行开始结束时间继续记录。
 此开关不提供环境变量入口，现有导出接口的参数及返回类型不变。
 
+## 步骤与耗时
+
+直接调用 `rx_quant` 的四个核心 API 即可自动记录创建 QuantSim、可选节点覆盖、整模型校准、已执行的 Po2 和 bias 对齐、导出路径和各步耗时。调用恢复接口时，ONNX 记录重载校验结果，Torch 的 `load_quantizer_encodings` 记录加载和跳过的数量。导出本身不会额外执行重载。
+
+`run.json` 的 `steps` 是有序列表，每项包含 `name`、`title`、`status` 和 `elapsed_s`。校准步骤的 `counts` 与 `compute_encodings` 返回的 `report["calibration"]` 一致。导出步骤的 `artifacts` 保存相对于运行目录的路径。`operations` 仍然记录底层 API 的累计时间，嵌套调用可能重叠。总耗时包含阶段之外的准备、日志和校验开销。
+
+- `batches` 按实际消费的模型输入计数，一次性迭代器只遍历一次。
+- `samples` 假设输入以批次为首维。至少一个输入为二维或更高维、且各非标量输入首维一致时，逐批累加首维大小。纯标量、一维输入或首维不一致时报告 `null`。序列优先或无批次维的模型请以实际数据集为准。
+- `on_stage_end` 的 PTQ、Po2 评估回调单独计时。所有耗时为主机经过时间，不额外执行 CUDA 同步。
+
+如需将任务自己的耗时和指标记入同一目录，可参考两个 quick_start 示例，在 `with execution(output_dir) as run` 内用 `with run.step("evaluate_fp32", "浮点模型评估")` 包裹任务代码。库已经记录的核心步骤无需重复包裹。
+
 ## 输出文件
 
 | 路径 | 内容 |
@@ -106,6 +118,17 @@ ONNX PTQ 示例默认读取当前工作目录 `output/quick_start_kws/gru/` 下�
 `mfcc_feeds/calib/` 和 `mfcc_feeds/val/`，标签记录在 `mfcc_feeds/manifest.json`。
 传入 `--calib-dir` 时直接读取指定的预处理样本。示例的 `exports/<prefix>.meta.json`
 记录评估指标和重载后的推理结果。库函数 `run_onnx_ptq()` 另记录导出前后输出的比较。
+
+## 量化覆盖统计
+
+`run.log` 的量化点统计和算子分组统计对应 `quantization_report.json` 的 `coverage`。统计依据是本轮模型中的有效量化点。计数会受模型准备和图规范化影响，两端节点数可能不同。
+
+- `points` 按输入、输出、权重、bias、其他参数、原生 GRU 和 LSTM 分组。启用比例为启用数除以有效量化点总数。没有适用点时比例为 `null`。原生量化点按名称计一次，双向层的两个方向共用一个配置开关。
+- `groups` 按 TE、VE、Native、UNKNOWN 统计节点。节点的 `status` 为 `FULL`、`PARTIAL`、`OFF` 或 `N/A`，分别表示全部开启、部分开启、全部关闭和没有适用量化点。
+- `excluded` 记录被排除的端口，例如融合内部边界、控制输入和已经由参数量化器接管的端口。不存在的参数不计入关闭数。明细可查节点的 `excluded_ports`。
+- 共享量化器按逻辑端口分别计数。`unique_enabled_quantizers` 是已启用普通量化器的去重实例数，`shared_references` 为额外引用数，`shared_with` 指向首次记录的位置。原生点单独计数。
+- 启用但尚未生成编码的整数点属于 `uninitialized`，计入已开启，表中显示 `PENDING`。校准中断时尽可能保留当时的状态，重新完整校准后才能导出。
+- 自定义参数在节点表的 `Other params` 列显示。未知分组告警包含可直接使用的 JSON2 示例。也可以从 `run.json` 的 `config_check.unknown_nodes` 或量化报告的 `operators.<节点名>.json2_key` 获取对应键。见[按节点覆盖](TE_VE_quantization_plan.md#用-json2-调整未知节点)。
 
 ## 逐算子量化报告
 

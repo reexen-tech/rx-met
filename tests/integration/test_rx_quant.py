@@ -101,6 +101,26 @@ class UnifiedTest(unittest.TestCase):
                         if te:
                             self.assertEqual(bias.bitwidth, 32)
 
+    def test_shared_grids_and_pending_status(self):
+        from aimet_common.rx_report import operator_snapshot, _coverage
+
+        sample = self.x.to(self.device)
+        model = torch.nn.Sequential(torch.nn.ReLU(), torch.nn.ReLU()).to(self.device)
+        self.config.write_text(json.dumps({"defaults": {"activations": {
+            "is_input_quantized": True, "is_output_quantized": True}}}))
+        sim = tq.QuantizationSimModel(model.eval(), sample, base_config_file=self.config)
+        sim.model[1].input_quantizers[0] = sim.model[0].output_quantizers[0]
+        pending = _coverage(operator_snapshot(sim))
+        self.assertGreater(pending["points"]["total"]["uninitialized"], 0)
+        tq.compute_encodings(sim, [sample])
+        entries = operator_snapshot(sim)
+        coverage = _coverage(entries)
+        self.assertEqual(entries["1"]["inputs"][0]["shared_with"], "0.output.0")
+        self.assertEqual(coverage["points"]["total"]["enabled"], 4)
+        self.assertEqual(coverage["points"]["total"]["uninitialized"], 0)
+        self.assertEqual(coverage["unique_enabled_quantizers"], 3)
+        self.assertEqual(coverage["shared_references"], 1)
+
     def test_operator_groups(self):
         torch.manual_seed(32)
         x = torch.randn(1, 2, 4, 4)
@@ -138,6 +158,13 @@ class UnifiedTest(unittest.TestCase):
                         self.assertEqual(entry["inputs"][0]["is_quantized"], enabled)
                         self.assertEqual(entry["outputs"][0]["is_quantized"], enabled)
                     api.compute_encodings(sim, [sample])
+                    from aimet_common.rx_report import operator_snapshot, _coverage
+                    entries = operator_snapshot(sim)
+                    totals = _coverage(entries)
+                    self.assertEqual(totals["points"]["total"]["total"], 14)
+                    self.assertEqual(totals["points"]["total"]["enabled"], 8 * te + 6 * ve)
+                    self.assertEqual(totals["groups"]["TE"]["FULL" if te else "OFF"], 2)
+                    self.assertEqual(totals["groups"]["VE"]["FULL" if ve else "OFF"], 2)
                     for i in (0, 2, 3):
                         if api is tq:
                             layer = sim.model[i]
@@ -186,6 +213,23 @@ class UnifiedTest(unittest.TestCase):
                 if api is oq:
                     restored = load_onnx_ptq_artifacts(art, sample, providers=self.providers)
                     np.testing.assert_array_equal(sim.session.run(None, sample)[0], restored.session.run(None, sample)[0])
+
+    def test_interruption_records_incomplete_grids(self):
+        from aimet_common import run_context
+
+        for api in (tq, oq):
+            with self.subTest(api=api.__name__):
+                sim, sample = self.create(api)
+                with self.assertRaisesRegex(RuntimeError, "interrupted"), \
+                        run_context.execution(self.root / api.__name__) as run:
+                    def interrupted():
+                        yield sample
+                        raise RuntimeError("interrupted")
+                    api.compute_encodings(sim, interrupted())
+                report = json.loads((run.root / "quantization_report.json").read_text())
+                self.assertEqual(report["events"][-1]["stage"], "calibration_failed")
+                self.assertGreater(report["coverage"]["points"]["total"]["uninitialized"], 0)
+                self.assertIn("PENDING", (run.root / "run.log").read_text())
 
     def test_rollback_recalibration_and_freezing(self):
         for api in (tq, oq):
@@ -251,6 +295,7 @@ class UnifiedTest(unittest.TestCase):
                 self.assertIn("INT32", summary)
                 header = json.loads((run.root / "quantization_report.json").read_text())
                 self.assertEqual(header["effective_config"], report["effective_config"])
+                self.assertEqual(header["coverage"]["points"]["total"]["enabled"], 4)
                 self.assertEqual(header["events"][-1]["changed_nodes"], [])
                 self.assertFalse(header["events"][-1]["previous"])
                 node, = header["operators"].values()
@@ -319,6 +364,9 @@ class UnifiedTest(unittest.TestCase):
                     self.assertEqual({item["node"] for item in entries}, set(expected._rx_quantization_report))
                     native, = [item for item in entries if item["type"] == kind.upper()]
                     self.assertTrue(native["power_of_2"]["enabled"])
+                    self.assertEqual(native["status"], "FULL")
+                    self.assertEqual(saved["coverage"]["points"][kind.upper()]["enabled"],
+                                     17 if kind == "gru" else 18)
                     gate_name = "reset_gate_output" if kind == "gru" else "forget_gate_output"
                     self.assertFalse(native["operator_config"][gate_name]["signed"])
                     if kind == "lstm":

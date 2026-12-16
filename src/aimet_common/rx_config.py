@@ -45,7 +45,7 @@ _PARAM = {
 }
 _NODE = (
     _PORT
-    | {"params", "disable_quantization", "per_channel_quantization"}
+    | {"params", "is_quantized", "disable_quantization", "per_channel_quantization"}
     | {
         f"{role}_{field}"
         for role in ("weight", "bias", "param")
@@ -178,6 +178,7 @@ class Diagnostics:
     def __init__(self):
         self.messages = []
         self._seen = set()
+        self._logged_count = 0
 
     def warn(self, path, reason):
         item = (path, reason)
@@ -191,18 +192,17 @@ class Diagnostics:
 
             run = active_run()
             if run is not None:
-                record = _LOG.makeRecord(
-                    _LOG.name,
-                    logging.WARNING,
-                    __file__,
-                    0,
-                    "%s: %s",
-                    (path, reason),
-                    None,
-                )
-                record.rx_warning_group = reason
-                record.rx_warning_path = path
-                run.emit(record)
+                self.flush(run)
+
+    def flush(self, run):
+        """Include diagnostics produced before the frontend attached its execution."""
+        for item in self.messages[self._logged_count:]:
+            path, reason = item["path"], item["reason"]
+            record = _LOG.makeRecord(_LOG.name, logging.WARNING, __file__, 0, "%s: %s", (path, reason), None)
+            record.rx_warning_group = reason
+            record.rx_warning_path = path
+            run.emit(record)
+            self._logged_count += 1
 
     def keys(self, obj, allowed, path):
         for key, value in _object(obj, path).items():
@@ -238,6 +238,22 @@ def _flag(value, path, *, json1):
     if json1 and isinstance(value, str) and value in ("True", "False"):
         return value == "True"
     raise ValueError(f"{path} 请填写布尔值（expected true or false），实际为 {value!r}")
+
+
+def node_quantization_switch(raw, path):
+    """Normalize the legacy opt-out flag without making false shadow wildcard rules."""
+    enabled = raw.get("is_quantized")
+    disabled = raw.get("disable_quantization")
+    if enabled is not None:
+        enabled = _flag(enabled, path + ".is_quantized", json1=False)
+    if disabled is not None:
+        disabled = _flag(disabled, path + ".disable_quantization", json1=False)
+        if enabled is not None and disabled == enabled:
+            raise ValueError(f"{path}.is_quantized 与 {path}.disable_quantization 冲突，"
+                             "请只保留 is_quantized，开启填 true，关闭填 false。")
+        if disabled:
+            return False
+    return enabled
 
 
 def _width(value, path):
@@ -376,21 +392,37 @@ def _parse_op_groups(document, path):
     return groups
 
 
-def operator_group(op_type, *, groups=1, in_channels=None, weight_shape=None):
+def _json2_node_key(name):
+    """Use the exact node name unless a literal star would activate glob matching."""
+    if "*" not in name:
+        return name
+    return "".join({"[": "[[]", "*": "[*]", "?": "[?]"}.get(char, char) for char in name)
+
+
+def operator_group(op_type, *, groups=1, in_channels=None, weight_shape=None, domain="", builtin=False):
     """Classify ordinary operators after Linear normalization, before port resolution."""
+    if domain not in ("", "ai.onnx"):
+        return "UNKNOWN"
     if op_type in ("GRU", "LSTM"):
         return None
     if op_type in ("MatMul", "Gemm", "Linear"):
         return "TE"
     if op_type not in ("Conv", "ConvTranspose"):
-        return "VE"
+        import onnx
+
+        return "VE" if builtin or onnx.defs.has(op_type) else "UNKNOWN"
     if groups <= 1:
         return "TE"
     if weight_shape and len(weight_shape) >= 2:
         # Conv stores [M, C/group, ...], ConvTranspose stores [C, M/group, ...].
-        channels = weight_shape[1] * groups if op_type == "Conv" else weight_shape[0]
-        if channels:
+        channels = weight_shape[1] if op_type == "Conv" else weight_shape[0]
+        if isinstance(channels, int) and channels > 0:
+            channels = channels * groups if op_type == "Conv" else channels
+            if isinstance(in_channels, int) and in_channels > 0 and channels != in_channels:
+                return "UNKNOWN"
             in_channels = channels
+    if not isinstance(in_channels, int) or in_channels < groups or in_channels % groups:
+        return "UNKNOWN"
     return "VE" if in_channels == groups else "TE"
 
 
@@ -724,6 +756,7 @@ class QuantizationRules:
         self._type_roles_seen = set()
         self._names_seen = set()
         self._selected_rules = {}
+        self.unknown_nodes = {}
         from .rx_recurrent_config import RecurrentRules
 
         self.recurrent = RecurrentRules(self)
@@ -751,6 +784,7 @@ class QuantizationRules:
         if run is None or getattr(self, "_checked_run", None) == run.execution_id:
             return
         self._checked_run = run.execution_id
+        self.diagnostics.flush(run)
         types = set(self.op_types)
         names = set(self.names)
         matched_types = len(types & self._types_seen)
@@ -759,6 +793,7 @@ class QuantizationRules:
             "op_type": {"total": len(types), "matched": matched_types},
             "layer_name_config": {"total": len(names), "matched": matched_names},
             "selected_nodes": len(self._selected_rules),
+            "unknown_nodes": self.unknown_nodes,
             "unmatched_types": sorted(types - self._types_seen),
             "unmatched_rules": sorted(names - self._names_seen),
             "warnings": len(self.diagnostics.messages),
@@ -886,19 +921,22 @@ class QuantizationRules:
         _reject_local_policy(raw, path, self.base_path)
         self.diagnostics.keys(raw, _NODE | {"operator_config", "quantization_config", "quant_config",
                                            "use_quantization", "default_config"}, path)
-        rule = _values(raw, sorted(_NODE - {"params"}), path, json1=False, vectors=True)
+        rule = _values(raw, sorted(_NODE - {"params", "is_quantized", "disable_quantization"}),
+                       path, json1=False, vectors=True)
+        enabled = node_quantization_switch(raw, path)
+        if enabled is not None:
+            rule["is_quantized"] = enabled
         roles = _roles(raw.get("params", {}), path + ".params", self.diagnostics, node=True)
         if roles:
             rule["params"] = roles
-        if rule.get("disable_quantization") is False:
-            rule.pop("disable_quantization")
-        if rule.get("disable_quantization") and (
+        if enabled is False and (
             rule.get("is_input_quantized")
             or rule.get("is_output_quantized")
             or any(v.get("is_quantized") for v in roles.values())
         ):
-            raise ValueError(f"{path} 请取消 disable_quantization 或删除显式开启项"
-                             "（disable_quantization conflicts with an explicit enable）")
+            legacy = "（disable_quantization conflicts with an explicit enable）" if raw.get("disable_quantization") else ""
+            raise ValueError(f"{path}.is_quantized 为 false 时不能单独开启端口或参数，"
+                             f"请删除冲突设置或将节点开关设为 true。{legacy}")
         return rule
 
     def _node_settings(self, key, raw):
@@ -906,23 +944,30 @@ class QuantizationRules:
         return self._ordinary[key]
 
     def resolve(self, name, op_type, input_roles, parameter_roles=(), *, aliases=(),
-                weight_operand=None, groups=1, in_channels=None, weight_shape=None):
+                weight_operand=None, groups=1, in_channels=None, weight_shape=None, domain="",
+                builtin=False, group_type=None):
         """Resolve an ordinary node; input_roles contains 'data' or the protected role name."""
         self._types_seen.add(op_type)
-        group = operator_group(op_type, groups=groups, in_channels=in_channels, weight_shape=weight_shape)
+        group = operator_group(group_type or op_type, groups=groups, in_channels=in_channels,
+                               weight_shape=weight_shape, domain=domain, builtin=builtin)
         params = {
             role: dict(self.defaults["params"].get(role, {}))
             for role in parameter_roles
         }
+        if group == "UNKNOWN":
+            label = f"{domain}::{op_type}" if domain else op_type
+            key = _json2_node_key(name)
+            self.unknown_nodes[name] = {"type": label, "json2_key": key, "params": list(params)}
+            example = {"layer_name_config": {key: {"is_quantized": False}}}
+            roles = f"可单独配置的参数：{', '.join(params)}。" if params else ""
+            self.diagnostics.warn(
+                f"{self.base_path} 节点 {json.dumps(name, ensure_ascii=False)} ({label})",
+                f"无法判断 TE/VE 分组，沿用 defaults 和前端初值，可用类型或节点规则覆盖。{roles}"
+                f"JSON2 关闭该节点的示例：{json.dumps(example, ensure_ascii=False)}",
+            )
         self._roles_seen.update(params)
         self._type_roles_seen.update((op_type, role) for role in params)
-        activations = self.defaults["activations"]
-        group_off = self.op_groups.get(group) is False
-        if group_off:
-            activations = dict(activations, is_input_quantized=False, is_output_quantized=False)
-            for fields in params.values():
-                fields["is_quantized"] = False
-        layers = [activations, self.op_types.get(op_type, {})]
+
         def applicable(key, raw):
             candidate = self._node_settings(key, raw).copy()
             path = _path(self.node_path + ".layer_name_config", key)
@@ -954,7 +999,14 @@ class QuantizationRules:
             return candidate
 
         match, override = self.match(name, aliases, applicable)
-        layers.append(override)
+        # A positive node switch opts back into the ordinary port and parameter rules.
+        activations = self.defaults["activations"]
+        group_off = self.op_groups.get(group) is False and override.get("is_quantized") is not True
+        if group_off:
+            activations = dict(activations, is_input_quantized=False, is_output_quantized=False)
+            for fields in params.values():
+                fields["is_quantized"] = False
+        layers = [activations, self.op_types.get(op_type, {}), override]
         inputs = [{} for _ in input_roles]
         output = {}
         origin_paths = (self.base_path + ".defaults.activations",
@@ -1049,9 +1101,9 @@ class QuantizationRules:
                 fields["per_channel_quantization"] = override[
                     "per_channel_quantization"
                 ]
-        disabled = override.get("disable_quantization", False)
+        disabled = override.get("is_quantized") is False
         if disabled:
-            origin = origin_paths[-1] + ".disable_quantization"
+            origin = origin_paths[-1] + ".is_quantized"
             for i, role in enumerate(input_roles):
                 if role == "data":
                     inputs[i]["is_quantized"] = False

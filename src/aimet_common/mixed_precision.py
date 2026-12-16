@@ -4,13 +4,15 @@ import fnmatch
 import json
 from pathlib import Path
 
+from .rx_config import node_quantization_switch
+
 
 _BITWIDTH_FIELDS = frozenset({
     'weight_bitwidth', 'bias_bitwidth', 'param_bitwidth', 'input_bitwidth', 'output_bitwidth',
 })
 _BOOL_FIELDS = frozenset({
     'weight_symmetric', 'bias_symmetric', 'param_symmetric', 'input_symmetric',
-    'output_symmetric', 'disable_quantization', 'per_channel_quantization',
+    'output_symmetric', 'is_quantized', 'per_channel_quantization',
 }) | frozenset(f'{role}_signed' for role in ('weight', 'bias', 'param', 'input', 'output'))
 
 
@@ -43,9 +45,7 @@ def load_mixed_precision_config(config_file):
     default_config = config.get('default_config', {})
     if not isinstance(default_config, dict):
         raise ValueError('default_config must be an object')
-    if ('disable_quantization' in default_config
-            and type(default_config['disable_quantization']) is not bool):
-        raise ValueError('default_config.disable_quantization must be a boolean')
+    _normalize_switch(default_config, f"{path}.default_config")
     if 'signed' in default_config and type(default_config['signed']) is not bool:
         raise ValueError('default_config.signed must be a boolean')
     for section in ('layer_type_config', 'layer_name_config'):
@@ -57,6 +57,7 @@ def load_mixed_precision_config(config_file):
                 continue
             if not isinstance(settings, dict):
                 raise ValueError(f'{section}.{name} must be an object')
+            _normalize_switch(settings, f"{path}.{section}.{name}")
             for key, value in settings.items():
                 location = f'{section}.{name}.{key}'
                 if is_config_comment(key):
@@ -79,6 +80,16 @@ def load_mixed_precision_config(config_file):
                 else:
                     raise ValueError(f'Unknown mixed-precision field: {location}')
     return config
+
+
+def _normalize_switch(settings, path):
+    """Normalize both spellings before either frontend applies legacy mixed precision."""
+    enabled = node_quantization_switch(settings, path)
+    settings.pop("disable_quantization", None)
+    if enabled is None:
+        settings.pop("is_quantized", None)
+    else:
+        settings["is_quantized"] = enabled
 
 
 def select_layer_config(name, layer_type, type_configs, name_configs):

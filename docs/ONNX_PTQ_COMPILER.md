@@ -5,10 +5,8 @@
 可直接按下文量化，标准 KWS 模型也可使用[内置 MFCC 前处理](#复用-kws-onnx)。
 
 Po2 是按目标后端要求选用的可选转换，PTQ 本身不要求 scale 必须为 2 的幂。
-PTQ 按配置校准启用的 bias。需要累加器 bias 网格的后端可以在校准后执行对齐。
-当 Po2 转换改变输入和权重的 scale 时，已有的累加器 bias 需要重新对齐。
-示例保留独立的 Po2 演示块，可整块注释后继续导出和恢复；`run_onnx_ptq()` 默认执行 Po2，
-传入 `enable_po2=False` 使用 affine PTQ。示例日志将 Po2 标为“可选”阶段。
+PTQ 先校准全部启用的量化器。整模型入口按 `defaults.power_of_2.enabled` 转换整数网格，再按 `defaults.bias_alignment.enabled` 用最终输入和权重 scale 对齐普通层 bias。
+可以给 `compute_encodings` 或 `run_onnx_ptq` 传入 `enable_po2=False` 跳过整网转换。
 导出和恢复接口支持一般 affine 编码，不强制要求 Po2；Po2 工作流仍验证转换是否满足幂次约束。
 
 ## 术语
@@ -113,7 +111,7 @@ ONNX 示例从 Speech Commands v0.02 抽样并提取 MFCC，数据集和前处�
 产物写入其中的 `exports/`，简报、调试日志、运行记录和量化详情分别写入 `run.log`、`debug.log`、`run.json`、`quantization_report.json`。
 自动生成的校准与验证 MFCC 分别写入 `mfcc_feeds/calib/` 和 `mfcc_feeds/val/`，标签记录在 `mfcc_feeds/manifest.json`。
 
-命令退出码为 0，日志输出“量化流程完成”及 metadata 路径，并生成下述配套文件，
+命令退出码为 0，运行记录为 `success` 并生成下述配套文件，
 即表示标准示例完成。`<prefix>.meta.json` 的 `evaluation` 记录各阶段的评估结果，
 其中 `reloaded` 是重新加载后的结果；有分类标签时包含任务精度。
 执行 Po2 后另记录 `all_power_of_2` 等转换结果。
@@ -335,7 +333,7 @@ JSON2 的激活位宽和启停独立控制。例如 JSON1 关闭了某普通算�
 `is_input_quantized` 和 `input_bitwidth`。参数的启停由各角色的 `is_quantized` 控制。
 数学字面量、原生层所有权、Linear 生成视图和 Conv→BN 的内部边界均保有各自的保护。
 
-节点显式设置 `disable_quantization=true` 时，优先于模型 I/O 的
+节点显式设置 `is_quantized: false` 时，优先于模型 I/O 的
 默认量化规则；后续调用 `force_model_io_quantizers()` 不会静默重新启用这些点。
 共享图输入的普通计算分支可以共用相同的输入网格，格式或启停不同时按分支应用各自的配置。
 同一真实共享量化器收到不可同时满足的设置，仍在应用任何修改前拒绝。

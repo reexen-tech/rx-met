@@ -21,8 +21,9 @@ sim = QuantizationSimModel(model, dummy_input, base_config_file="examples/config
 apply_node_override_config(sim, node_override_config_file="examples/config/node_override_config.json")
 report = compute_encodings(sim, calibration_data)
 artifacts = export_onnx_json(sim, output_dir="output", filename_prefix="model")
-print(artifacts["onnx"], artifacts["encodings"])
 ```
+
+库会自动输出量化步骤、每步耗时、校准样本数、转换结果和导出路径。无需额外初始化日志或编写计时器。调用重载接口时，库也会记录恢复结果。示例保留模型与数据准备、任务精度和训练 Loss，详见[运行记录](../docs/Runtime_outputs.md#步骤与耗时)。
 
 Torch 使用评估模式，校准样本为张量或按位置传参的元组，导出前将模型切到 CPU。ONNX 使用输入名到 NumPy 数组的字典。需要比较中间精度时传入 `on_stage_end(stage, sim)`，用独立验证集只读评估各阶段。
 

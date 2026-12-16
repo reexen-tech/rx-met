@@ -372,7 +372,7 @@ def _apply_rules(sim, rules, backup):
                         in_channels=shape[1] if shape and len(shape) > 1 else None,
                         weight_shape=weight.shape if weight is not None else None)
         settings = rules.resolve(
-            name, n.op_type, roles, parameters.values(), aliases=aliases, **conv,
+            name, n.op_type, roles, parameters.values(), aliases=aliases, domain=n.domain, **conv,
             weight_operand=0 if left_weight else None,
         )
         for side, names in (("input", n.input), ("output", n.output)):
@@ -406,14 +406,16 @@ def _apply_rules(sim, rules, backup):
             if key:
                 primary = (rules._node_settings(settings.match, rules.names[settings.match])
                            if settings.match else {})
-                if terminal.get("disable_quantization") and not settings.disabled:
+                if "is_quantized" in terminal and terminal["is_quantized"] == settings.disabled:
+                    legacy = "（旧字段 disable_quantization）" if "disable_quantization" in rules.names[key] else ""
                     raise ValueError(
-                        f"{group['add']}: disable_quantization requires both original Linear nodes"
+                        f"{rules.node_path} 中 {group['add']} 的 is_quantized{legacy} 与 "
+                        f"{group['matmul']} 冲突，请统一融合前两个节点的开关。"
                     )
                 for field in terminal:
                     if not (
                         field.startswith("output_")
-                        or field in ("is_output_quantized", "disable_quantization")
+                        or field in ("is_output_quantized", "is_quantized")
                     ):
                         raise ValueError(
                             f"{group['add']}: normalized Linear has no independent internal {field}"
@@ -528,13 +530,28 @@ def _apply_rules(sim, rules, backup):
             "params": settings.params,
         }
         report[n.name] = entry
+        excluded_ports = entry["excluded_ports"] = {}
+        for i, role in enumerate(roles):
+            if role != "data":
+                excluded_ports[f"input.{i}"] = "control" if role == "control" else "parameter"
+            elif (n.name, "input", i) in getattr(sim, "_rx_fused_ports", ()) or (n.name in bn_groups and i == 0):
+                excluded_ports[f"input.{i}"] = "fused"
+        for tensor, role in parameters.items():
+            q = sim.qc_quantize_op_dict.get(tensor)
+            if q is None:
+                excluded_ports[f"param.{role}"] = "absent"
+            elif id(q) in protected:
+                excluded_ports[f"param.{role}"] = "fused" if n.name in bn_groups else "protected"
         group = sim._rx_linear_groups.get(n.name)
         outputs = [group["output"]] if group else n.output
         for i, name in enumerate(outputs):
             if not _dtype(sim, name) or n.op_type == "Constant":
+                excluded_ports[f"output.{i}"] = "control" if name else "absent"
                 continue
             q = sim.qc_quantize_op_dict.get(name)
             fields = settings.output.copy()
+            if (n.name, "output", i) in getattr(sim, "_rx_fused_ports", ()) or (n.name in conv_bn and i == 0):
+                excluded_ports[f"output.{i}"] = "fused"
             if (
                 q is None
                 and fields.get("is_quantized")
@@ -551,12 +568,15 @@ def _apply_rules(sim, rules, backup):
             if q is not None:
                 fields = {**initial[name], **fields}
                 if id(q) in protected:
+                    excluded_ports.setdefault(f"output.{i}", "protected")
                     fields["is_quantized"] = False
                 else:
                     location = f"{n.name}.output[{i}]"
                     fields, shape = _activation_fields(sim, name, fields, location)
                     _request(plan, q, fields, location, activation_shape=shape)
             else:
+                if fields.get("is_quantized") is not False:
+                    excluded_ports.setdefault(f"output.{i}", "absent")
                 fields["is_quantized"] = False
             output_settings[name] = fields
             entry["outputs"].append({"index": i, **fields})
@@ -617,6 +637,7 @@ def _apply_rules(sim, rules, backup):
             producer = output_settings.get(source, initial.get(source, {}))
             enabled = fields.get("is_quantized", False)
             if base is not None and id(base) in protected:
+                report[n.name]["excluded_ports"].setdefault(f"input.{i}", "protected")
                 enabled = False
             if not enabled:
                 if f.get("is_quantized") is False:

@@ -140,12 +140,13 @@ def _cast_outputs(mod, args, output):
     return output
 
 
-def registered_operator_types():
+def registered_operator_types(*, builtins_only=False):
     from aimet_torch.v2.nn import QuantizationMixin
     from aimet_torch.v2.nn.fake_quant import _legacy_impl
 
     return {_operator_type(cls) for registry in (QuantizationMixin, _legacy_impl.FakeQuantizationMixin)
-            for cls in registry.cls_to_qcls.values()}
+            for source, cls in registry.cls_to_qcls.items()
+            if not builtins_only or source.__module__.startswith(("torch.nn.", "aimet_torch."))}
 
 
 def _onnx_type(module):
@@ -264,6 +265,7 @@ def apply_rules(model, rules, *, verbose=False):
     traced = getattr(model, "_rx_port_roles", {})
     shapes = getattr(model, "_rx_port_shapes", {})
     native = {name: (mod, kind) for name, mod, kind in named_native_recurrent(model)}
+    builtins = registered_operator_types(builtins_only=True)
     changes, native_updates, policies, report = [], [], [], {}
     stats = dict(
         conv_count=0,
@@ -304,8 +306,11 @@ def apply_rules(model, rules, *, verbose=False):
         typ = _onnx_type(mod)
         fused = getattr(mod, "_rx_fused_ports", ())
         convolution = isinstance(mod, torch.nn.modules.conv._ConvNd)
+        group_type = None
+        if convolution:
+            group_type = "ConvTranspose" if mod.transposed else "Conv"
         node = rules.resolve(
-            name, typ, roles, keys,
+            name, typ, roles, keys, builtin=typ in builtins, group_type=group_type,
             groups=mod.groups if convolution else 1,
             in_channels=mod.in_channels if convolution else None,
         )
@@ -324,6 +329,7 @@ def apply_rules(model, rules, *, verbose=False):
             "inputs": [],
             "outputs": [],
             "params": {},
+            "excluded_ports": {},
         }
         fp_in, fp_out = [], []
         for side, slots, base, formats, policy, new in (
@@ -338,6 +344,17 @@ def apply_rules(model, rules, *, verbose=False):
                     isinstance(mod, torch.nn.modules.dropout._DropoutNd)
                     and base[i] is None
                 )
+                reason = None
+                if (side, i) in fused:
+                    reason = "fused"
+                elif identity_port:
+                    reason = "identity"
+                elif not data:
+                    reason = roles[i] if side == "input" else "control"
+                elif name in traced and i >= len(input_data if side == "input" else output_data):
+                    reason = "absent"
+                if reason:
+                    entry["excluded_ports"][f"{side}.{i}"] = reason
                 previous_fields = (previous.inputs[i] if side == "input" else previous.output) if previous else None
                 grid, axis = None, None
                 if data and (side, i) not in fused and not identity_port:
@@ -376,6 +393,8 @@ def apply_rules(model, rules, *, verbose=False):
                         port["channel_axis"] = axis
                 entry[side + "s"].append(port)
         for role, f in node.params.items():
+            if ("param", role) in fused:
+                entry["excluded_ports"][f"param.{role}"] = "fused"
             grid = (
                 None
                 if ("param", role) in fused

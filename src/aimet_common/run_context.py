@@ -477,6 +477,35 @@ class Execution:
             with console_passthrough():
                 builtins.print(message)
 
+    @contextlib.contextmanager
+    def step(self, name, title):
+        """Time a user-visible stage independently of nested API diagnostics."""
+        steps = self.record.setdefault('steps', [])
+        item = {'name': name, 'title': title, 'status': 'running'}
+        steps.append(item)
+        self.message(f'[步骤 {len(steps)}] {title}')
+        started = time.monotonic()
+        try:
+            yield item
+        except BaseException:
+            item['status'] = 'failed'
+            raise
+        else:
+            item['status'] = 'completed'
+        finally:
+            item['elapsed_s'] = round(time.monotonic() - started, 6)
+
+    def _log_timings(self):
+        steps = self.record.get('steps', ())
+        if not steps:
+            return
+        rows = ['耗时汇总']
+        for index, item in enumerate(steps, 1):
+            status = '（失败）' if item['status'] == 'failed' else ''
+            rows.append(f"  {index:2d}  {item['elapsed_s']:9.3f} 秒  {item['title']}{status}")
+        rows.append(f"  总耗时 {self.record['elapsed_s']:.3f} 秒（含步骤外开销）")
+        self.message('\n'.join(rows))
+
     def snapshot_config(self, value, name='quantization'):
         if value is None or not _config_snapshots_enabled.get():
             return
@@ -570,8 +599,12 @@ class Execution:
                         self.message(f'重复告警共 {count} 次 [{name}] {message.splitlines()[0]}{affected}',
                                      console=False)
                 self.record['warning_count'] = sum(self._warnings.values())
-                if self.record['outputs']:
-                    self.message('制品 ' + ', '.join(self.record['outputs']), console=False)
+                self._log_timings()
+                exported = {path for step in self.record.get('steps', ())
+                            for path in step.get('artifacts', {}).values()}
+                other_outputs = [name for name in self.record['outputs'] if name not in exported]
+                if other_outputs:
+                    self.message('其他制品 ' + ', '.join(other_outputs), console=bool(self.record.get('steps')))
                 self.message(f"状态 {self.record['status']} | 耗时 {self.record['elapsed_s']:.3f}s | "
                              f"告警 {self.record['warning_count']} 次 | 制品 {len(self.record['outputs'])} 个",
                              console=False)
@@ -1011,16 +1044,20 @@ def note_output(path):
             return
 
 
-def logged_operation(function=None, *, capture_config=True):
+def logged_operation(function=None, *, capture_config=True, step=None, model_init=False, owner_attr=None):
     """Record an operation; callers owning resolved snapshots can opt out of capture."""
     if function is None:
-        return functools.partial(logged_operation, capture_config=capture_config)
+        return functools.partial(logged_operation, capture_config=capture_config, step=step,
+                                 model_init=model_init, owner_attr=owner_attr)
     signature = inspect.signature(function)
 
     @functools.wraps(function)
     def wrapped(*args, **kwargs):
         owned = active_run() is None
-        run = get_run(args[0] if args else None, model_init=function.__name__ == '__init__')
+        owner = args[0] if args else None
+        if owner_attr:
+            owner = getattr(owner, owner_attr)
+        run = get_run(owner, model_init=model_init or function.__name__ == '__init__')
         token = _current.set(run)
         started = time.monotonic()
         failure = None
@@ -1030,8 +1067,10 @@ def logged_operation(function=None, *, capture_config=True):
                 for name in ('config_file', 'config_path', 'bitwidth_config_file'):
                     if name in bound.arguments:
                         run.snapshot_config(bound.arguments[name], name)
-            with _capture(run):
+            with _capture(run), (run.step(*step) if step else contextlib.nullcontext()):
                 result = function(*args, **kwargs)
+                if model_init:
+                    _associate(result, run)
                 if function.__name__ == '__init__' and args:
                     _associate(args[0], run)
                 return result
@@ -1075,7 +1114,7 @@ def logged_workflow(output_argument, *, task, capture_config=True):
     return decorate
 
 
-def logged_export(output_argument, *, task):
+def logged_export(output_argument, *, task, report_artifacts=False):
     def decorate(function):
         signature = inspect.signature(function)
 
@@ -1088,7 +1127,15 @@ def logged_export(output_argument, *, task):
                 if not prefix or Path(prefix).name != prefix or prefix in ('.', '..'):
                     raise ValueError('filename_prefix 必须是单个文件名，不能包含目录')
                 bound.arguments[output_argument] = run.exports
-                return function(*bound.args, **bound.kwargs)
+                if not report_artifacts:
+                    return function(*bound.args, **bound.kwargs)
+                with run.step('export', '导出 ONNX 和量化编码') as step:
+                    result = function(*bound.args, **bound.kwargs)
+                    paths = result if isinstance(result, dict) else dict(zip(('onnx', 'encodings'), result))
+                    artifacts = {key: Path(paths[key]).resolve() for key in ('onnx', 'encodings')}
+                    step['artifacts'] = {key: str(path.relative_to(run.root)) for key, path in artifacts.items()}
+                run.message(f"ONNX 模型 {artifacts['onnx']}\n量化编码 {artifacts['encodings']}")
+                return result
         return wrapped
     return decorate
 

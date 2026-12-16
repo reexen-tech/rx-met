@@ -9,7 +9,7 @@ from typing import Dict, List, Any, Optional, Tuple, Set
 from pathlib import Path
 
 
-from aimet_common.run_context import log_details, log_print as print, logged_operation
+from aimet_common.run_context import get_run, log_details, log_print as print, logged_operation
 
 def _matches_layer_types(module, included=None, excluded=None):
     names = {cls.__name__ for cls in type(module).mro()}
@@ -117,7 +117,7 @@ def save_quantizer_encodings(
     return encodings_dict
 
 
-@logged_operation
+@logged_operation(step=("reload", "加载 PyTorch 量化编码"))
 def load_quantizer_encodings(
     sim_model,
     load_path: str,
@@ -378,6 +378,7 @@ def load_quantizer_encodings(
         if skipped_count > 0:
             print(f"   跳过数量: {skipped_count} 个")
     
+    get_run().message(f"编码加载完成 | 加载 {loaded_count} 个量化器 | 跳过 {skipped_count} 个")
     return {
         'loaded': loaded_count,
         'skipped': skipped_count,

@@ -115,7 +115,7 @@ def _postprocess_with_retry(
 
 
 # ---------- Public API ----------
-@logged_export('export_dir', task='torch_export')
+@logged_export('export_dir', task='torch_export', report_artifacts=True)
 def export_onnx_json(
     sim,
     export_dir: str,

@@ -216,12 +216,11 @@ def _linear_layer_config(group, type_config, name_config):
     if terminal_match not in ('name', 'pattern'):
         return entry, match
     terminal = {key: value for key, value in terminal.items() if not is_config_comment(key)}
-    if terminal.get('disable_quantization') and not (
-            match in ('name', 'pattern') and (entry or {}).get('disable_quantization')):
-        raise ValueError(f"{group['add']}: disable_quantization affects an internal Linear "
-                         'input; explicitly disable both original nodes to disable the group')
+    if terminal.get('is_quantized') is False and not (
+            match in ('name', 'pattern') and (entry or {}).get('is_quantized') is False):
+        raise ValueError(f"{group['add']} 属于融合 Linear，请将原 MatMul 和 Add 的 is_quantized 都设为 false。")
     for field in terminal:
-        if not field.startswith('output_') and field != 'disable_quantization':
+        if not field.startswith('output_') and field != 'is_quantized':
             raise ValueError(f"{group['add']}: explicit {field} refers to a removed internal "
                              'Linear input or parameter; configure the MatMul alias instead')
     merged = dict(entry or {})
@@ -367,9 +366,9 @@ def _apply_layer_config(sim: Any, op: Any, layer_config: Dict[str, Any],
                 activation_requests.add(op.name)
         plan.request(quantizer, field, value, f"{op.name}.{role}", fallback=fallback)
 
-    if layer_config.get("disable_quantization", False):
+    if layer_config.get("is_quantized") is False:
         for quantizer in inputs + outputs + [q for q in params.values() if q is not None]:
-            request(quantizer, "enabled", False, "disable_quantization")
+            request(quantizer, "enabled", False, "is_quantized")
         return "disabled"
 
     if not fallback:
@@ -504,7 +503,7 @@ def _apply_plan(plan):
             quantizer._rx_calibration_passthrough = settings["calibration_passthrough"]
 
 
-@logged_operation(capture_config=False)
+@logged_operation(capture_config=False, step=("node_overrides", "应用节点级量化覆盖"))
 def apply_node_override_config(
     sim: Any, node_override_config_file: str | Path | dict | None, verbose: bool = True
 ) -> Dict[str, Any]:
@@ -515,9 +514,7 @@ def apply_node_override_config(
         return apply_rules(sim, sim._rx_quantization_rules.with_nodes(node_override_config_file), verbose=verbose)
     config = load_mixed_precision_config(node_override_config_file)
     default_bitwidth = config.get("default_bitwidth", {})
-    default_disable = bool(
-        config.get("default_config", {}).get("disable_quantization", False)
-    )
+    default_disable = config.get("default_config", {}).get("is_quantized") is False
     layer_type_config = {
         key: value
         for key, value in config.get("layer_type_config", {}).items()
@@ -597,7 +594,7 @@ def apply_node_override_config(
         if layer_config is None:
             if default_disable:
                 action = _apply_layer_config(
-                    sim, op, {"disable_quantization": True}, plan, fallback=True,
+                    sim, op, {"is_quantized": False}, plan, fallback=True,
                     protected=protected, activation_requests=activation_requests,
                 )
                 if action == "disabled":
@@ -608,7 +605,7 @@ def apply_node_override_config(
             match = "default"
             stats["default_ops"] += 1
 
-        if not layer_config.get('disable_quantization', False):
+        if layer_config.get('is_quantized') is not False:
             internal_output = op.name in conv_bn and layer_config.get('output_bitwidth') is not None
             input_widths = layer_config.get('input_bitwidths')
             internal_input = op.name in batch_norms and (

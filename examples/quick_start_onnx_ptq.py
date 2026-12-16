@@ -25,13 +25,11 @@ export_onnx_json 导出产物，load_onnx_ptq_artifacts 加载后可继续推理
 
 from __future__ import annotations
 
-import contextlib
 import argparse
 import hashlib
 import json
 import random
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -102,25 +100,6 @@ def require_active_cuda_session(session, device=None) -> None:
         )
 
 
-@contextlib.contextmanager
-def stage(name: str, timings: dict | None = None):
-    """打印本阶段的耗时，并在提供 timings 时记录结果。"""
-    print("\n" + "=" * 70)
-    print(name)
-    print("=" * 70)
-    t0 = time.time()
-    try:
-        yield
-    finally:
-        dur = time.time() - t0
-        if timings is not None:
-            timings[name] = dur
-        if dur < 60:
-            print(f"⏱️  耗时: {dur:.2f} 秒")
-        else:
-            print(f"⏱️  耗时: {dur:.2f} 秒 ({dur / 60:.2f} 分钟)")
-
-
 def print_compare_report(title: str, report: list[dict]) -> None:
     """逐个输出张量展示形状、均方根误差和最大绝对误差。"""
     print(f"{title}:")
@@ -135,24 +114,6 @@ def print_accuracy_report(title: str, report: dict) -> None:
     """评估报告含分类结果时，打印 Top-1 准确率和对应样本数。"""
     if "top1_accuracy" in report:
         print(f"{title}: Top-1 {report['top1_accuracy'] * 100:.2f}% ({report['sample_count']} samples)")
-
-
-def print_stage_timings(timings: dict) -> None:
-    print("\n" + "=" * 70)
-    print("耗时汇总")
-    print("=" * 70)
-    total = sum(timings.values())
-    for name, dur in timings.items():
-        pct = (dur / total * 100) if total > 0 else 0
-        if dur < 60:
-            print(f"  {name:40s} {dur:8.2f} 秒 ({pct:5.1f}%)")
-        else:
-            print(
-                f"  {name:40s} {dur:8.2f} 秒 ({dur / 60:6.2f} 分钟, {pct:5.1f}%)"
-            )
-    print("-" * 70)
-    print(f"  {'总计':40s} {total:8.2f} 秒")
-    print("=" * 70)
 
 
 # ============================================================================
@@ -292,22 +253,12 @@ def _run_onnx_ptq(run, args) -> None:
     prefix = args.prefix or f"{model_path.stem}_ptq"
     run.note_inputs(model=model_path)
     providers = choose_providers(args.device)
-    timings: dict = {}
-
-    print("=" * 70)
     print("RX-MET ONNX PTQ 演示 — 标准用法（复用 RX 量化接口）")
-    print("=" * 70)
     print(f"model:      {model_path}")
     print(f"calib:      {calib_dir or args.data_dir}")
-    print(f"base config:   {args.base_config}")
-    print(f"node overrides: {args.node_overrides}")
     print(f"providers:  {providers}")
 
-    # ------------------------------------------------------------------
-    # 步骤 1: 加载数据和模型
-    #   每份校准或验证样本提供模型执行一次前向所需的全部输入。
-    # ------------------------------------------------------------------
-    with stage("步骤 1: 加载数据和模型", timings):
+    with run.step("prepare_data", "加载 ONNX 模型和样本"):
         if not args.base_config.is_file():
             raise FileNotFoundError(f"基础配置不存在: {args.base_config}")
         if calib_dir is None:
@@ -330,42 +281,23 @@ def _run_onnx_ptq(run, args) -> None:
             evaluation_feeds, validation_labels = feeds, None
             validation_dir = None
         print(f"输入 shape: {input_shapes}")
-        print(f"校准样本:   {len(feeds)}")
         print(f"评估数据:   {validation_dir or calib_dir} ({len(evaluation_feeds)} feeds)")
 
-    # ------------------------------------------------------------------
-    # 步骤 2: 浮点评估
-    #   ONNX 已是训练好的浮点图，这里只跑 FP32 参考输出，供后续对比。
-    # ------------------------------------------------------------------
-    with stage("步骤 2: 浮点评估", timings):
+    with run.step("evaluate_fp32", "浮点模型评估"):
         fp32_batches, fp32_evaluation = evaluate_onnx_dataset(
             model_path, evaluation_feeds, labels=validation_labels, providers=providers
         )
-        fp32_outputs = fp32_batches[0]
-        print(f"FP32 输出数量: {len(fp32_outputs)}")
-        for index, value in enumerate(fp32_outputs):
-            print(f"  output[{index}] shape={list(value.shape)}")
         print_accuracy_report("FP32 验证", fp32_evaluation)
 
-    # ------------------------------------------------------------------
-    # 步骤 3: 创建 QuantizationSimModel
-    #   先按基础配置创建 QuantSim，再应用节点覆盖。
-    # ------------------------------------------------------------------
-    with stage("步骤 3: 创建 sim", timings):
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        # 首份样本提供建图输入，JSON1 定义仿真量化器的基础设置。
-        sim = QuantizationSimModel(
-            original_model,
-            feeds[0],
-            base_config_file=args.base_config,
-            providers=providers,
-            work_dir=run.work / "aimet",
-        )
-        require_active_cuda_session(sim.session, args.device)
+    # 首份样本提供建图输入，JSON1 定义基础量化策略。
+    sim = QuantizationSimModel(
+        original_model, feeds[0], base_config_file=args.base_config,
+        providers=providers, work_dir=run.work / "aimet",
+    )
+    require_active_cuda_session(sim.session, args.device)
 
     # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时可省略此步骤。
-    with stage("节点级量化覆盖（可选）", timings):
-        apply_node_override_config(sim, node_override_config_file=args.node_overrides, verbose=False)
+    apply_node_override_config(sim, node_override_config_file=args.node_overrides, verbose=False)
 
     # 可选回调用独立样本比较各阶段。只关心最终模型时可省略 on_stage_end。
     evaluations = {"fp32": fp32_evaluation}
@@ -378,9 +310,8 @@ def _run_onnx_ptq(run, args) -> None:
         print_compare_report(f"{name} vs FP32", result["comparison"])
         print_accuracy_report(f"{name} 验证", result)
 
-    with stage("步骤 4: 整模型校准和自动转换", timings):
-        # 每个 feed 是一次推理的输入字典。JSON1 决定 Po2 和 bias 对齐是否执行。
-        report = compute_encodings(sim, feeds, on_stage_end=evaluate_stage)
+    # 每个 feed 是一次推理的输入字典。JSON1 决定 Po2 和 bias 对齐是否执行。
+    report = compute_encodings(sim, feeds, on_stage_end=evaluate_stage)
     policy = report["effective_config"]
     ptq_report = evaluations["ptq"]["comparison"]
     po2_metadata = {}
@@ -396,23 +327,18 @@ def _run_onnx_ptq(run, args) -> None:
         }
 
     # 导出静态 ONNX 和配套编码，后续直接恢复网格。
-    with stage("步骤 5: 保存量化产物", timings):
-        artifacts = export_onnx_json(sim, output_dir=run.exports, filename_prefix=prefix)
-        print("最终产物请配套使用 .onnx 模型和 .json 量化参数：")
-        print(f"ONNX 模型 (.onnx): {artifacts['onnx']}")
-        print(f"量化参数 (.json):  {artifacts['encodings']}")
+    artifacts = export_onnx_json(sim, output_dir=run.exports, filename_prefix=prefix)
 
     # 从制品恢复会话，用相同的验证样本评估。
-    with stage("步骤 6: 重新加载并评估", timings):
-        restored = load_onnx_ptq_artifacts(artifacts, evaluation_feeds[0], providers=providers)
+    restored = load_onnx_ptq_artifacts(artifacts, evaluation_feeds[0], providers=providers)
+    with run.step("evaluate_reloaded", "重载模型评估"):
         _, reload_evaluation = evaluate_onnx_dataset(
             restored, evaluation_feeds, labels=validation_labels, providers=providers)
-        evaluations['reloaded'] = reload_evaluation
-        print(f"重新加载后完成 {reload_evaluation['feed_count']} 份样本推理")
+        evaluations["reloaded"] = reload_evaluation
         print_accuracy_report("重新加载后的模型", reload_evaluation)
 
     # 保存样本摘要、实际生效的配置和评估结果，便于对照不同量化实验。
-    metadata_path = write_onnx_ptq_metadata(
+    write_onnx_ptq_metadata(
         run.exports,
         prefix,
         {
@@ -444,8 +370,6 @@ def _run_onnx_ptq(run, args) -> None:
             "compiler_encodings": str(artifacts["encodings"]),
         },
     )
-    print_stage_timings(timings)
-    print(f"\n量化流程完成。metadata: {metadata_path}\n")
 
 
 if __name__ == "__main__":

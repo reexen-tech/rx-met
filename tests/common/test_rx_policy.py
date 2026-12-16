@@ -242,6 +242,93 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GRU_config.operator_config.output.signed.*冲突"):
             QuantizationRules(base)
 
+    def test_unknown_group_preserves_defaults_and_overrides(self):
+        from aimet_common.rx_config import operator_group
+
+        self.assertEqual(operator_group("Conv", groups=4), "UNKNOWN")
+        self.assertEqual(operator_group("Conv", groups=4, in_channels=4), "VE")
+        self.assertEqual(operator_group("Conv", groups=4, weight_shape=(16, 2, 1, 1)), "TE")
+        self.assertEqual(operator_group("Add", domain="vendor"), "UNKNOWN")
+        for te in (True, False):
+            rules = QuantizationRules({
+                "defaults": {"activations": {"is_input_quantized": True, "is_output_quantized": False},
+                             "params": {"weight": {"is_quantized": False}}},
+                "op_group": {"TE": {"is_quantized": te}, "VE": {"is_quantized": not te}},
+                "op_type": {"CustomOp": {"output_bitwidth": 13}},
+            }, {"layer_name_config": {"custom": {"is_output_quantized": True}}}, operator_types={"CustomOp"})
+            with self.assertLogs("rx_met.config", "WARNING") as logs:
+                rule = rules.resolve("custom", "CustomOp", ["data"], ["weight", "bias1"])
+            self.assertEqual(rule.op_group, "UNKNOWN")
+            self.assertTrue(rule.inputs[0]["is_quantized"])
+            self.assertTrue(rule.output["is_quantized"])
+            self.assertEqual(rule.output["bitwidth"], 13)
+            self.assertFalse(rule.params["weight"]["is_quantized"])
+            self.assertNotIn("is_quantized", rule.params["bias1"])
+            self.assertIn("无法判断 TE/VE", "\n".join(logs.output))
+
+    def test_unknown_node_hint_can_be_used_as_json2(self):
+        for name in ('encoder.0.norm', '层/one."bias"', 'literal*?[1]', ''):
+            with self.subTest(name=name):
+                base = {"defaults": {"activations": {"is_output_quantized": True}}}
+                rules = QuantizationRules(base)
+                with self.assertLogs("rx_met.config", "WARNING") as logs:
+                    rules.resolve(name, "VendorOp", ["data"], ["bias1"], domain="custom")
+                hint = json.loads(logs.output[0].split("示例：", 1)[1])
+                key = rules.unknown_nodes[name]["json2_key"]
+                self.assertEqual(rules.unknown_nodes[name]["params"], ["bias1"])
+                self.assertIn(key, hint["layer_name_config"])
+                override = rules.with_nodes(hint)
+                target = override.resolve(name, "VendorOp", ["data"], ["bias1"], domain="custom")
+                self.assertEqual(target.match, key)
+                self.assertTrue(target.disabled)
+                self.assertFalse(target.params["bias1"]["is_quantized"])
+                other = override.resolve("literalOther1", "VendorOp", ["data"], domain="custom")
+                self.assertIsNone(other.match)
+                self.assertTrue(other.output["is_quantized"])
+
+    def test_node_switch_precedence_and_legacy_alias(self):
+        base = {
+            "defaults": {"activations": {"is_input_quantized": True, "is_output_quantized": True},
+                         "params": {"weight": {"is_quantized": True}, "bias": {"is_quantized": False}}},
+            "op_group": {"TE": {"is_quantized": False}},
+        }
+
+        def resolve(settings):
+            rules = QuantizationRules(base, {"layer_name_config": {"fc": settings}})
+            return rules.resolve("fc", "Gemm", ["data"], ["weight", "bias"])
+
+        for inherited in ({"is_quantized": None}, {"disable_quantization": False}):
+            self.assertEqual(resolve(inherited), resolve({}))
+        enabled = resolve({"is_quantized": True, "is_output_quantized": False})
+        self.assertTrue(enabled.inputs[0]["is_quantized"])
+        self.assertFalse(enabled.output["is_quantized"])
+        self.assertTrue(enabled.params["weight"]["is_quantized"])
+        self.assertFalse(enabled.params["bias"]["is_quantized"])
+        disabled = resolve({"is_quantized": False})
+        self.assertTrue(disabled.disabled)
+        self.assertTrue(disabled.sources["input"][0]["is_quantized"].endswith(".fc.is_quantized"))
+        self.assertEqual(disabled, resolve({"disable_quantization": True}))
+        self.assertEqual(disabled, resolve({"disable_quantization": True, "is_quantized": False}))
+        for value in (True, False):
+            with self.assertRaisesRegex(ValueError, "fc.is_quantized.*disable_quantization.*冲突"):
+                resolve({"is_quantized": value, "disable_quantization": value})
+        with self.assertRaisesRegex(ValueError, "fc.is_quantized"):
+            resolve({"is_quantized": False, "params": {"bias": {"is_quantized": True}}})
+        with self.assertRaisesRegex(ValueError, "fc.is_quantized"):
+            resolve({"is_quantized": "False"})
+
+    def test_native_node_switch_matches_nested_setting(self):
+        for kind in ("GRU", "LSTM"):
+            for flag in (False, True):
+                config = {"is_quantized": flag}
+                nodes = {"layer_name_config": {"rnn": config}}
+                rules = QuantizationRules({}, nodes)
+                actual = rules.recurrent.for_node(kind, "rnn")["quantization_config"]["use_quantization"]
+                self.assertEqual(actual, flag)
+                config["quantization_config"] = {"is_quantized": not flag}
+                with self.assertRaisesRegex(ValueError, "rnn.is_quantized.*冲突"):
+                    QuantizationRules({}, nodes)
+
     def test_group_precedence(self):
         base = {
             "defaults": {"activations": {"is_input_quantized": True, "is_output_quantized": True},

@@ -90,6 +90,66 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
         return create_onnx_ptq_sim(fixtures.make_graph(), self.fixture.feed, activation_type='int16',
                                    quant_scheme='tf', **kwargs)
 
+    def test_four_public_calls_own_progress_and_output_paths(self):
+        from aimet_torch import rx_quant as tq
+        from aimet_onnx import rx_quant as oq
+
+        x = torch.ones(1, 4)
+        # Interleave two implicit sessions without wrapping them in execution().
+        sims = {
+            tq: tq.QuantizationSimModel(nn.Sequential(nn.Linear(4, 2)).eval(), x),
+            oq: oq.QuantizationSimModel(fixtures.make_graph(), self.fixture.feed),
+        }
+        for api, sim in sims.items():
+            with self.subTest(api=api.__name__):
+                api.apply_node_override_config(sim, {"layer_name_config": {}}, verbose=False)
+                batches = (x.repeat(n, 1) for n in (2, 3)) if api is tq else iter([self.fixture.feed] * 2)
+                result = api.compute_encodings(sim, batches)
+                artifacts = api.export_onnx_json(sim, self.path / api.__name__, "model")
+                root = artifacts["onnx"].parent.parent
+                record = self.read_run(root)
+                steps = record["steps"]
+                self.assertEqual([item["name"] for item in steps],
+                                 ["create_sim", "node_overrides", "calibration", "power_of_2",
+                                  "bias_alignment", "export"])
+                self.assertTrue(all(item["status"] == "completed" and item["elapsed_s"] >= 0
+                                    for item in steps))
+                expected = {"batches": 2, "samples": 5 if api is tq else 2}
+                self.assertEqual(result["calibration"], expected)
+                self.assertEqual(steps[2]["counts"], expected)
+                report = json.loads((root / "quantization_report.json").read_text())
+                self.assertEqual(report["events"][0]["calibration"], expected)
+                text = (root / "run.log").read_text()
+                self.assertEqual(text.count("耗时汇总"), 1)
+                for key in ("onnx", "encodings"):
+                    self.assertEqual(root / steps[-1]["artifacts"][key], artifacts[key])
+                    self.assertIn(str(artifacts[key]), text)
+
+    def test_ambiguous_batch_size_and_calibration_failure(self):
+        from aimet_common.rx_workflow import _batch_size
+        from aimet_torch import rx_quant as tq
+
+        self.assertEqual(_batch_size((torch.ones(3, 4), torch.ones(3, 1))), 3)
+        self.assertIsNone(_batch_size({"x": np.ones((2, 4)), "state": np.ones((3, 4))}))
+        self.assertIsNone(_batch_size(torch.ones(4)))
+        x = torch.ones(1, 4)
+        with self.assertRaisesRegex(RuntimeError, "input failed"), runtime.execution(self.path / "failure") as run:
+            sim = tq.QuantizationSimModel(nn.Sequential(nn.Linear(4, 2)).eval(), x)
+
+            def samples():
+                yield x
+                raise RuntimeError("input failed")
+
+            tq.compute_encodings(sim, samples())
+
+        failed = self.read_run(run.root)["steps"][-1]
+        self.assertEqual((failed["name"], failed["status"]), ("calibration", "failed"))
+        self.assertEqual(failed["counts"], {"samples": 1, "batches": 1})
+
+    @staticmethod
+    def read_run(root):
+        return json.loads((root / "run.json").read_text())
+
     def test_config_summary_before_first_sample(self):
         from aimet_torch import rx_quant as tq
         from aimet_onnx import rx_quant as oq

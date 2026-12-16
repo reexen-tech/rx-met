@@ -208,7 +208,7 @@ def load_onnx_ptq_inputs(
     return original_model, input_shapes, feeds
 
 
-@logged_operation(capture_config=False)
+@logged_operation(capture_config=False, step=("create_sim", "创建 ONNX QuantSim"), model_init=True)
 def create_onnx_ptq_sim(
     original_model: onnx.ModelProto,
     dummy_input: Dict[str, np.ndarray],
@@ -331,7 +331,7 @@ def evaluate_onnx_outputs(
     return compare_outputs(reference, run_onnx_feed(source, feed, providers))
 
 
-@logged_export('output_dir', task='onnx_export')
+@logged_export('output_dir', task='onnx_export', report_artifacts=True)
 def export_onnx_json(
     sim: Any,
     original_model: onnx.ModelProto,
@@ -377,7 +377,7 @@ def export_onnx_json(
     }
 
 
-@logged_operation(capture_config=False)
+@logged_operation(capture_config=False, step=("reload", "重载并校验 ONNX 量化制品"))
 def load_onnx_ptq_artifacts(
     artifacts: Dict[str, Any],
     dummy_input: Dict[str, np.ndarray],

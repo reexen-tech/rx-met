@@ -275,7 +275,10 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
     ):
         from aimet_common.rx_config import QuantizationRules, effective_config, resolve_json1_path
 
-        rx_rules = QuantizationRules(resolve_json1_path(config_file))
+        from aimet_torch.rx_rules import _onnx_type
+
+        rx_rules = QuantizationRules(resolve_json1_path(config_file),
+                                     operator_types=(_onnx_type(m) for m in model.modules()))
         if _rx_whole_model:
             self._rx_calibration = dict(quant_scheme=quant_scheme, percentile_value=percentile_value)
             calibration = effective_config(rx_rules, **self._rx_calibration)["calibration"]

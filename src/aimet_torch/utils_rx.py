@@ -677,7 +677,7 @@ def _set_weight_granularity(module, per_channel, name):
     module.param_quantizers['weight'] = replacement
 
 
-@logged_operation(capture_config=False)
+@logged_operation(capture_config=False, step=("node_overrides", "应用节点级量化覆盖"))
 def apply_node_override_config(
     sim_model, node_override_config_file: str | Path | dict | None, verbose: bool = True
 ) -> Dict[str, int]:
@@ -730,7 +730,7 @@ def apply_node_override_config(
                         if not is_config_comment(k)}
     
     # 检查默认配置是否要求禁用量化
-    default_disable_quantization = default_config.get('disable_quantization', False)
+    default_disable_quantization = default_config.get('is_quantized') is False
     
     with log_details(verbose):
         print("\n" + "="*70)
@@ -794,7 +794,7 @@ def apply_node_override_config(
         settings = settings or {}
         # 先完整校验当前量化模型，再统一应用设置，避免过期配置被部分执行。
         _validate_input_config_size(name, module, settings)
-        if settings.get('disable_quantization', False):
+        if settings.get('is_quantized') is False:
             continue
         bindings = [(role if role in ('weight', 'bias') else 'param', None, q)
                     for role, q in getattr(module, 'param_quantizers', {}).items()]
@@ -853,7 +853,7 @@ def apply_node_override_config(
 
         # 应用配置
         if layer_config:
-            if layer_config.get('disable_quantization', False):
+            if layer_config.get('is_quantized') is False:
                 _disable_quantization(module, name, verbose)
                 stats['disabled_count'] += 1
                 continue

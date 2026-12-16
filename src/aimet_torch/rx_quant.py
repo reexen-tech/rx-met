@@ -6,6 +6,7 @@ import torch
 
 from aimet_common.rx_config import resolve_config_alias, quantization_config_hint
 from aimet_common.rx_workflow import Workflow, check_exportable
+from aimet_common.run_context import logged_operation
 from aimet_torch import utils_rx
 from aimet_torch.native_recurrent import validate_native_po2_targets
 from aimet_torch.power_of_2_quantization import named_generic_quantizers
@@ -13,6 +14,7 @@ from aimet_torch.rx_export.export_onnx_json import export_onnx_json as _export
 from aimet_torch.v2 import nn, quantsim
 
 
+@logged_operation(capture_config=False, step=("create_sim", "创建 PyTorch QuantSim"), model_init=True)
 def QuantizationSimModel(model, dummy_input, *, base_config_file=None, config_file=None, **kwargs):
     """Create a v2 QuantSim, retaining the input structure for deployment."""
     base = resolve_config_alias(base_config_file, config_file, "base_config_file", "config_file")

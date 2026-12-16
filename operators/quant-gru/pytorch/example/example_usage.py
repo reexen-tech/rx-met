@@ -91,7 +91,7 @@ def example_quantization_with_json():
     """
     示例 2: 使用 JSON 配置进行量化
 
-    权重/偏置可在 JSON 中设置 quantization_granularity，详见示例 11。
+    权重和偏置可在 JSON 中设置 granularity，详见示例 11。
     """
     _banner(2, "使用 JSON 配置进行量化")
 
@@ -417,9 +417,9 @@ def example_adjust_quant_config():
 
 def example_weight_bias_granularity():
     """
-    示例 11: 权重和偏置的量化粒度（JSON quantization_granularity）
+    示例 11: 权重和偏置的量化粒度（JSON granularity）
 
-    通过临时 JSON 配置 PER_TENSOR / PER_GATE / PER_CHANNEL，勿使用私有 _bitwidth_config 字段。
+    通过临时 JSON 配置 per_tensor、per_gate 或 per_channel，勿使用私有 _bitwidth_config 字段。
     """
     _banner(11, "权重和偏置的量化粒度设置")
 
@@ -452,8 +452,8 @@ def example_weight_bias_granularity():
                 op: {
                     "bitwidth": 8,
                     "is_symmetric": True,
-                    "is_unsigned": False,
-                    "quantization_granularity": granularity_name,
+                    "signed": True,
+                    "granularity": granularity_name.lower(),
                 }
                 for op in weight_ops
             }
@@ -461,7 +461,7 @@ def example_weight_bias_granularity():
                 json.dump(
                     {
                         "GRU_config": {
-                            "default_config": {"disable_quantization": False},
+                            "quantization_config": {"is_quantized": True},
                             "operator_config": operator_config,
                         }
                     },

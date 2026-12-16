@@ -59,7 +59,7 @@
 
 原生 GRU 和 LSTM 的整层开关和内部量化点见专用字段表。普通 `torch.nn.GRU` 和 `torch.nn.LSTM` 的类型键仍是 `GRU` 和 `LSTM`。 [GRU 和 LSTM 配置](Quant_config.md#quantgru-和-quantlstm) · [静态 MatMul](Quant_config.md#静态-matmul-的角色配置)
 
-ONNX 将 MatMul 和 Add 规范化为 Linear 后，JSON2 用原 MatMul 名配置输入、参数和输出。原 Add 名可配置最终输出。从原 Add 名请求 `disable_quantization` 时，原 MatMul 的规则也需要关闭量化。两个名称对同一输出提出冲突设置时会报错。 Linear 节点规则见源码 `aimet_onnx/rx_ptq/rules.py`
+ONNX 将 MatMul 和 Add 规范化为 Linear 后，JSON2 用原 MatMul 名配置输入、参数和输出。原 Add 名可配置最终输出。从原 Add 名设置 `is_quantized: false` 时，原 MatMul 的规则也需要设置 `is_quantized: false`。两个名称对同一输出提出冲突设置时会报错。 Linear 节点规则见源码 `aimet_onnx/rx_ptq/rules.py`
 
 ## 在模型中核对
 
