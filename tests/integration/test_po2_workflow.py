@@ -357,13 +357,19 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
             def forward(self, x):
                 return self.add(x=2., y=x)
 
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        config = Path(temp.name) / "add.json"
+        recipe = json.loads(Path(BASE_CONFIG).read_text())
+        recipe["op_type"]["Add"] = {"is_input_quantized": True, "is_output_quantized": True}
+        config.write_text(json.dumps(recipe))
         for device in self.devices:
             for model_type in (ScalarFirst, KeywordScalarFirst):
                 with self.subTest(device=device, model=model_type.__name__):
                     x = torch.linspace(-1.3, 1.7, 8, device=device).reshape(2, 4)
                     prepared = prepare_model(model_type().to(device).eval())
                     sim = QuantizationSimModel(prepared, x, quant_scheme='tf',
-                                               config_file=str(BASE_CONFIG))
+                                               config_file=str(config))
                     with self.assertRaisesRegex(RuntimeError, 'calibrat|initializ'):
                         apply_power_of_2_workflow(sim.model, verbose=False)
                     with compute_encodings(sim.model):

@@ -678,6 +678,9 @@ class BaseQuantizationMixin(abc.ABC):
         orig_module = orig_module_cls.__new__(orig_module_cls)
         orig_module.__dict__ = self.__dict__.copy()
         orig_module.__dict__.pop("forward", None)
+        # Cached rules describe the quantizer slots removed below.
+        orig_module.__dict__.pop("_rx_applied_node_rules", None)
+        orig_module.__dict__.pop("_rx_rule_origins", None)
 
         # NOTE: We use custom copy function _shallow_copy, which is a superset of dict.copy(),
         #       to circumvent an OOP failure in deepspeed where ZeROOrderedDict.copy()

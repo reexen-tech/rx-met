@@ -181,12 +181,12 @@ class FxParameterQuantizationTest(unittest.TestCase):
                         if dtype == QuantizationDataType.float:
                             self.assertTrue(all(not p.requires_grad for p in q.parameters()))
 
-    def make_sim(self, quant_scheme='tf'):
+    def make_sim(self, quant_scheme='tf', config=CONFIG):
         torch.manual_seed(42)
         self.x = torch.randn(2, 3, 4, 4)
         self.fp = Model().eval()
         sim = QuantizationSimModel(prepare_model(copy.deepcopy(self.fp)), self.x,
-                                  quant_scheme=quant_scheme, config_file=str(CONFIG))
+                                  quant_scheme=quant_scheme, config_file=str(config))
         if quant_scheme == 'percentile':
             sim.set_percentile_value(99.99)
         with torch.no_grad(), compute_encodings(sim.model):
@@ -313,9 +313,13 @@ class FxParameterQuantizationTest(unittest.TestCase):
             torch.testing.assert_close(fresh.model(self.x), expected, rtol=0, atol=0)
 
     def test_export_preserves_parameter_encodings_and_reload(self):
-        sim = self.make_sim()
-        expected = sim.model(self.x).detach()
         with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 've.json'
+            recipe = json.loads(Path(CONFIG).read_text())
+            recipe['op_group']['VE']['is_quantized'] = True
+            config.write_text(json.dumps(recipe))
+            sim = self.make_sim(config=config)
+            expected = sim.model(self.x).detach()
             graph_path, encoding_path = export_onnx_json(sim, directory, 'bn', tuple(self.x.shape))
             graph = onnx.load(graph_path)
             self.assertNotIn('rx_met.parameter_calibration', {entry.key for entry in graph.metadata_props})
@@ -326,7 +330,7 @@ class FxParameterQuantizationTest(unittest.TestCase):
             for node in graph.graph.node:
                 if node.op_type in ('Mul', 'Add') and len(node.input) > 1 and node.input[1] in ['bn.weight', 'bn.bias']:
                     self.assertNotIn('1', enc['activation_encodings'][node.name]['input'])
-            fresh = self.make_sim()
+            fresh = self.make_sim(config=config)
             load_quantizer_encodings(fresh.model, encoding_path, skip_if_not_found=False,
                                      allow_overwrite=False, verbose=False)
             torch.testing.assert_close(fresh.model(self.x), expected, atol=1e-6, rtol=1e-5)

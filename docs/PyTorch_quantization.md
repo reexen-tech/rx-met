@@ -267,3 +267,89 @@ print("Restored:", evaluate(restored_sim.model))
 若恢复失败，先核对模型结构、准备方式、基础配置及所用的可选覆盖配置、默认位宽和量化方案，再检查编码覆盖。
 保存的是 QuantSim `state_dict` 或阶段文件时，按[对应恢复方式](Export_and_reload.md#权重和编码恢复)
 处理，不与本教程的主权重检查点混用。
+
+## 8. 分阶段量化训练
+
+本节是独立的 CUDA QAT 示例。同一类型的算子一起启用时，每轮给 `base_config_file` 传一份 JSON1 即可，无需调用
+`apply_node_override_config()`。如果同一模型有多个 Conv，只想先开启其中一个，再用 JSON2 按节点名覆盖。
+
+以 `Conv1d → QuantGRU → Add` 为例，三个模块分别命名为 `conv`、`rnn`、`add`。
+使用带 bias 的单向 GRU，直连端口采用相同的逐张量 INT8 格式。
+整数 QuantSim 默认启用原生 GRU。关闭 TE、VE 两组普通算子后，用 `op_type` 逐轮开启需要的类型。
+以下两段代码在仓库根目录依次执行。
+
+| 本轮 JSON1 | 累计开启的量化类型 | 本轮更新的模型权重 |
+|---|---|---|
+| `base1.json` | GRU | GRU |
+| `base2.json` | GRU、Conv | Conv |
+| `base3.json` | GRU、Conv、Add | Add 没有可训练权重，只校准和评估 |
+
+从[基础配置](../examples/config/base_config.json)生成三份配置。Conv 的输入、输出、权重和 bias 分别开启，第三轮保留第二轮的 Conv 规则。
+
+```python
+import json
+from pathlib import Path
+
+config = json.loads(Path("examples/config/base_config.json").read_text())
+for group in ("TE", "VE"):
+    config["op_group"][group]["is_quantized"] = False
+
+ports = {"is_input_quantized": True, "is_output_quantized": True}
+for stage in (1, 2, 3):
+    if stage == 2:
+        config["op_type"]["Conv"] = {
+            **ports,
+            "params": {"weight": {"is_quantized": True}, "bias": {"is_quantized": True}},
+        }
+    if stage == 3:
+        config["op_type"]["Add"] = ports
+    Path(f"base{stage}.json").write_text(json.dumps(config, indent=2))
+```
+
+下面是接入训练脚本的片段。`build_model()` 返回带初始权重的同结构模型，能严格加载导出的主权重。
+`dummy_input` 和可重复迭代的 `calibration_data` 使用 CUDA 张量。
+`train` 和 `evaluate` 由训练脚本提供，训练时保持 BatchNorm 统计量冻结。
+导入默认锁定已有量化网格，优化器参数列表决定更新哪些模型权重。
+
+```python
+import torch
+from aimet_torch import rx_quant as tq
+from aimet_torch.staged_quantization_utils import load_quantizer_encodings
+from aimet_torch.utils_rx import freeze_quantizer_parameters, set_train_mode_freeze_bn
+
+for stage, target in [(1, "rnn"), (2, "conv"), (3, None)]:
+    model = build_model()
+    if stage > 1:
+        state = torch.load(weights, map_location="cpu", weights_only=True)
+        model.load_state_dict(state["model"], strict=True)
+    sim = tq.QuantizationSimModel(
+        model.cuda().eval(), dummy_input, base_config_file=f"base{stage}.json"
+    )
+    if stage > 1:
+        load_quantizer_encodings(sim.model, str(encodings), skip_if_not_found=False)
+    tq.compute_encodings(sim, calibration_data)
+
+    if target:
+        freeze_quantizer_parameters(sim.model)
+        set_train_mode_freeze_bn(sim.model)
+        layer = getattr(sim.model, target)
+        optimizer = torch.optim.Adam((p for p in layer.parameters() if p.requires_grad))
+        train(sim.model, optimizer)
+
+    sim.model.eval()
+    evaluate(sim.model)
+    sim.model.cpu().eval()
+    artifacts = tq.export_onnx_json(sim, f"output/stage{stage}", "model")
+    encodings = Path(artifacts["encodings"])
+    weights = encodings.parent / "model.weights.pth"
+    master = sim.get_original_model(sim.model, qdq_weights=False)
+    torch.save({"model": master.state_dict()}, weights)
+```
+
+每轮在返回的导出目录中保留`model.onnx`、编译器编码 `model.json` 和主权重 `model.weights.pth`。
+跨进程接续时，将 `weights` 和 `encodings` 分别指向上一轮配套的 PTH 和 JSON，从下一轮开始执行。
+第二轮 Conv 输出应继承 GRU 输入网格，第三轮与 GRU 输出直连的 Add 输入应继承该输出网格。
+
+首次接入时，用本轮 JSON1、PTH 和 JSON 重建同一轮模型，比较相同输入的推理结果。
+如果导出后节点名与模块名无法对应，部分编码可能被跳过。检查方法和阶段编码的替代路径见
+[权重和编码恢复](Export_and_reload.md#权重和编码恢复)及[分阶段编码保存与恢复](Export_and_reload.md#分阶段编码保存与恢复)。

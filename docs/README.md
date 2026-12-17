@@ -10,6 +10,7 @@
 | 选择 CPU/CUDA 环境、安装应用、启动容器 | [用户使用指南](User_guide.md) |
 | 准备数据并运行已有示例 | [KWS 与 ONNX 示例](../examples/README.md) |
 | 接入自己的模型 | [PyTorch PTQ/QAT](PyTorch_quantization.md) 或 [已有 ONNX 的 PTQ](ONNX_PTQ_COMPILER.md) |
+| 分轮开启 GRU、Conv、Add，接续上一轮训练 | [分阶段量化训练](PyTorch_quantization.md#8-分阶段量化训练) |
 | 调整位宽、校准策略和循环层设置 | [量化配置参考](Quant_config.md) |
 | 导出部署制品、保存和恢复量化模型 | [导出与恢复参考](Export_and_reload.md) |
 | 查找输出、日志和配置快照 | [运行目录与日志](Runtime_outputs.md) |

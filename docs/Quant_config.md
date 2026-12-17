@@ -706,6 +706,8 @@ QuantSim、应用相同配置并加载编码；完整 QuantSim `state_dict` 则�
 
 ## 分阶段量化
 
+按算子类型逐轮启用量化时，可只用 JSON1，见[分阶段量化训练](PyTorch_quantization.md#8-分阶段量化训练)。
+
 每个模型根据自身结构与精度评估维护阶段划分、配置、校准数据、权重和评估结果。
 使用 `StagedQuantizationManager` 时，在各阶段的 `node_override_config_file` 指定 JSON2。
 该路径相对于阶段配置文件所在目录。调用 `prepare_stage(..., apply_node_overrides=False)`

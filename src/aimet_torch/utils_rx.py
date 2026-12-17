@@ -1283,6 +1283,12 @@ def _align_conv_bias_scale(model, verbose: bool = True, bias_bitwidth: int | Non
         validate_bias_values(module.bias.detach().double().cpu().numpy(),
                              target.double().cpu().numpy(), bias_bitwidth, name=name, model=model)
 
+        if not all(bias_q._is_overwrite_allowed.values()):
+            if (bias_q.bitwidth != bias_bitwidth or not bias_q.signed or not bias_q.symmetric
+                    or not torch.all(bias_q.get_scale().flatten() == target)):
+                raise ValueError(f"{name} 的 bias 已冻结且不匹配累加器网格")
+            continue
+
         aligned = copy.deepcopy(bias_q)
         aligned.bitwidth = bias_bitwidth
         aligned.signed = True

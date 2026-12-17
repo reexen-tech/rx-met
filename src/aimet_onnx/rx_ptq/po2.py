@@ -273,7 +273,11 @@ def align_onnx_bias_scale(sim: Any, *, bias_bitwidth: int | None = None) -> Dict
                 f"请在{quantization_config_hint(sim)}中将对应算子的 params.bias.per_channel_quantization 设为 true。"
             )
         if bias_quantizer.is_encoding_frozen():
-            raise ValueError(f"{bias.name}: bias quantizer is frozen")
+            if (not bias_quantizer.signed or not bias_quantizer.use_symmetric_encodings
+                    or bias_quantizer.bitwidth != bias_bitwidth
+                    or old_scales != [item["scale"] for item in aligned]):
+                raise ValueError(f"{bias.name}: frozen bias does not match accumulator grid")
+            continue
         signature = (tuple(item['scale'] for item in aligned), per_channel)
         previous = shared_biases.get(id(bias_quantizer))
         if previous is not None:
@@ -360,6 +364,8 @@ def align_sim_encodings_to_po2(
         if not encodings:
             raise RuntimeError(f"enabled quantizer 尚未初始化: {name}")
         old_scales = [float(encoding.delta) for encoding in encodings]
+        if quantizer.is_encoding_frozen():
+            continue
         new_scales = _align_quantizer(quantizer, method=method, tolerance=tolerance)
         if old_scales != new_scales:
             changes.append(

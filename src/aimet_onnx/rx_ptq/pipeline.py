@@ -343,6 +343,8 @@ def export_onnx_json(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     original_model = getattr(sim, '_rx_normalized_model', original_model)
+    from .shared_grids import sync_grids
+    sync_grids(sim, verify=True)
     validate_legacy_linear_boundaries(original_model)
     converter = CompilerEncodingConverter(sim, original_model)
     payload, coverage = converter.convert()

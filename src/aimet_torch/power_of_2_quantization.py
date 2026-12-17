@@ -257,6 +257,8 @@ def apply_power_of_2_quantization(model, method: str = "round", tolerance: float
         if id(quantizer) in seen:
             continue
         seen.add(id(quantizer))
+        if not all(quantizer._is_overwrite_allowed.values()):
+            continue
         if quantizer.is_initialized():
             total_quantizers += 1
             if modify_quantizer_to_power_of_2(quantizer, name, method, tolerance, verbose):

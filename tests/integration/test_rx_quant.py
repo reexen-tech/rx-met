@@ -101,6 +101,183 @@ class UnifiedTest(unittest.TestCase):
                         if te:
                             self.assertEqual(bias.bitwidth, 32)
 
+    def test_locked_consumer_wins_and_conflicts_do_not_mutate_either_side(self):
+        sample = self.x.to(self.device)
+        self.config.write_text(json.dumps({"defaults": {"activations": {
+            "is_input_quantized": True, "is_output_quantized": True}}}))
+        model = torch.nn.Sequential(torch.nn.ReLU(), torch.nn.ReLU()).eval().to(self.device)
+        for conflict in (True, False):
+            sim = tq.QuantizationSimModel(model, sample, base_config_file=self.config)
+            a, b = sim.model[0].output_quantizers[0], sim.model[1].input_quantizers[0]
+            for q, limit in ((a, 2.), (b, 4.)):
+                q.set_range(sample.new_tensor(-limit), sample.new_tensor(limit))
+            b.allow_overwrite(False)
+            original = b.get_scale().detach().clone()
+            if conflict:
+                a.allow_overwrite(False)
+                with self.assertRaisesRegex(ValueError, "0.output.*1.input"):
+                    tq.compute_encodings(sim, [sample], enable_po2=False)
+                self.assertIs(sim.model[0].output_quantizers[0], a)
+                self.assertIs(sim.model[1].input_quantizers[0], b)
+            else:
+                tq.compute_encodings(sim, [sample], enable_po2=False)
+                self.assertIs(sim.model[0].output_quantizers[0], b)
+            self.assertTrue(torch.equal(original, b.get_scale()))
+
+    def test_cumulative_native_stages(self):
+        from aimet_torch.staged_quantization_utils import load_quantizer_encodings, save_quantizer_encodings
+        from aimet_torch._base.nn.modules.custom import Add
+        from quant_gru import QuantGRU
+        from quant_lstm import QuantLSTM
+
+        class Network(torch.nn.Module):
+            def __init__(self, cell):
+                super().__init__()
+                self.conv = torch.nn.Conv1d(2, 2, 1)
+                self.rnn = cell(2, 2, batch_first=True)
+                self.add = Add()
+
+            def forward(self, x):
+                h, _ = self.rnn(self.conv(x).transpose(1, 2))
+                return self.add(h, x.transpose(1, 2))
+
+        base = Path(__file__).resolve().parents[2] / "examples/config/base_config.json"
+        recipe = json.loads(base.read_text())
+        recipe["op_group"]["VE"]["is_quantized"] = True
+        self.config.write_text(json.dumps(recipe))
+        nodes, stage = self.root / "nodes.json", self.root / "stage.json"
+        x = torch.arange(16, device=self.device).reshape(2, 2, 4).float() / 8
+        for cell, po2, conv_first in itertools.product((QuantGRU, QuantLSTM), (True, False), (False, True)):
+            model = Network(cell).eval().to(self.device)
+            old = {}
+            first = "rnn" if conv_first else "conv"
+            for disabled in ((first, "add"), ("add",), ()):
+                sim = tq.QuantizationSimModel(model, x, base_config_file=self.config)
+                nodes.write_text(json.dumps({"layer_name_config": {
+                    k: {"is_quantized": False} for k in disabled}}))
+                tq.apply_node_override_config(sim, nodes)
+                if old:
+                    load_quantizer_encodings(sim.model, str(stage))
+                tq.compute_encodings(sim, [x * (0.01 if old else 1.)], enable_po2=po2)
+                saved = save_quantizer_encodings(sim.model, str(stage))
+                for k, value in old.items():
+                    self.assertEqual(saved[k], value, k)
+                if "rnn" in disabled:
+                    old = saved
+                    continue
+                native = saved["activation_encodings"]["rnn"]
+                for name, side in (("conv.output_quantizers.0", "input"),
+                                   ("add.input_quantizers.0", "output")):
+                    if name.split(".")[0] not in disabled:
+                        self.assertEqual(saved[name]["scale"], native[side]["0"]["scale"])
+                old = saved
+            fresh = tq.QuantizationSimModel(model, x, base_config_file=self.config)
+            load_quantizer_encodings(fresh.model, str(stage))
+            with torch.no_grad():
+                actual = fresh.model(x)
+                self.assertEqual(actual.device.type, self.device)
+                torch.testing.assert_close(actual, sim.model(x), rtol=0, atol=0)
+
+    def test_onnx_cumulative_stages(self):
+        from tests.support.recurrent import gru_graph
+
+        model, feed = gru_graph(directions=1)
+        graph = model.graph
+        graph.initializer.append(numpy_helper.from_array(np.eye(2, dtype=np.float32)[:, :, None], "filter"))
+        graph.node[0].input[0] = "features"
+        graph.node.insert(0, helper.make_node("Conv", ["x", "filter"], ["features"],
+                                              name="conv", kernel_shape=[1]))
+        graph.node.append(helper.make_node("Add", ["y", "y"], ["sum"], name="add"))
+        graph.output[0].name = "sum"
+        base = Path(__file__).resolve().parents[2] / "examples/config/base_config.json"
+        recipe = json.loads(base.read_text())
+        recipe["op_group"]["VE"]["is_quantized"] = True
+        self.config.write_text(json.dumps(recipe))
+        nodes = self.root / "nodes.json"
+        sim = oq.QuantizationSimModel(model, feed, base_config_file=self.config, providers=self.providers)
+        old = {}
+        for stage, disabled in enumerate((("conv", "add"), ("add",), ())):
+            nodes.write_text(json.dumps({"layer_name_config": {
+                k: {"is_quantized": False} for k in disabled}}))
+            oq.apply_node_override_config(sim, nodes)
+            self.assertEqual(sim.session.get_providers()[0], self.providers[0])
+            oq.compute_encodings(sim, [{k: v / (stage + 1) for k, v in feed.items()}])
+            artifacts = oq.export_onnx_json(sim, self.root, f"stage{stage}")
+            current = json.loads(artifacts["encodings"].read_text())
+            for key in ("param_encodings", "activation_encodings"):
+                for name, value in old.get(key, {}).items():
+                    self.assertEqual(value, current[key][name], name)
+            old = current
+            sim = load_onnx_ptq_artifacts(artifacts, feed, providers=self.providers)
+        self.assertTrue({"conv", "user/gru", "add"} <= set(old["activation_encodings"]))
+
+    def test_native_state_reaches_onnx_consumer(self):
+        from tests.support.recurrent import gru_graph
+
+        model, feed = gru_graph(directions=1)
+        model.graph.node.append(helper.make_node("Relu", ["state"], ["activated"], name="act"))
+        shape = next(item for item in model.graph.output if item.name == "state")
+        model.graph.output.add().CopyFrom(shape)
+        model.graph.output[-1].name = "activated"
+        base = Path(__file__).resolve().parents[2] / "examples/config/base_config.json"
+        recipe = json.loads(base.read_text())
+        recipe["op_group"]["VE"]["is_quantized"] = True
+        self.config.write_text(json.dumps(recipe))
+        sim = oq.QuantizationSimModel(model, feed, base_config_file=self.config, providers=self.providers)
+        oq.compute_encodings(sim, [feed], enable_po2=False)
+        rec = sim._rx_native_grus["user/gru"].export_encodings()["activation_encodings"]["user/gru"]
+        q = sim.qc_quantize_op_dict[sim._rx_input_quantizers["act", 0]]
+        self.assertEqual(q.get_encodings()[0].delta, rec["output"]["0"]["scale"])
+        q.freeze_encodings()
+        oq.compute_encodings(sim, [{key: value * 0.01 for key, value in feed.items()}], enable_po2=False)
+        restored = sim._rx_native_grus["user/gru"].export_encodings()["activation_encodings"]["user/gru"]
+        self.assertEqual(restored["output"], rec["output"])
+
+    def test_onnx_locked_local_consumer_controls_producer(self):
+        nodes = [helper.make_node("Relu", ["x"], ["z"], name="relu"),
+                 helper.make_node("MatMul", ["z", "w"], ["y"], name="mm")]
+        graph = helper.make_graph(nodes, "local", [helper.make_tensor_value_info("x", 1, [1, 4])],
+                                  [helper.make_tensor_value_info("y", 1, [1, 4])],
+                                  [numpy_helper.from_array(np.eye(4, dtype=np.float32), "w")])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+        self.config.write_text(json.dumps({"defaults": {"activations": {
+            "is_input_quantized": True, "is_output_quantized": True}}}))
+        feed = {"x": self.x.numpy().reshape(1, 4)}
+        sim = oq.QuantizationSimModel(model, feed, base_config_file=self.config, providers=self.providers)
+        oq.compute_encodings(sim, [feed])
+        q = sim.qc_quantize_op_dict[sim._rx_input_quantizers["mm", 0]]
+        q.freeze_encodings()
+        saved = q.get_encodings()[0].delta
+        oq.compute_encodings(sim, [{"x": feed["x"] * 8}])
+        self.assertEqual(sim.qc_quantize_op_dict["z"].get_encodings()[0].delta, saved)
+        self.assertEqual(q.get_encodings()[0].delta, saved)
+
+    def test_consumer_format_is_local_to_its_branch(self):
+        class Branches(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.source = torch.nn.ReLU()
+                self.left = torch.nn.ReLU()
+                self.right = torch.nn.ReLU()
+
+            def forward(self, x):
+                value = self.source(x)
+                return self.left(value), self.right(value)
+
+        sample = self.x.to(self.device)
+        self.config.write_text(json.dumps({"defaults": {"activations": {
+            "is_input_quantized": True, "is_output_quantized": True,
+            "input_bitwidth": 8, "output_bitwidth": 8}}}))
+        nodes = self.root / "branches.json"
+        nodes.write_text(json.dumps({"layer_name_config": {"right": {"input_bitwidth": 16}}}))
+        sim = tq.QuantizationSimModel(Branches().eval().to(self.device), sample, base_config_file=self.config)
+        tq.apply_node_override_config(sim, nodes)
+        tq.compute_encodings(sim, [sample])
+        source = sim.model.source.output_quantizers[0]
+        self.assertIs(sim.model.left.input_quantizers[0], source)
+        self.assertEqual(source.bitwidth, 8)
+        self.assertEqual(sim.model.right.input_quantizers[0].bitwidth, 16)
+
     def test_shared_grids_and_pending_status(self):
         from aimet_common.rx_report import operator_snapshot, _coverage
 
@@ -109,7 +286,6 @@ class UnifiedTest(unittest.TestCase):
         self.config.write_text(json.dumps({"defaults": {"activations": {
             "is_input_quantized": True, "is_output_quantized": True}}}))
         sim = tq.QuantizationSimModel(model.eval(), sample, base_config_file=self.config)
-        sim.model[1].input_quantizers[0] = sim.model[0].output_quantizers[0]
         pending = _coverage(operator_snapshot(sim))
         self.assertGreater(pending["points"]["total"]["uninitialized"], 0)
         tq.compute_encodings(sim, [sample])
@@ -120,6 +296,30 @@ class UnifiedTest(unittest.TestCase):
         self.assertEqual(coverage["points"]["total"]["uninitialized"], 0)
         self.assertEqual(coverage["unique_enabled_quantizers"], 3)
         self.assertEqual(coverage["shared_references"], 1)
+        self.assertIs(sim.model[0].output_quantizers[0], sim.model[1].input_quantizers[0])
+        with torch.enable_grad():
+            value = sample.detach().requires_grad_(True)
+            sim.model(value).sum().backward()
+            self.assertTrue(torch.isfinite(value.grad).all())
+
+    def test_shared_stage_conflict_leaves_old_grids_intact(self):
+        from aimet_torch.staged_quantization_utils import load_quantizer_encodings, save_quantizer_encodings
+
+        sample = self.x.to(self.device)
+        self.config.write_text(json.dumps({"defaults": {"activations": {
+            "is_input_quantized": True, "is_output_quantized": True}}}))
+        model = torch.nn.Sequential(torch.nn.ReLU(), torch.nn.ReLU()).eval().to(self.device)
+        sim = tq.QuantizationSimModel(model, sample, base_config_file=self.config)
+        tq.compute_encodings(sim, [sample])
+        stage = self.root / "shared.json"
+        old = grids(sim)
+        records = save_quantizer_encodings(sim.model, str(stage))
+        for field in ("min", "max", "scale"):
+            records["1.input_quantizers.0"][field] *= 2
+        stage.write_text(json.dumps(records))
+        with self.assertRaisesRegex(ValueError, "0.output.*1.input"):
+            load_quantizer_encodings(sim.model, str(stage), allow_overwrite=False)
+        self.assertEqual(old, grids(sim))
 
     def test_operator_groups(self):
         torch.manual_seed(32)
@@ -325,7 +525,8 @@ class UnifiedTest(unittest.TestCase):
         document["op_type"]["Gemm"] = {"output_bitwidth": 11}
         document["op_type"]["Sigmoid"].update(input_bitwidth=13, output_bitwidth=9)
         document["op_type"]["Tanh"] = {"output_bitwidth": 14}
-        document["op_type"]["Mul"] = {"output_bitwidth": 15}
+        # The two recurrent directions can have different grids.
+        document["op_type"]["Mul"] = {"output_bitwidth": 15, "is_input_quantized": True}
         self.assertTrue({"GRU_config", "LSTM_config"}.isdisjoint(document))
         self.config.write_text(json.dumps(document))
 
@@ -433,6 +634,10 @@ class UnifiedTest(unittest.TestCase):
             self.assertEqual(grids(sim), ordinary)
 
         base = Path(__file__).resolve().parents[2] / "examples/config/base_config.json"
+        document = json.loads(base.read_text())
+        document["op_type"]["Mul"] = {"is_input_quantized": True}
+        self.config.write_text(json.dumps(document))
+        base = self.config
         for kind in ("gru", "lstm"):
             with self.subTest(kind=kind):
                 torch.manual_seed(128)

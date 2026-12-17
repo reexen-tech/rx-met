@@ -12,6 +12,7 @@ from aimet_torch.native_recurrent import validate_native_po2_targets
 from aimet_torch.power_of_2_quantization import named_generic_quantizers
 from aimet_torch.rx_export.export_onnx_json import export_onnx_json as _export
 from aimet_torch.v2 import nn, quantsim
+from .rx_grids import frozen as _frozen, sync_native, verify_grids
 
 
 @logged_operation(capture_config=False, step=("create_sim", "创建 PyTorch QuantSim"), model_init=True)
@@ -30,14 +31,11 @@ def apply_node_override_config(sim, node_override_config_file, verbose=True):
 
 def export_onnx_json(sim, output_dir, filename_prefix, *, dummy_input_shape=None, opset=18):
     check_exportable(sim)
+    verify_grids(sim.model)
     if dummy_input_shape is None:
         dummy_input_shape = sim._rx_export_input
     onnx, encodings = _export(sim, str(output_dir), filename_prefix, dummy_input_shape, opset)
     return {"onnx": Path(onnx), "encodings": Path(encodings)}
-
-
-def _frozen(q):
-    return not all(q._is_overwrite_allowed.values())
 
 
 def _restore_grid(q, state, values):
@@ -50,11 +48,7 @@ def _restore_grid(q, state, values):
 
 class _TorchWorkflow(Workflow):
     def preflight(self):
-        candidates, _ = utils_rx._bias_alignment_candidates(self.model, calibrated=False)
-        for name, _, _, _, q in candidates:
-            if _frozen(q):
-                raise ValueError(f"{name} 的 bias 网格已冻结，请解锁或在{quantization_config_hint(self.model)}"
-                                 "中关闭 defaults.bias_alignment.enabled。")
+        utils_rx._bias_alignment_candidates(self.model, calibrated=False)
 
     def calibrate(self, samples):
         with torch.no_grad(), nn.compute_encodings(self.model):
@@ -66,6 +60,7 @@ class _TorchWorkflow(Workflow):
 
     def validate(self):
         validate_native_po2_targets(self.model)
+        verify_grids(self.model)
         for name, q in named_generic_quantizers(self.model):
             if not q.is_initialized():
                 raise RuntimeError(f"{name} 尚未校准，请检查{quantization_config_hint(self.model)}"
@@ -77,7 +72,7 @@ class _TorchWorkflow(Workflow):
 
     def check_frozen(self):
         for name, q in named_generic_quantizers(self.model):
-            if _frozen(q):
+            if _frozen(q) and not torch.all(torch.frexp(q.get_scale().detach()).mantissa == 0.5):
                 raise ValueError(f"{name} 已冻结，请解锁或在{quantization_config_hint(self.model)}"
                                  "中关闭 defaults.power_of_2.enabled。")
 
@@ -103,8 +98,10 @@ class _TorchWorkflow(Workflow):
         return utils_rx.align_bias_scale(self.model, verbose=False, bias_bitwidth=width)
 
     def convert(self, method, tolerance):
-        return utils_rx.apply_power_of_2_workflow(self.model, method, tolerance,
-                                                  align_bias_scale=False, verbose=False)
+        result = utils_rx.apply_power_of_2_workflow(self.model, method, tolerance,
+                                                    align_bias_scale=False, verbose=False)
+        sync_native(self.model)
+        return result
 
 
 def compute_encodings(sim, calibration_data, *, on_stage_end=None, **options):

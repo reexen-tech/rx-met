@@ -1,6 +1,9 @@
 """ONNX whole-model PTQ on the normalized RX graph."""
 
+import math
+
 from aimet_common.defs import QuantizationDataType
+from .rx_ptq.shared_grids import sync_grids
 from aimet_common.rx_config import quantization_config_hint
 from aimet_common.rx_workflow import Workflow, check_exportable
 from .rx_ptq import apply_node_override_config, create_onnx_ptq_sim, export_onnx_json as _export
@@ -36,16 +39,13 @@ def _restore(q, width, signed, symmetric, strict, encodings):
 
 class _OnnxWorkflow(Workflow):
     def preflight(self):
-        candidates, _ = po2._bias_alignment_candidates(self.sim, (), calibrated=False)
-        for op, _, q, _, _ in candidates:
-            if q.is_encoding_frozen():
-                raise ValueError(f"{op.name} 的 bias 网格已冻结，请解锁或在{quantization_config_hint(self.sim)}"
-                                 "中关闭 defaults.bias_alignment.enabled。")
+        po2._bias_alignment_candidates(self.sim, (), calibrated=False)
 
     def calibrate(self, samples):
         modes = [(q, q.op_mode) for q in self.sim.qc_quantize_op_dict.values() if q.enabled]
         try:
             self.sim.compute_encodings(samples)
+            sync_grids(self.sim)
         except BaseException:
             for q, mode in modes:
                 q.op_mode = mode
@@ -53,6 +53,7 @@ class _OnnxWorkflow(Workflow):
 
     def validate(self):
         try:
+            sync_grids(self.sim, verify=True)
             validate_quantizer_state(self.sim)
         except (RuntimeError, ValueError) as error:
             raise type(error)(f"量化网格无效，请检查{quantization_config_hint(self.sim)}的量化开关"
@@ -70,7 +71,7 @@ class _OnnxWorkflow(Workflow):
 
     def check_frozen(self):
         for name, q in self._quantizers():
-            if q.is_encoding_frozen():
+            if q.is_encoding_frozen() and any(math.frexp(e.delta)[0] != 0.5 for e in q.get_encodings()):
                 raise ValueError(f"{name} 已冻结，请解锁或在{quantization_config_hint(self.sim)}"
                                  "中关闭 defaults.power_of_2.enabled。")
 
@@ -95,8 +96,10 @@ class _OnnxWorkflow(Workflow):
         return po2.align_onnx_bias_scale(self.sim, bias_bitwidth=width)
 
     def convert(self, method, tolerance):
-        return po2.apply_power_of_2_workflow(self.sim, method, tolerance,
+        result = po2.apply_power_of_2_workflow(self.sim, method, tolerance,
                                              align_bias_scale=False, verbose=False)
+        sync_grids(self.sim)
+        return result
 
 
 def compute_encodings(sim, calibration_data, *, on_stage_end=None, **options):

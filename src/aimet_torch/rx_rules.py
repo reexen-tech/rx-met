@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -47,6 +48,21 @@ def _arguments(mod, args, kwargs):
 def trace_ports(model):
     """Observe dtypes and tensor shapes during construction-time forwards."""
     traced, shapes, handles = {}, {}, []
+    producers, edges, views = {}, set(), {}
+
+    def base(value):
+        # A full transpose/reshape preserves per-tensor values. Partial views
+        # and in-place changes cannot inherit the originating grid.
+        root = value._base
+        if root is not None and root.numel() == value.numel() and root.dtype == value.dtype:
+            return root
+        return value
+
+    def tensors(values):
+        for i, value in enumerate(values):
+            if isinstance(value, torch.Tensor) and value.is_floating_point():
+                yield i, value
+
     for name, mod in model.named_modules():
         if not (
             hasattr(mod, "input_quantizers") or getattr(mod, "owns_quantization", False)
@@ -56,6 +72,33 @@ def trace_ports(model):
         def capture(m, args, kwargs, output, name=name):
             outs = list(output) if isinstance(output, (tuple, list)) else [output]
             ins = _arguments(m, args, kwargs)
+            if not torch.jit.is_tracing():
+                # Track recurrent states separately from the public tuple's roles.
+                if getattr(m, "owns_quantization", False):
+                    if len(outs) == 2 and isinstance(outs[1], tuple):
+                        outs = [outs[0], *outs[1]]
+                    if len(ins) == 2 and isinstance(ins[1], tuple):
+                        ins = [ins[0], *ins[1]]
+                for i, value in tensors(ins):
+                    root = base(value)
+                    source = producers.get(id(root))
+                    if source and source[0]() is root and (root.is_inference() or source[1] == root._version):
+                        edge = (source[2], source[3], name, i)
+                        edges.add(edge)
+                        if source[4]() is not value:
+                            # A shared per-channel QDQ needs the same broadcast
+                            # shape and the same channel at each storage address.
+                            shape, strides, offset = source[5]
+                            axes = {axis for axis, (size, stride) in enumerate(zip(shape, strides))
+                                    if len(shape) == value.ndim and size == value.size(axis)
+                                    and stride == value.stride(axis) and offset == value.storage_offset()
+                                    and sorted(zip(shape, strides)) == sorted(zip(value.shape, value.stride()))}
+                            views.setdefault(edge, axes).intersection_update(axes)
+                for i, value in tensors(outs):
+                    root = base(value)
+                    version = None if root.is_inference() else root._version
+                    geometry = tuple(value.shape), value.stride(), value.storage_offset()
+                    producers[id(root)] = weakref.ref(root), version, name, i, weakref.ref(value), geometry
             new = (
                 [_floating(x) for x in ins],
                 [_floating(x) for x in outs],
@@ -78,7 +121,7 @@ def trace_ports(model):
 
         handles.append(mod.register_forward_hook(capture, with_kwargs=True))
     try:
-        yield traced, shapes
+        yield traced, shapes, edges, views
     finally:
         for handle in handles:
             handle.remove()

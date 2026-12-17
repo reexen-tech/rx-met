@@ -536,7 +536,8 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         self.model._rx_constructor_widths = (default_output_bw, default_param_bw)
         self.model._rx_quant_scheme = quant_scheme
         self.model._rx_percentile_value = self._percentile_value
-        self.model._rx_port_roles, self.model._rx_port_shapes = ports
+        (self.model._rx_port_roles, self.model._rx_port_shapes,
+         self.model._rx_edges, self.model._rx_view_edges) = ports
         apply_rules(self.model, rx_rules)
         if percentile_value is None:
             percentile_value = rx_rules.calibration.get("percentile_value")
