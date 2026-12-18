@@ -500,6 +500,7 @@ class QuantizationSimModel:
             name for name, q in self.qc_quantize_op_dict.items()
             if q in quantsim_configurator.shared_activation_conflicts
         }
+        self._rx_port_defaults = quantsim_configurator.activation_port_defaults
         self._supported_kernels = quantsim_configurator.get_supported_kernels()
         self._op_to_supported_kernel = (
             quantsim_configurator.get_op_to_supported_kernels()

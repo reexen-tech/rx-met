@@ -315,7 +315,7 @@ def _log_shared_ports(sim):
             )
 
 
-def apply_rules(sim, rules, *, verbose=False):
+def apply_rules(sim, rules, *, verbose=False, saved_bindings=()):
     """Keep the usable session and its grids intact when a new policy fails."""
     graph = sim.model.model.graph
     nodes = list(copy.deepcopy(graph.node))
@@ -335,7 +335,7 @@ def apply_rules(sim, rules, *, verbose=False):
     }
     backup = []
     try:
-        stats = _apply_rules(sim, rules, backup)
+        stats = _apply_rules(sim, rules, backup, saved_bindings)
     except Exception:
         _replace_nodes(graph, nodes)
         for output, name in zip(graph.output, graph_outputs):
@@ -367,7 +367,7 @@ def apply_rules(sim, rules, *, verbose=False):
     return stats
 
 
-def _apply_rules(sim, rules, backup):
+def _apply_rules(sim, rules, backup, saved_bindings):
     model = sim._rx_normalized_model
     by_name = {n.name: n for n in model.graph.node}
     native = getattr(sim, "_rx_native_recurrent", {})
@@ -516,6 +516,18 @@ def _apply_rules(sim, rules, backup):
     for name, q in sim.qc_quantize_op_dict.items():
         if name not in initial:
             initial[name] = _settings(q, activation=name in activation_names)
+    # Only split conflicting internal tensors. Model I/O, fusion and native
+    # ownership can supersede the configurator's initial switches.
+    conflicts = getattr(sim, "_rx_shared_activation_conflicts", set()) - graph_outputs
+    port_defaults = getattr(sim, "_rx_port_defaults", {})
+    if not hasattr(sim, "_rx_initial_input_settings"):
+        for node, *_ in plans:
+            for tensor in node.output:
+                if tensor in conflicts and (node.name, "output") in port_defaults:
+                    # Older artifacts can bind the merged grid to the producer.
+                    initial[tensor]["is_quantized"] = (
+                        tensor in saved_bindings or port_defaults[node.name, "output"]
+                    )
     origin, passive_views = _layout_inputs(model, plans, rules, sim._rx_linear_groups, initial)
     # A propagated port can have no grid under its own tensor name. Freeze its
     # constructor-time fallback before another rule changes its producer.
@@ -529,6 +541,8 @@ def _apply_rules(sim, rules, backup):
                     sim._rx_initial_input_settings[node.name, idx] = (
                         _settings(base_grid, activation=base_grid in activation_grids)
                         if base_grid is not None else {"is_quantized": False})
+                    if node.input[idx] in conflicts and (node.name, "input") in port_defaults:
+                        sim._rx_initial_input_settings[node.name, idx]["is_quantized"] = port_defaults[node.name, "input"]
     output_settings = {}
     added_output = False
     plan = QuantizerConfigPlan()
@@ -671,7 +685,9 @@ def _apply_rules(sim, rules, backup):
             base = sim.qc_quantize_op_dict.get(alias or source)
             if base is None:
                 base = input_quantizer(sim, op, i)
-            baseline = initial.get(alias or source, sim._rx_initial_input_settings[n.name, i])
+            baseline = sim._rx_initial_input_settings[n.name, i]
+            if name not in conflicts:
+                baseline = initial.get(alias or source, baseline)
             fields = {**baseline, **f}
             producer = output_settings.get(source, initial.get(source, {}))
             enabled = fields.get("is_quantized", False)

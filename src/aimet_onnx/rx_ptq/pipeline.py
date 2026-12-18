@@ -243,7 +243,7 @@ def create_onnx_ptq_sim(
 
 
 def _create_onnx_ptq_sim_from_rules(original_model, dummy_input, *, rules, param_type, activation_type,
-                                   quant_scheme, percentile_value, providers, work_dir):
+                                   quant_scheme, percentile_value, providers, work_dir, saved_bindings=()):
     from .rules import apply_rules
 
     calibration = effective_config(rules, quant_scheme=quant_scheme, percentile_value=percentile_value)["calibration"]
@@ -255,7 +255,7 @@ def _create_onnx_ptq_sim_from_rules(original_model, dummy_input, *, rules, param
                                 providers=providers, work_dir=work_dir)
     sim._rx_calibration_scheme = quant_scheme
     sim._rx_calibration = dict(quant_scheme=quant_scheme, percentile_value=percentile_value)
-    apply_rules(sim, rules)
+    apply_rules(sim, rules, saved_bindings=saved_bindings)
     return sim
 
 
@@ -438,6 +438,7 @@ def load_onnx_ptq_artifacts(
         model, dummy_input, rules=rules, param_type=param_type,
         activation_type=activation_type, quant_scheme=quant_scheme,
         percentile_value=percentile_value, providers=providers, work_dir=work_dir,
+        saved_bindings=constructor.get("bindings", ()),
     )
     try:
         restored._rx_effective_config = effective_config(rules, **restored._rx_calibration)

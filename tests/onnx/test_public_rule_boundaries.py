@@ -144,6 +144,33 @@ class PublicRuleBoundaryTest(unittest.TestCase):
                 for expected, actual in zip((joined, branch), restored.session.run(None, feed)):
                     np.testing.assert_array_equal(actual, expected)
 
+    def test_sparse_shared_ports_inherit_separate_frontend_switches(self):
+        source = model([
+            helper.make_node("Sigmoid", ["x"], ["scores"], name="gate"),
+            helper.make_node("ReduceMax", ["scores"], ["maximum"], name="peak", axes=[1]),
+            helper.make_node("Sub", ["scores", "maximum"], ["y"], name="center"),
+        ], [value("x", [2, 4])], [value("y", [2, 4])])
+        feed = {"x": self.x}
+        nodes = {
+            "gate": {"is_input_quantized": False, "is_output_quantized": False},
+            "peak": {"is_input_quantized": False},
+            "center": {"is_output_quantized": False},
+        }
+        sim = self.sim(source, feed, base={}, overrides={"layer_name_config": nodes})
+        self.assertFalse(operator_snapshot(sim)["peak"]["outputs"][0]["is_quantized"])
+        for switch in (False, True, None):
+            with self.subTest(switch=switch):
+                nodes["center"]["is_input_quantized"] = switch
+                apply_onnx_mixed_precision_bitwidth(sim, {"layer_name_config": nodes}, verbose=False)
+                snap = operator_snapshot(sim)
+                self.assertFalse(snap["peak"]["outputs"][0]["is_quantized"])
+                self.assertEqual(snap["center"]["inputs"][1]["is_quantized"], switch is not False)
+        sim.compute_encodings([feed])
+        artifacts = pipeline.export_onnx_json(sim, source, self.root, "sparse")
+        restored = pipeline.load_onnx_ptq_artifacts(artifacts, feed)
+        self.assertEqual(operator_snapshot(restored), operator_snapshot(sim))
+        np.testing.assert_array_equal(restored.session.run(None, feed)[0], sim.session.run(None, feed)[0])
+
     def test_inherited_input_grids_survive_disabled_producers(self):
         source = model([
             helper.make_node("Sigmoid", ["x"], ["scores"], name="gate"),

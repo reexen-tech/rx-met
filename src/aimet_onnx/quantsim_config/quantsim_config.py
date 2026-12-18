@@ -137,6 +137,7 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
         self._conn_graph = conn_graph
         self._quant_ops_dict = {}
         self.shared_activation_conflicts = set()
+        self.activation_port_defaults = {}
         self._param_names = {}
         self._activation_names = {}
         self._input_quantizers = {}
@@ -345,6 +346,12 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
                 op_configs[op.type] = {"is_output_quantized": False}
             op_config = apply_compute_op_io_defaults(op.type, op_configs.get(op.type))
             if op_config:
+                # Capture each side before the legacy tensor-wide merge. AIMET
+                # applies the same switch to every data port on a given side.
+                for side in ("input", "output"):
+                    key = f"is_{side}_quantized"
+                    if key in op_config:
+                        self.activation_port_defaults[op_name, side] = op_config[key]
                 op_configs[op.type] = op_config
                 self._set_config_for_op(
                     op_name, op_to_quantizer, op_config, modified_quantize_ops
