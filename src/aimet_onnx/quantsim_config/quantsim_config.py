@@ -136,6 +136,7 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
         self._model = model
         self._conn_graph = conn_graph
         self._quant_ops_dict = {}
+        self.shared_activation_conflicts = set()
         self._param_names = {}
         self._activation_names = {}
         self._input_quantizers = {}
@@ -559,8 +560,8 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
         _, param_type = conn_graph_op.parameters[param_name]
         return param_type
 
-    @staticmethod
     def _modify_activation_quantize_op(
+        self,
         quantize_ops_to_modify: List[QcQuantizeOp],
         setting_name: str,
         quantizer_setting: Union[Dict, bool],
@@ -601,17 +602,11 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
                         ConfigDictKeys.IS_INPUT_QUANTIZED,
                         ConfigDictKeys.IS_OUTPUT_QUANTIZED,
                     ]:
-                        # ONNX 一条 tensor 只有一个 quantizer，无法同时表达
-                        # 「Reshape 输出不量化」和「Add 输入再 fake-quant」。
-                        # Torch 是两份对象：reshape.output 关、add.input 开，
-                        # 效果是消费端入口再量化一次。这里按 Torch 取 enabled。
+                        # Preserve the single-grid fallback until RX resolves individual ports.
                         if bool(current_setting) != bool(quantizer_setting):
                             quantizer.enabled = True
                             quantizer.op_mode = OpMode.updateStats
-                            logger.warning(
-                                "Shared tensor: keep quantizer enabled to match "
-                                "Torch consumer input fake-quant"
-                            )
+                            self.shared_activation_conflicts.add(quantizer)
                             continue
                     logger.error(
                         "Conflicting tensor quantizer settings for symmetric encodings"

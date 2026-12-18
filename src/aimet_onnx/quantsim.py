@@ -496,6 +496,10 @@ class QuantizationSimModel:
             quantsim_configurator = self._add_configuration_(graph_file)
         self._hw_version = quantsim_configurator._get_hw_version()
         self._rx_fused_ports = quantsim_configurator.fused_ports
+        self._rx_shared_activation_conflicts = {
+            name for name, q in self.qc_quantize_op_dict.items()
+            if q in quantsim_configurator.shared_activation_conflicts
+        }
         self._supported_kernels = quantsim_configurator.get_supported_kernels()
         self._op_to_supported_kernel = (
             quantsim_configurator.get_op_to_supported_kernels()

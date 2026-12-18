@@ -12,6 +12,7 @@ from onnx import TensorProto, helper, numpy_helper
 from torch import nn
 
 from aimet_common.rx_config import QuantizationRules
+from aimet_common.run_context import execution
 from aimet_onnx.quantsim import load_encodings_to_sim
 from aimet_onnx.rx_ptq import pipeline
 from aimet_onnx.rx_ptq.compiler_encodings import CompilerEncodingConverter
@@ -75,6 +76,63 @@ class PublicRuleBoundaryTest(unittest.TestCase):
             bitwidth_config_file=overrides,
             quant_scheme="tf",
         )
+
+    def test_inherited_input_grids_survive_disabled_producers(self):
+        source = model([
+            helper.make_node("Sigmoid", ["x"], ["scores"], name="gate"),
+            helper.make_node("ReduceMax", ["scores"], ["maximum"], name="peak", axes=[1]),
+            helper.make_node("Sub", ["scores", "maximum"], ["y"], name="center"),
+        ], [value("x", [2, 4])], [value("y", [2, 4])])
+        feed = {"x": self.x}
+        off = {"is_input_quantized": False, "is_output_quantized": False}
+        sim = self.sim(source, feed, base={}, overrides={"layer_name_config": {
+            "gate": off, "peak": off, "center": {"is_output_quantized": False},
+        }})
+        sim.compute_encodings([feed])
+        artifacts = pipeline.export_onnx_json(sim, source, self.root, "inherited")
+        encodings = json.loads(artifacts["encodings"].read_text())["activation_encodings"]
+        self.assertEqual(set(encodings), {"center"})
+        inputs = encodings["center"]["input"]
+        self.assertEqual(set(inputs), {"0", "1"})
+        scores = 1 / (1 + np.exp(-self.x))
+        scale = scores.max() / 127
+        for grid in inputs.values():
+            self.assertEqual(grid["dtype"], "INT8")
+            self.assertEqual(grid["zero_point"], 0)
+            self.assertAlmostEqual(grid["scale"], scale)
+        quantized = np.round(scores / scale) * scale
+        expected = quantized - quantized.max(axis=1, keepdims=True)
+        restored = pipeline.load_onnx_ptq_artifacts(artifacts, feed)
+        for current in (sim, restored):
+            np.testing.assert_allclose(current.session.run(None, feed)[0], expected, atol=1e-7)
+
+    def test_export_rejects_disabled_required_consumer_grid(self):
+        source = model([
+            helper.make_node("Sigmoid", ["x"], ["scores"], name="gate"),
+            helper.make_node("Relu", ["scores"], ["y"], name="consumer"),
+        ], [value("x", [2, 4])], [value("y", [2, 4])])
+        feed = {"x": self.x}
+        sim = self.sim(source, feed, base={}, overrides={"layer_name_config": {
+            "gate": {"is_output_quantized": False},
+            "consumer": {"is_input_quantized": True},
+        }})
+        sim.compute_encodings([feed])
+        op = sim.connected_graph.get_all_ops()["consumer"]
+        input_quantizer(sim, op, 0).enabled = False
+        with self.assertRaisesRegex(RuntimeError, r"consumer\.input\[0\]"):
+            pipeline.export_onnx_json(sim, source, self.root, "missing")
+
+    def test_shared_tensor_diagnostic_explains_resolved_ve_policy(self):
+        source = model([
+            helper.make_node("ReduceMax", ["x"], ["maximum"], name="peak", axes=[1]),
+            helper.make_node("Sub", ["x", "maximum"], ["y"], name="center"),
+        ], [value("x", [2, 4])], [value("y", [2, 4])])
+        with execution(self.root, "onnx_ptq") as run:
+            self.sim(source, {"x": self.x}, base={"op_group": {"VE": {"is_quantized": False}}})
+        logs = (run.root / "debug.log").read_text()
+        message = next(line for line in logs.splitlines() if "共享张量 maximum" in line)
+        for detail in ("peak.output[0]", "center.input[1]", "op_group.VE.is_quantized", "无需修改"):
+            self.assertIn(detail, message)
 
     def test_transparent_layout_does_not_add_coarse_input_rounding(self):
         for kind in ("linear", "mul"):

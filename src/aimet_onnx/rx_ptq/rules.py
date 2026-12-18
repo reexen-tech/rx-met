@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import logging
 
 import numpy as np
 from onnx import TensorProto, helper
@@ -12,6 +13,7 @@ from aimet_common import libpymo, libquant_info
 from aimet_common.defs import QuantizationDataType
 from aimet_common.mixed_precision import QuantizerConfigPlan
 from aimet_common.rx_config import activation_channel_axis, validate_fused_port
+from aimet_common.run_context import active_run
 from aimet_onnx.qc_quantize_op import QcQuantizeOp, TensorQuantizerParams
 from .input_quantization import input_quantizer
 from .mixed_precision import _apply_plan, _protected_quantizer_ids
@@ -278,6 +280,41 @@ def reconcile_loaded_ports(sim):
             set_float_rounding(sim, True)
 
 
+def _log_shared_ports(sim):
+    conflicts = getattr(sim, "_rx_shared_activation_conflicts", ())
+    run = active_run()
+    if not conflicts or run is None:
+        return
+    report = sim._rx_quantization_report
+    nodes = sim._rx_normalized_model.graph.node
+    producers = {t: (n.name, i) for n in nodes for i, t in enumerate(n.output) if t in conflicts}
+    for node in nodes:
+        if node.name not in report:
+            continue
+        entry = report[node.name]
+        for fields in entry.get("inputs", ()):
+            i = fields["index"]
+            tensor = node.input[i]
+            if tensor not in producers:
+                continue
+            name, index = producers[tensor]
+            producer = report.get(name, {})
+            if not producer.get("outputs"):
+                continue
+            source = producer["sources"]["output"][0].get("is_quantized", "前端初值")
+            target = entry["sources"]["input"][i].get("is_quantized", "前端初值")
+            output_on = sim.qc_quantize_op_dict[tensor].enabled
+            local = (node.name, i) in sim._rx_input_quantizers
+            action = "关闭" if not fields["is_quantized"] else ("独立量化" if local else "复用上游网格")
+            run.message(
+                f"共享张量 {tensor} 构图时开关冲突，临时开启。按端口规则处理后，"
+                f"{name}.output[{index}] ({producer['type']}) 整数量化{'开启' if output_on else '关闭'}（{source}），"
+                f"{node.name}.input[{i}] ({node.op_type}) {action}（{target}）。"
+                "无需修改。如需调整，请分别配置 is_output_quantized 和 is_input_quantized。",
+                console=False, level=logging.DEBUG,
+            )
+
+
 def apply_rules(sim, rules, *, verbose=False):
     """Keep the usable session and its grids intact when a new policy fails."""
     graph = sim.model.model.graph
@@ -326,6 +363,7 @@ def apply_rules(sim, rules, *, verbose=False):
         raise
     aliases = {group["add"]: name for name, group in sim._rx_linear_groups.items()}
     rules.log_applied_nodes(sim._rx_quantization_report, verbose=verbose, aliases=aliases)
+    _log_shared_ports(sim)
     return stats
 
 
@@ -471,6 +509,7 @@ def _apply_rules(sim, rules, backup):
     fp = []
     report = {}
     disabled_inputs = set()
+    required_inputs = {}
     excluded = set()
     initial = sim.__dict__.setdefault("_rx_initial_grids", {})
     activation_names = set(sim.activation_names)
@@ -651,15 +690,20 @@ def _apply_rules(sim, rules, backup):
                 location = f"{n.name}.input[{i}]"
                 fields, shape = _activation_fields(sim, name, fields, location)
                 format_differs = _grid_format(fields) != _grid_format(producer)
-                needs_local = source in raw_inputs or (f and (
-                    not producer.get("is_quantized") or format_differs or (shape is not None and source != name)
-                ))
+                # An inherited input still needs its own grid if the producer no longer supplies it.
+                needs_local = (
+                    source in raw_inputs or not producer.get("is_quantized")
+                    or format_differs or (shape is not None and source != name)
+                )
                 if alias is not None or (source not in shared_inputs and needs_local):
                     q = _local_input(sim, n, i, base, runtime[n.name], pending, occupied, reusable)
                     if alias is None:
                         managed_inputs.add((n.name, i))
                     fields.setdefault("per_channel_quantization", False)
                     _request(plan, q, fields, location, activation_shape=shape)
+                if source in output_settings and f"input.{i}" not in report[n.name]["excluded_ports"]:
+                    port = (n.name, i)
+                    required_inputs[port] = sim._rx_input_quantizers.get(port, source)
             report[n.name]["inputs"].append(
                 {"index": i, **fields, "is_quantized": enabled}
             )
@@ -703,6 +747,10 @@ def _apply_rules(sim, rules, backup):
                 )
             )
     _apply_plan(changes)
+    for (name, index), tensor in required_inputs.items():
+        grid = sim.qc_quantize_op_dict.get(tensor)
+        if grid is None or not grid.enabled:
+            raise RuntimeError(f"{name}.input[{index}] 要求量化，但网格 {tensor} 缺失或已关闭。")
     for name, adapter in native.items():
         n = by_name[name]
         section = rules.recurrent.for_node(n.op_type, name)
@@ -741,6 +789,9 @@ def _apply_rules(sim, rules, backup):
     sim._rx_quantization_rules = rules
     sim._rx_quantization_report = report
     sim._rx_disabled_input_ports = disabled_inputs
+    sim._rx_required_input_grids = {
+        port: tensor for port, tensor in required_inputs.items() if port in sim._rx_input_quantizers
+    }
     sim._rx_disabled_output_ports = {
         (n.name, i) for n, _, _, _, node in plans if node.output.get("is_quantized") is False
         for i, tensor in enumerate(n.output) if tensor and _dtype(sim, tensor) is not None
