@@ -451,6 +451,8 @@ def load_onnx_ptq_artifacts(
     converter = CompilerEncodingConverter(restored, model)
     loaded_payload, _ = converter.convert()
     validate_restored_compiler_encodings(saved_payload, loaded_payload, converter.propagated_ports)
+    from .shared_grids import bypass_redundant_qdq
+    bypass_redundant_qdq(restored)
     log_quantization_report(restored, "reload")
     return restored
 

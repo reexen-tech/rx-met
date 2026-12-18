@@ -12,6 +12,7 @@ from onnx import TensorProto, helper, numpy_helper
 from torch import nn
 
 from aimet_common.rx_config import QuantizationRules
+from aimet_common.libpymo import TensorQuantizerOpMode as OpMode
 from aimet_common.rx_report import operator_snapshot
 from aimet_common.run_context import execution
 from aimet_onnx.quantsim import load_encodings_to_sim
@@ -78,6 +79,43 @@ class PublicRuleBoundaryTest(unittest.TestCase):
             bitwidth_config_file=overrides,
             quant_scheme="tf",
         )
+
+    def test_direct_matmul_skips_only_redundant_eval_rounding(self):
+        source = model([
+            helper.make_node("Relu", ["x"], ["features"], name="a"),
+            helper.make_node("MatMul", ["features", "w"], ["y"], name="b"),
+        ], [value("x", [2, 4]), value("w", [4, 4])], [value("y", [2, 4])])
+        feed = {"x": self.x, "w": np.eye(4, dtype=np.float32)}
+        for bits in (8, 4):
+            with self.subTest(bits=bits):
+                overrides = {"layer_name_config": {
+                    "a": {"is_input_quantized": False, "is_output_quantized": True},
+                    "b": {"is_input_quantized": True, "input_bitwidth": [bits, 8],
+                          "is_output_quantized": False},
+                }}
+                sim = self.sim(source, feed, base={}, overrides=overrides)
+                compute_encodings(sim, [feed])
+                # A new calibration must collect fresh input statistics, including
+                # points that were pass-through in the previous inference.
+                feed2 = {"x": self.x / 2, "w": feed["w"]}
+                compute_encodings(sim, [feed2])
+                compute_encodings(sim, [feed])
+                artifacts = pipeline.export_onnx_json(sim, source, self.root, f"matmul{bits}")
+                restored = pipeline.load_onnx_ptq_artifacts(artifacts, feed)
+                for current in (sim, restored):
+                    upstream = current.qc_quantize_op_dict["features"]
+                    op = current.connected_graph.get_all_ops()["b"]
+                    entry = input_quantizer(current, op, 0)
+                    weights = input_quantizer(current, op, 1).quantize_dequantize(feed["w"])
+                    self.assertIsNot(entry, upstream)
+                    self.assertTrue(entry.enabled)
+                    self.assertEqual(entry.op_mode, OpMode.passThrough if bits == 8 else OpMode.quantizeDequantize)
+                    expected = entry.quantize_dequantize(upstream.quantize_dequantize(self.x.clip(min=0)))
+                    np.testing.assert_array_equal(current.session.run(None, feed)[0], expected @ weights)
+                    upstream.enabled = False
+                    self.assertEqual(entry.op_mode, OpMode.quantizeDequantize)
+                    np.testing.assert_array_equal(current.session.run(None, feed)[0],
+                                                  entry.quantize_dequantize(self.x.clip(min=0)) @ weights)
 
     def test_independent_switches_match_forward_report_and_export(self):
         source = model([

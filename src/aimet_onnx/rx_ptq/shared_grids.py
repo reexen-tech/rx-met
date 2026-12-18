@@ -2,6 +2,7 @@
 from collections import defaultdict
 
 from aimet_common.defs import QuantizationDataType
+from aimet_common.libpymo import TensorQuantizerOpMode as OpMode
 from aimet_common.quantization_grid import IntegerGrid
 from aimet_common.quantsim_config.compute_ops import is_grid_preserving_op
 from aimet_common.rx_native_grids import locked, prepare_boundary_update
@@ -45,6 +46,41 @@ def _encoding(grid):
     return _encoding_from_values(dict(
         scale=grid.scale, offset=grid.additive_offset(index_domain=True),
         bitwidth=grid.bitwidth, real_min=grid.real_min, real_max=grid.real_max))
+
+
+def bypass_redundant_qdq(sim):
+    """Skip a second identical rounding on direct ordinary activation edges."""
+    if not sim._rx_input_quantizers:
+        return
+    nodes = {n.name: n for n in sim._rx_normalized_model.graph.node}
+    producers = {t: n for n in nodes.values() for t in n.output if t}
+    grids = sim.qc_quantize_op_dict
+    excluded = {"Concat", "GRU", "LSTM", "Cast"}
+    for (name, index), alias in sim._rx_input_quantizers.items():
+        target = grids[alias]
+        node = nodes.get(name)
+        if node is None or node.op_type in excluded or node.domain not in ("", "ai.onnx"):
+            continue
+        tensor = node.input[index]
+        producer = producers.get(tensor)
+        if producer is None or producer.op_type in excluded or producer.domain not in ("", "ai.onnx"):
+            continue
+        source = grids.get(tensor)
+        fmt = _format(source)
+        if not fmt or source is target or fmt != _format(target):
+            continue
+        # Keep per-channel and wide integer paths conservative. Both calibration
+        # slots and their compiler bindings remain independent during inference.
+        if fmt[-1] is not None or source.bitwidth > 16 or (name, index) in sim._rx_disabled_input_ports:
+            continue
+        if any(q.op_mode != OpMode.quantizeDequantize or q.rounding_mode != "nearest"
+               or not q.is_initialized() for q in (source, target)):
+            continue
+        if source.is_encoding_frozen() != target.is_encoding_frozen():
+            continue
+        a, b = source.get_encodings()[0], target.get_encodings()[0]
+        if (a.delta, a.offset, a.min, a.max) == (b.delta, b.offset, b.min, b.max):
+            target._bypass_eval_qdq(source)
 
 
 def sync_grids(sim, *, verify=False):
@@ -135,3 +171,5 @@ def sync_grids(sim, *, verify=False):
         sim._rx_native_recurrent[name].module.__dict__.update(state)
     for q, encodings in changes.items():
         q.load_encodings(encodings)
+    if not verify:
+        bypass_redundant_qdq(sim)

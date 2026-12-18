@@ -143,12 +143,14 @@ class QcQuantizeOp:
 
     def freeze_encodings(self):
         """Sets encodings to frozen"""
+        self._restore_eval_qdq()
         self._is_encoding_frozen = True
 
     def enable_per_channel_quantization(self, enable: bool = True):
         """
         Enables per channel quantization for qc_quantize_op
         """
+        self._restore_eval_qdq()
         self.quant_info.usePerChannelMode = enable
 
         if enable:
@@ -254,6 +256,7 @@ class QcQuantizeOp:
 
     @bitwidth.setter
     def bitwidth(self, bitwidth):
+        self._restore_eval_qdq()
         self._tensor_quantizer.bitwidth = bitwidth
 
     @property
@@ -270,6 +273,7 @@ class QcQuantizeOp:
         Set the value of enabled to be accessed by the C++ op
         :param enable: True if the op is to be utilized, False will override the OpMode with passThrough
         """
+        self._restore_eval_qdq()
         self.quant_info.enabled = enable
 
     @property
@@ -582,7 +586,20 @@ class QcQuantizeOp:
         Sets the opMode field in the node's quant_info
         :param op_mode: The OpMode to be used
         """
+        self._restore_eval_qdq()
         self.quant_info.opMode = op_mode
+
+    def _restore_eval_qdq(self):
+        """Undo a redundant rounding bypass before either endpoint changes."""
+        for consumer in self.__dict__.pop("_eval_qdq_consumers", ()):
+            consumer._restore_eval_qdq()
+        if self.__dict__.pop("_eval_qdq_bypassed", False):
+            self.quant_info.opMode = OpMode.quantizeDequantize
+
+    def _bypass_eval_qdq(self, source):
+        self.op_mode = OpMode.passThrough
+        self._eval_qdq_bypassed = True
+        source.__dict__.setdefault("_eval_qdq_consumers", set()).add(self)
 
     def reset_encoding_stats(self):
         """
@@ -600,6 +617,7 @@ class QcQuantizeOp:
         if self.is_encoding_frozen():
             return
 
+        self._restore_eval_qdq()
         self._tensor_quantizer.isEncodingValid = False
 
     def set_bitwidth(self, bitwidth: int):
