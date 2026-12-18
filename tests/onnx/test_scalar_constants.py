@@ -11,6 +11,8 @@ from torch import nn
 from onnx import helper, numpy_helper, TensorProto
 
 from aimet_common import libpymo
+from aimet_common.rx_report import operator_snapshot
+from aimet_onnx.rx_quant import compute_encodings
 from aimet_onnx.rx_ptq import pipeline
 from aimet_onnx.rx_ptq.input_quantization import input_quantizer
 from aimet_onnx.math_scalar_constants import identify_math_scalar_constants
@@ -85,8 +87,8 @@ def gelu_graph(approximate='none', *, constant_nodes=False, final_half=False):
 
 
 class MathScalarConstantTest(unittest.TestCase):
-    def fixed_torch_gelu(self, fixture, approximate, x):
-        sim = fixture.sim(GeluModel(approximate), calibrate=False, x=x)
+    def fixed_torch_gelu(self, fixture, approximate, x, config):
+        sim = fixture.sim(GeluModel(approximate), calibrate=False, x=x, config_file=config)
         for module in sim.model.modules():
             for kind in ('input_quantizers', 'output_quantizers'):
                 for quantizer in getattr(module, kind, ()):
@@ -96,13 +98,22 @@ class MathScalarConstantTest(unittest.TestCase):
         return sim
 
     def test_rx_gelu_erf_and_tanh_match_torch_with_fixed_grids(self):
+        self.check_gelu_parity(quantized=True)
+
+    def test_rx_gelu_erf_and_tanh_match_torch_with_ve_disabled(self):
+        self.check_gelu_parity(quantized=False)
+
+    def check_gelu_parity(self, *, quantized):
         torch_fixture = TorchExportFixture(self)
         onnx_fixture = OnnxFixture(self)
+        recipe = json.loads(onnx_fixture.config.read_text())
+        recipe["op_group"] = {"VE": {"is_quantized": quantized}}
+        onnx_fixture.config.write_text(json.dumps(recipe))
         torch.manual_seed(51)
         x = torch.randn(2, 16) * .8 + torch.linspace(-.4, .3, 32).reshape(2, 16)
         for approximate in ('none', 'tanh'):
             with self.subTest(approximate=approximate):
-                source = self.fixed_torch_gelu(torch_fixture, approximate, x)
+                source = self.fixed_torch_gelu(torch_fixture, approximate, x, onnx_fixture.config)
                 model_path, _ = torch_fixture.export(source, x=x)
                 model = onnx.load(model_path)
                 feed = {model.graph.input[0].name: x.numpy()}
@@ -111,6 +122,9 @@ class MathScalarConstantTest(unittest.TestCase):
                 for quantizer in sim.qc_quantize_op_dict.values():
                     if quantizer.enabled:
                         set_onnx_grid(quantizer)
+                self.assertEqual(any(q.enabled for q in sim.qc_quantize_op_dict.values()), quantized)
+                self.assertEqual(any(q is not None for m in source.model.modules()
+                                     for q in getattr(m, 'output_quantizers', ())), quantized)
                 protected = identify_math_scalar_constants(model)
                 self.assertEqual(len(protected), 3 if approximate == 'none' else 5)
                 for name in set(protected.values()):
@@ -171,7 +185,7 @@ class MathScalarConstantTest(unittest.TestCase):
         set_onnx_grid(sim.qc_quantize_op_dict['half'], 1.)
         quantized_half = sim.qc_quantize_op_dict['half'].quantize_dequantize(np.array(.5, np.float32))
         self.assertEqual(np.asarray(quantized_half).item(), 0.)
-        source = self.fixed_torch_gelu(torch_fixture, 'none', x)
+        source = self.fixed_torch_gelu(torch_fixture, 'none', x, fixture.config)
         with torch.no_grad():
             expected = source.model(x).numpy()
         actual = sim.session.run(None, feed)
@@ -203,6 +217,96 @@ class MathScalarConstantTest(unittest.TestCase):
         report = pipeline.verify_onnx_ptq_artifacts(artifacts, feed, actual,
             config_file=str(fixture.config), quant_scheme='tf')
         self.assertTrue(all(item['max_abs'] == 0 for item in report))
+
+    def test_ve_disabled_keeps_data_constants_float_through_po2_and_reload(self):
+        feed = {'x': np.linspace(-2, 2, 32, dtype=np.float32).reshape(2, 16)}
+        for shared, constant_node in ((False, False), (False, True), (True, False)):
+            with self.subTest(shared=shared, constant_node=constant_node):
+                fixture = OnnxFixture(self)
+                fixture.config.write_text(json.dumps({
+                    'defaults': {'activations': {'is_input_quantized': True, 'is_output_quantized': True},
+                                 'power_of_2': {'enabled': True}},
+                    'op_group': {'VE': {'is_quantized': False}},
+                }))
+                model = gelu_graph(constant_nodes=constant_node)
+                if not shared:
+                    for node in list(model.graph.node):
+                        if node.output[0] != 'half':
+                            model.graph.node.remove(node)
+                    for tensor in list(model.graph.initializer):
+                        if tensor.name != 'half':
+                            model.graph.initializer.remove(tensor)
+                    model.graph.ClearField('output')
+                model.graph.node.append(helper.make_node('Mul', ['x', 'half'], ['side'], name='side_mul'))
+                model.graph.output.append(helper.make_tensor_value_info('side', TensorProto.FLOAT, [2, 16]))
+                sim = pipeline.create_onnx_ptq_sim(model, feed, base_config_file=fixture.config)
+                compute_encodings(sim, [feed])
+                np.testing.assert_array_equal(sim.session.run(None, feed)[-1], feed['x'] * .5)
+                self.assertFalse(sim.qc_quantize_op_dict['half'].enabled)
+                self.assertEqual(operator_snapshot(sim)['side_mul']['status'], 'OFF')
+                artifacts = pipeline.export_onnx_json(sim, model, fixture.path, 'float_mul')
+                enc = json.loads(artifacts['encodings'].read_text())
+                self.assertNotIn('half', enc['param_encodings'])
+                self.assertNotIn('side_mul', enc['activation_encodings'])
+                loaded = pipeline.load_onnx_ptq_artifacts(artifacts, feed)
+                np.testing.assert_array_equal(loaded.session.run(None, feed)[-1], feed['x'] * .5)
+
+    def test_disabled_concat_reads_original_initializer_before_local_grid(self):
+        fixture = OnnxFixture(self)
+        fixture.config.write_text(json.dumps({'op_group': {'VE': {'is_quantized': False}}}))
+        coeff = np.array([.3, .5], np.float32)
+        graph = helper.make_graph(
+            [helper.make_node('Concat', ['x', 'coeff'], ['y'], name='join', axis=0)], 'join',
+            [helper.make_tensor_value_info('x', TensorProto.FLOAT, [2])],
+            [helper.make_tensor_value_info('y', TensorProto.FLOAT, [4])],
+            [numpy_helper.from_array(coeff, 'coeff')],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 18)], ir_version=8)
+        feed = {'x': np.array([1., 2.], np.float32)}
+        sim = pipeline.create_onnx_ptq_sim(model, feed, base_config_file=fixture.config)
+        compute_encodings(sim, [feed], enable_po2=True)
+        self.assertFalse(sim.qc_quantize_op_dict['coeff'].enabled)
+        np.testing.assert_array_equal(sim.session.run(None, feed)[0], np.concatenate([feed['x'], coeff]))
+
+    def test_shared_initializer_uses_each_data_consumers_input_grid(self):
+        fixture = OnnxFixture(self)
+        fixture.config.write_text(json.dumps({
+            'op_group': {'VE': {'is_quantized': False}},
+            'defaults': {'calibration': {'method': 'min_max'}, 'power_of_2': {'enabled': True}},
+        }))
+        names = ['float_mul', 'int8_mul', 'int4_mul']
+
+        def value(name):
+            return helper.make_tensor_value_info(name, TensorProto.FLOAT, [2])
+
+        coefficients = np.array([.3, .5], np.float32)
+        nodes = [helper.make_node('Mul', ['x', 'coeff'], [name], name=name) for name in names]
+        graph = helper.make_graph(nodes, 'shared', [value('x')], [value(n) for n in names],
+                                  [numpy_helper.from_array(coefficients, 'coeff')])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 18)], ir_version=8)
+        feed = {'x': np.array([1., 2.], np.float32)}
+        overrides = {'layer_name_config': {
+            'int8_mul': {'is_input_quantized': True, 'input_bitwidth': [8, 8]},
+            'int4_mul': {'is_input_quantized': True, 'input_bitwidth': [8, 4]},
+        }}
+        sim = pipeline.create_onnx_ptq_sim(model, feed, base_config_file=fixture.config,
+                                           node_override_config_file=overrides)
+        compute_encodings(sim, [feed])
+        artifacts = pipeline.export_onnx_json(sim, model, fixture.path, 'shared')
+        enc = json.loads(artifacts['encodings'].read_text())
+        self.assertNotIn('coeff', enc['param_encodings'])
+        self.assertNotIn('float_mul', enc['activation_encodings'])
+        for name, bits in [('int8_mul', 8), ('int4_mul', 4)]:
+            self.assertEqual(enc['activation_encodings'][name]['input']['1']['bitwidth'], bits)
+        restored = pipeline.load_onnx_ptq_artifacts(artifacts, feed)
+        for current in (sim, restored):
+            self.assertFalse(current.qc_quantize_op_dict['coeff'].enabled)
+            floating, int8, int4 = current.session.run(None, feed)
+            np.testing.assert_array_equal(floating, feed['x'] * coefficients)
+            # Po2 grids for x, INT8 coefficients and INT4 coefficients use
+            # scales 1/64, 1/256 and 1/8 respectively.
+            np.testing.assert_array_equal(int8, np.array([1., 127/64]) * [77/256, 127/256])
+            np.testing.assert_array_equal(int4, np.array([1., 127/64]) * [.25, .5])
 
     def test_ordinary_scalar_parameters_and_tensor_constants_are_not_exempt(self):
         for constant_nodes in (False, True):

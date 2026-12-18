@@ -33,10 +33,10 @@ class TorchExportFixture:
         testcase.addCleanup(self.tmp.cleanup)
         self.x = torch.randn(2, 4)
 
-    def sim(self, model=None, calibrate=True, *, x=None):
+    def sim(self, model=None, calibrate=True, *, x=None, config_file=CONFIG):
         x = self.x if x is None else x
         sim = QuantizationSimModel(prepare_model((model or Model()).eval()), x,
-                                  quant_scheme='tf', config_file=str(CONFIG))
+                                  quant_scheme='tf', config_file=str(config_file))
         if calibrate:
             with torch.no_grad(), compute_encodings(sim.model):
                 sim.model(x)

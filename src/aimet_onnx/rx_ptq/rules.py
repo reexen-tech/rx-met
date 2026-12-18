@@ -644,33 +644,37 @@ def _apply_rules(sim, rules, backup, saved_bindings):
                     runtime_node=owner.name if owner else n.name,
                 )
     # All producer intents are known before deciding whether a consumer can reuse its grid.
-    # Keep one model-input grid when all its consumers request the same policy.
-    # A float branch or incompatible requests make the other branches port-local.
+    # Data constants, like model inputs, have no producer rule to own their grid.
+    # A float branch or incompatible requests make integer branches port-local.
+    constants = {t.name for t in model.graph.initializer}
+    constants.update(t for n in model.graph.node if n.op_type == "Constant" for t in n.output)
+    constants.difference_update(sim.param_names)
+    external_sources = graph_inputs | constants
     external = {}
-    local_layout_inputs = set()
+    local_inputs = set()
     for n, op, roles, _, settings in plans:
         if n.name in passive_views:
             continue
         for i, (name, role, f) in enumerate(zip(n.input, roles, settings.inputs)):
             source = origin(name)
-            if source in graph_inputs and role == "data":
+            if source in external_sources and role == "data":
                 alias = sim._rx_input_quantizers.get((n.name, i))
-                if alias is None and source in initial:
+                if (alias is None or source in constants) and source in initial:
                     fields, shape = _activation_fields(sim, name, {**initial[source], **f}, f"{n.name}.input[{i}]")
-                    if shape is not None and source != name:
-                        local_layout_inputs.add(source)
+                    if alias is not None or (shape is not None and source != name):
+                        local_inputs.add(source)
                     external.setdefault(source, []).append(fields)
     raw_inputs = set()
     shared_inputs = set()
     for name, requests in external.items():
-        if name in graph_outputs or rules.backend["model_input"]:
+        if name in graph_outputs or (name in graph_inputs and rules.backend["model_input"]):
             continue
         signatures = {(f.get("is_quantized"), _grid_format(f)) for f in requests}
-        if name in local_layout_inputs:
+        if name in local_inputs:
             raw_inputs.add(name)
         elif len(signatures) == 1 and id(sim.qc_quantize_op_dict[name]) not in protected:
             _request(
-                plan, sim.qc_quantize_op_dict[name], requests[0], f"model input {name}",
+                plan, sim.qc_quantize_op_dict[name], requests[0], f"shared input {name}",
                 activation_shape=sim._rx_activation_shapes.get(name),
             )
             shared_inputs.add(name)
