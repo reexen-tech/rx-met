@@ -931,7 +931,9 @@ py::dict auditBundle(const std::string& json_text, bool require_exact_accumulati
 
 }  // namespace
 
+#include "../../../common/mixed_binding.h"
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+    rx_mixed::bind(module);
     module.def("lstm_forward", &lstmForward, "单层单向 CUDA FP32 LSTM 前向", py::arg("input"),
                py::arg("weight_ih"), py::arg("weight_hh"), py::arg("bias_ih") = std::nullopt,
                py::arg("bias_hh") = std::nullopt, py::arg("initial_hidden") = std::nullopt,

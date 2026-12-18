@@ -239,6 +239,18 @@ _VALID_BITWIDTH_ATTRS = {info["bw_attr"] for info in _OPERATOR_MAP.values()}
 _VALID_SYMMETRIC_ATTRS = {info["sym_attr"] for info in _OPERATOR_MAP.values()}
 _VALID_UNSIGNED_ATTRS = {info["unsigned_attr"] for info in _OPERATOR_MAP.values()}
 
+def _expand_bias_config(points):
+    """Only the native operator distinguishes the two bias vectors."""
+    for key in points:
+        if key in {"bias_ih", "bias_hh", "bw", "br"}:
+            raise ValueError(f"GRU_config.operator_config.{key} 已移除，请统一使用 operator_config.bias。")
+    if "bias" not in points:
+        return points
+    result = dict(points)
+    result["bias_ih"] = result["bias_hh"] = result.pop("bias")
+    return result
+
+
 # JSON key 到属性映射（从 _OPERATOR_MAP 提取，避免重复构建）
 # 由于所有算子名称都不使用前缀，直接使用键名作为 JSON key
 # 例如: "input" -> {"bw_attr": "x_", "sym_attr": "x_symmetric_", ...}
@@ -1530,7 +1542,7 @@ class QuantGRU(nn.Module):
                     attrs[attr] = getattr(self._bitwidth_config, attr)
             initial = (attrs, self.use_quantization, self.use_po2_scale, self.po2_method, self.po2_tolerance)
         requested = dict(initial[0])
-        for point, values in section.get("operator_config", {}).items():
+        for point, values in _expand_bias_config(section.get("operator_config", {})).items():
             info = _OPERATOR_MAP[point]
             attributes = {"bitwidth": info["bw_attr"], "is_symmetric": info["sym_attr"],
                           "is_unsigned": info["unsigned_attr"]}
@@ -1576,6 +1588,10 @@ class QuantGRU(nn.Module):
         Raises:
             RuntimeError: 如果已加载量化参数（应使用 adjust_quant_config 替代）
         """
+        with open(config_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        gru_config = data.get('GRU_config', {})
+        op_config = _expand_bias_config(gru_config.get("operator_config", {}))
         # 如果已加载量化参数，跳过此方法
         if self.is_calibrated():
             with log_details(verbose):
@@ -1585,15 +1601,15 @@ class QuantGRU(nn.Module):
                 )
             return
 
-        # 解析 JSON 文件
-        with open(config_file, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-
-        # 读取 GRU_config 节点下的配置
-        gru_config = data.get('GRU_config', {})
-        if "defaults" in data or "op_type" in data:
-            from aimet_common.rx_recurrent_config import standalone_native_section
-            gru_config = standalone_native_section(data, "GRU", str(config_file))
+        requested, disabled = None, frozenset()
+        width = None
+        if "defaults" in data or "op_type" in data or any(
+                isinstance(v, dict) and "is_quantized" in v
+                for v in gru_config.get("operator_config", {}).values()):
+            from aimet_common.rx_recurrent_config import standalone_native_section, extract_point_switches
+            gru_config, width = standalone_native_section(data, "GRU", str(config_file), with_alignment=True)
+            requested, disabled = extract_point_switches(gru_config)
+            op_config = _expand_bias_config(gru_config.get("operator_config", {}))
 
         enabled, requested_mode, policy = self._resolve_quantization_settings(
             gru_config, self.use_quantization, self.use_po2_scale, self.po2_method, self.po2_tolerance,
@@ -1604,7 +1620,6 @@ class QuantGRU(nn.Module):
                 requested_mode != self.use_po2_scale
                 or policy != (self.po2_method, self.po2_tolerance)):
             raise RuntimeError("QuantGRU encodings are locked; cannot change Po2 policy")
-        op_config = gru_config.get('operator_config', {})
 
         # ========================================================================
         # JSON key -> _OPERATOR_MAP key 映射
@@ -1619,8 +1634,6 @@ class QuantGRU(nn.Module):
         FIELD_NAME_MAP = {
             "W": "weight_ih",
             "R": "weight_hh",
-            "bw": "bias_ih",
-            "br": "bias_hh",
             "x": "input",  # 如果 JSON 中使用 "x" 而不是 "input"
             "h": "output",  # 如果 JSON 中使用 "h" 而不是 "output"
         }
@@ -1775,6 +1788,8 @@ class QuantGRU(nn.Module):
                 print(f"\n  提示：JSON 配置文件 '{config_file}' 以下算子缺少部分属性，将使用默认值:\n"
                       + "\n".join(attr_details) + "\n")
 
+        self._rx_requested_input, self._rx_disabled_points = requested, disabled
+        self._rx_bias_width = width if self.bias else None
         # 标记量化参数需要更新（forward 时会自动调用 finalize_calibration）
         self._quant_params_dirty = True
 
@@ -1881,6 +1896,9 @@ class QuantGRU(nn.Module):
             self.po2_method if method is None else method,
             self.po2_tolerance if tolerance is None else tolerance,
         )
+        if getattr(self, "_rx_mixed_loaded", None):
+            from aimet_common.rx_mixed_recurrent import validate_loaded_po2
+            return validate_loaded_po2(self, *policy)
         if self._po2_policy_is_current(policy):
             return policy
         if self._quant_params_locked:
@@ -1906,6 +1924,12 @@ class QuantGRU(nn.Module):
     def enable_po2(self, method=None, tolerance=None):
         """启用或重配 Po2；省略参数继承当前配置，由 C++ 从原始统计推导网格。"""
         policy = self.validate_po2(method, tolerance)
+        if getattr(self, "_rx_mixed_loaded", None):
+            from aimet_common.rx_mixed_recurrent import enable_loaded_po2
+            if enable_loaded_po2(self, *policy):
+                self._set_po2_policy(*policy)
+                self.use_po2_scale = True
+            return
         if self._po2_policy_is_current(policy):
             return
         old = (self.use_po2_scale, self.po2_method, self.po2_tolerance,
@@ -1933,6 +1957,8 @@ class QuantGRU(nn.Module):
         return self.enable_po2(method=method, tolerance=tolerance)
 
     def is_calibrated(self) -> bool:
+        if getattr(self, "_rx_mixed_loaded", None):
+            return True
         """检查是否已完成校准"""
         if self.bidirectional:
             return self.quant_params is not None and self.quant_params_reverse is not None
@@ -1960,7 +1986,7 @@ class QuantGRU(nn.Module):
         # Resolve lazy mode/bitwidth changes while calibration data is still usable.
         # Otherwise the next locked forward discards the dirty flag and executes
         # with stale scales that cannot describe the runtime in public encodings.
-        if locked and not self._quant_params_locked:
+        if locked and not self._quant_params_locked and not getattr(self, "_rx_mixed_loaded", None):
             _ensure_quant_params_fresh_for_export(self)
         self._quant_params_locked = bool(locked)
 
@@ -2029,6 +2055,12 @@ class QuantGRU(nn.Module):
                 self.quant_params_reverse = gru_ops.calculate_gru_quantitative_parameters(
                     quant_ranges=self.quant_ranges_reverse, bitwidth_config=bitwidth_config)
 
+        if getattr(self, "_rx_bias_width", None) is not None:
+            from aimet_common.rx_recurrent_bias import align_gru
+            align_gru(self, self.quant_params, False)
+            if self.bidirectional:
+                align_gru(self, self.quant_params_reverse, True)
+
         # 确保 quant_params 中的 bitwidth_config_ 与当前配置同步
         # 这样 print_quant_params 可以正确读取粒度信息
         if self.quant_params is not None:
@@ -2045,6 +2077,8 @@ class QuantGRU(nn.Module):
 
     def reset_calibration(self):
         """重置校准状态，清除所有累积的范围和参数"""
+        self.__dict__.pop("_rx_mixed_loaded", None)
+        self.__dict__.pop("_rx_mixed_affine", None)
         self.quant_ranges = None
         self.quant_params = None
         self.hist_collectors = None
@@ -2434,6 +2468,9 @@ class QuantGRU(nn.Module):
                 # 校准模式：在 forward 过程中收集校准数据
                 self._ensure_cublas_initialized()
                 output, h_n = self._forward_with_calibration(input, hx)
+            elif self.use_quantization and getattr(self, "_rx_disabled_points", None):
+                from aimet_common.rx_mixed_recurrent import forward
+                output, h_n = forward(self, input, hx)
             else:
                 # 正常/量化推理模式：使用 CUDA C++ 实现
                 self._ensure_cublas_initialized()
@@ -2832,7 +2869,30 @@ class QuantGRU(nn.Module):
             >>> output = gru(x)
         """
         # 调用模块级实现
-        _load_quant_params_impl(self, import_path, verbose)
+        # Parse both directions before replacing the active parameter source.
+        candidate = object.__new__(type(self))
+        candidate.__dict__ = self.__dict__.copy()
+        candidate.quant_params = None
+        _load_quant_params_impl(candidate, import_path, verbose)
+        candidate._restore_bias_alignment()
+        self.__dict__.update(candidate.__dict__)
+        self.__dict__.pop("_rx_mixed_loaded", None)
+        self.__dict__.pop("_rx_mixed_affine", None)
+
+    def _restore_bias_alignment(self):
+        width = getattr(self, "_rx_bias_width", None)
+        if width is None:
+            return
+        for params in (self.quant_params, getattr(self, "quant_params_reverse", None)):
+            if params is None:
+                continue
+            import numpy as np
+            for key, w, b, scale in (("bw_", params.scale_W_, params.scale_bw_, params.scale_x_),
+                                     ("br_", params.scale_R_, params.scale_br_, params.scale_h_)):
+                if (getattr(self._bitwidth_config, key) != width or
+                        not np.array_equal(np.asarray(w, np.float32) * np.float32(scale), b)):
+                    raise ValueError("GRU bias grid differs from configured accumulator alignment")
+            params.bias_aligned_ = True
 
     def _fix_zero_point(self, data: dict) -> dict:
         """
@@ -2974,7 +3034,9 @@ class QuantGRU(nn.Module):
                                   f"forward={dst[k]}, reverse={src[k]}。将保留 forward 值。")
             return dst
         
-        # 检查是否已校准
+        if getattr(self, "_rx_mixed_loaded", None):
+            from aimet_common.rx_mixed_recurrent import export_loaded
+            return export_loaded(self, encodings_dict, module_name or self._module_name or "gru")
         if not self.is_calibrated():
             with log_details(verbose):
                 print(f"  ⚠️ 警告：模块 {module_name or 'unknown'} 未校准，跳过导出")
@@ -3013,6 +3075,10 @@ class QuantGRU(nn.Module):
             else:
                 operators_reverse = _build_operators_dict(self._bitwidth_config, self.quant_params_reverse, verbose)
         
+        if self.bias and any(operators["bias_ih"][key] != operators["bias_hh"][key]
+                             for key in ("dtype", "symmetric", "enc_type")):
+            raise ValueError("GRU packed bias requires matching formats for both projections")
+
         # 确保 encodings_dict 结构存在
         # 设置 schema_version（如果不存在）
         if "schema_version" not in encodings_dict:
@@ -3164,83 +3230,17 @@ class QuantGRU(nn.Module):
             with log_details(verbose):
                 print(f"  ⚠️ 警告：未找到参数 'weight_hh'")
         
-        # bias - 特殊处理，需要拼接 bias_ih 和 bias_hh 两个来源的各个字段
-        # ONNX 标准命名：{module_name}.bias（合并的 bias）
-        # 必须同时有 bias_ih 和 bias_hh，否则报错
-        param_key = f"{module_name}.bias"
-        
-        # 检查 bias_ih 和 bias_hh 是否都存在
-        if "bias_ih" not in operators:
-            error_msg = f"❌ 错误：未找到参数 'bias_ih'（模块 {module_name} 的 bias 需要同时有 bias_ih 和 bias_hh）"
-            with log_details(verbose):
-                print(f"  {error_msg}")
-            raise ValueError(error_msg)
-        
-        if "bias_hh" not in operators:
-            error_msg = f"❌ 错误：未找到参数 'bias_hh'（模块 {module_name} 的 bias 需要同时有 bias_ih 和 bias_hh）"
-            with log_details(verbose):
-                print(f"  {error_msg}")
-            raise ValueError(error_msg)
-        
-        # 拼接多个来源的数据（bias_ih 在前，bias_hh 在后；双向时在末尾追加反向）
-        # 处理 bias_ih（第一个源）
-        bw_data = self._fix_zero_point(operators["bias_ih"])
-        merged_dict = copy.deepcopy(bw_data)
-        with log_details(verbose):
-            print(f"  ✅ {param_key} <- bw (初始化)")
-        
-        # 处理 bias_hh（第二个源，需要拼接）
-        br_data = self._fix_zero_point(operators["bias_hh"])
-        # 需要拼接的字段：scale, zero_point, real_min, real_max
-        list_fields = [
-            "scale",
-            "zero_point",
-            "real_min",
-            "real_max",
-        ]
-        for field in list_fields:
-            if field in br_data and field in merged_dict:
-                if isinstance(merged_dict[field], list) and isinstance(br_data[field], list):
-                    merged_dict[field].extend(br_data[field])
-                    with log_details(verbose):
-                        print(f"      拼接字段 {field}: {len(merged_dict[field])} 元素")
-                elif isinstance(merged_dict[field], list):
-                    merged_dict[field].append(br_data[field])
-                elif isinstance(br_data[field], list):
-                    merged_dict[field] = [merged_dict[field]] + br_data[field]
-                else:
-                    # 都是标量，转为列表
-                    merged_dict[field] = [
-                        merged_dict[field],
-                        br_data[field],
-                    ]
-        with log_details(verbose):
-            print(f"  ✅ {param_key} <- br (拼接)")
-
-        # 双向：把反向 bias_ih/bias_hh 继续拼接到末尾
-        if operators_reverse is not None:
-            if "bias_ih" in operators_reverse and "bias_hh" in operators_reverse:
-                merged_dict = _concat_operator_fields(
-                    merged_dict,
-                    self._fix_zero_point(operators_reverse["bias_ih"]),
-                    list_fields=list_fields,
-                    verbose_prefix=f"{param_key}/bias_ih_reverse"
-                )
-                merged_dict = _concat_operator_fields(
-                    merged_dict,
-                    self._fix_zero_point(operators_reverse["bias_hh"]),
-                    list_fields=list_fields,
-                    verbose_prefix=f"{param_key}/bias_hh_reverse"
-                )
-                with log_details(verbose):
-                    print(f"  ✅ {param_key} <- (追加反向 bw/br)")
-            else:
-                with log_details(verbose):
-                    print(f"  ⚠️ 警告：未找到反向 bias_ih/bias_hh，跳过反向 bias 拼接")
-        
-        # 转换格式并保存
-        merged_dict = self._convert_to_encoding_format(merged_dict)
-        encodings_dict["param_encodings"][param_key] = merged_dict
+        # ONNX B is direction-major, with the input bias followed by the recurrent bias.
+        if self.bias or for_onnx or not getattr(self, "_rx_disabled_points", None):
+            merged = None
+            for direction in (operators, operators_reverse):
+                if direction is None:
+                    continue
+                for role in ("bias_ih", "bias_hh"):
+                    merged = _concat_operator_fields(
+                        merged, self._fix_zero_point(direction[role]),
+                        list_fields=["scale", "zero_point", "real_min", "real_max"])
+            encodings_dict["param_encodings"][f"{module_name}.bias"] = self._convert_to_encoding_format(merged)
         
         # 3. 填充 tensor_encodings
         with log_details(verbose):
@@ -3403,6 +3403,9 @@ class QuantGRU(nn.Module):
                 print(f"\n⚠️  已移除 tensor_encodings（避免与旧版本 load_quantizer_encodings 不兼容）")
                 print(f"   tensor_encodings 主要用于 ONNX 导出，不影响量化器加载")
         
+        if getattr(self, "_rx_disabled_points", None):
+            from aimet_common.rx_mixed_recurrent import prune
+            prune(gru_encodings, self._rx_disabled_points)
         return encodings_dict
 
     @logged_operation
@@ -3470,6 +3473,17 @@ class QuantGRU(nn.Module):
         
         # 保存模块名称（用于调试信息和后续使用）
         self._module_name = module_name
+        entry = encodings_dict.get("activation_encodings", {}).get(module_name, {})
+        if entry and any(f"{module_name}.{role}" in encodings_dict.get("param_encodings", {})
+                         for role in ("bias_ih", "bias_hh")):
+            raise ValueError(f"{module_name}: expected one packed .bias encoding")
+        if entry and getattr(self, "_rx_disabled_points", None):
+            from aimet_common.rx_mixed_recurrent import restore
+            return restore(self, encodings_dict, module_name, "GRU")
+        if entry and ("internal_ops" in entry or entry.get("is_GRU") is True):
+            from aimet_common.compiler_graph_validation import validate_native_recurrent_encoding_coverage
+            validate_native_recurrent_encoding_coverage(
+                entry, "GRU", bidirectional=self.bidirectional, name=module_name, expected_disabled=())
         
         # 检查 encodings_dict 结构
         if "activation_encodings" not in encodings_dict:
@@ -3848,6 +3862,7 @@ class QuantGRU(nn.Module):
 
             # 清除脏标志
             self._quant_params_dirty = False
+            self._restore_bias_alignment()
             # 导入网格不包含原始统计，旧统计不能用于重新推导刚导入的模型网格。
             self.quant_ranges = self.hist_collectors = None
             if self.bidirectional:
@@ -4931,7 +4946,7 @@ def _load_quant_params_impl(
         # 输入量化参数在双向中必须一致
         fwd_input = data["operators"].get("input", {})
         rev_input = data["operators_reverse"].get("input", {})
-        for field in ("multiplier", "shift", "zero_point"):
+        for field in ("scale", "multiplier", "shift", "zero_point"):
             if field in fwd_input or field in rev_input:
                 if fwd_input.get(field) != rev_input.get(field):
                     raise ValueError(f"双向导入失败：operators.input 与 operators_reverse.input 的 {field} 不一致")

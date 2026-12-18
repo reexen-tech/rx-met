@@ -19,8 +19,9 @@ def _restore_native(module, state, po2_enabled):
 
 
 def _snapshot_native(modules):
+    from .rx_native_grids import locked
     return [(m, m.__dict__.copy(), getattr(m, "use_po2_scale", None))
-            for m in modules if m.use_quantization]
+            for m in modules if m.use_quantization and not locked(m)]
 
 
 def _reset_native(states):
@@ -68,6 +69,23 @@ class Workflow:
 
     @logged_operation(owner_attr="sim")
     def compute(self, calibration_data, *, on_stage_end=None, **options):
+        # A policy override can change the native bias format before calibration.
+        # Restore the last usable grids as well as the in-place GRU config on failure.
+        with ExitStack() as rollback:
+            previous = _snapshot_native(self.native_modules())
+            for module, _, _ in previous:
+                config = getattr(module, "_bitwidth_config", None)
+                if config is not None:
+                    for prefix in ("bw_", "br_"):
+                        for field in ("", "symmetric_", "unsigned_", "granularity_"):
+                            key = prefix + field
+                            rollback.callback(setattr, config, key, getattr(config, key))
+            rollback.callback(_reset_native, previous)
+            report = self._compute(calibration_data, on_stage_end=on_stage_end, **options)
+            rollback.pop_all()
+            return report
+
+    def _compute(self, calibration_data, *, on_stage_end=None, **options):
         sim = self.sim
         run = get_run()
         self.model._rx_quantization_rules.log_check()
@@ -98,6 +116,9 @@ class Workflow:
             sim._rx_calibration_incomplete = True
             sim._rx_effective_config = None
             try:
+                from .rx_recurrent_config import apply_bias_policy
+                for module in self.native_modules():
+                    apply_bias_policy(module, bias)
                 self.calibrate(_count_inputs(chain((first,), samples), counts))
                 self.validate()
             except Exception:

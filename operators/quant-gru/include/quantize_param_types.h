@@ -111,6 +111,7 @@ struct GRUQuantParams {
     ChannelQuantParam R_;
     ChannelQuantParam bw_;
     ChannelQuantParam br_;
+    bool bias_aligned_ = false;  // Bias scales are already the FP32 accumulator products.
 
     // -------------------- Linear 输出 (GEMM+bias) --------------------
     QuantParam weight_ih_linear_;  ///< W*x + bw

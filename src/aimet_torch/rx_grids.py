@@ -101,15 +101,16 @@ def sync_native(model, *, verify=False, modules=None):
                 doc = m.export_quant_params_to_aimet_format({}, module_name=name, for_onnx=False)
                 records[name] = doc["activation_encodings"][name]
             rec = records[name]
+            role = "cell_state" if index == 2 else ("input" if side == "input" and index == 0 else "output")
+            if role in getattr(m, "_rx_disabled_points", ()):
+                return None, None
             # Sequence and h_n share the hidden grid. The two directions
             # share only x, never the scalar forward output summary.
             if m.bidirectional and (side != "input" or index != 0):
                 return None, None
             if index == 2 and rec.get("is_LSTM"):
-                role = "cell_state"
                 point = rec["internal_ops"][role]["output"][0]
             elif index in (0, 1):
-                role = "input" if side == "input" and index == 0 else "output"
                 point = rec[role]["0"]
             else:
                 return None, None

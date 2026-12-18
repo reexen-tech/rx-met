@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- GRU/LSTM 的 RX 配置统一使用 `operator_config.bias`。已移除 `bias_ih`、`bias_hh`、`bw`、`br`，旧键会报错。两路偏置分别计算 scale，阶段文件和编译器 JSON 保持单条 `.bias` 编码。
+
 - 分阶段加载默认锁定导入网格，允许重新校准时请显式传入 `allow_overwrite=True`。修复相邻端口冲突、循环层分支和状态同步，以及 FX 浮点模型重建后残留的量化规则。
 
 ## [1.2.0] - 2026-12-08

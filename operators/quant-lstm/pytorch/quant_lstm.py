@@ -510,6 +510,8 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
                 parameter.uniform_(-bound, bound)
 
     def _invalidate_quant_params(self) -> None:
+        self.__dict__.pop("_rx_mixed_loaded", None)
+        self.__dict__.pop("_rx_mixed_affine", None)
         self._quant_params_locked = False
         self._calibration_session = None
         self._quant_params_bundle_json = None
@@ -518,6 +520,10 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
         self._po2_affine_operators = {}
         self._last_safety_report = None
         self._qat_saved_state = None
+
+    def _set_mixed_po2_config(self, config):
+        self._resolved_config_json = _quant_lstm.validate_resolved_quant_config(json.dumps(config))
+        self._override_config = _resolved_override(config)
 
     def _apply_override(self, override: dict[str, Any]) -> None:
         defaults = _DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")
@@ -689,14 +695,29 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
     def reset_calibration(self) -> None:
         self._invalidate_quant_params()
 
+    def _finalize_direction(self, session, reverse):
+        result = session.finalize(self.require_exact_accumulation)
+        if getattr(self, "_rx_bias_width", None) is None:
+            return result
+        from aimet_common.rx_recurrent_bias import products
+        bundle = _strict_json_loads(result["bundle_json"])
+        ops = bundle["operators"]
+        for side, source in (("ih", "input"), ("hh", "output")):
+            scales = products(self, reverse, side, ops[source]["scales"][0],
+                              ops["weight_" + side]["scales"])
+            ops["bias_" + side].update(scales=[_canonical_float32(s) for s in scales],
+                                       zero_points=[0] * len(scales))
+        result = dict(result)
+        result.update(_quant_lstm.audit_quant_params_bundle(
+            json.dumps(bundle), self.require_exact_accumulation))
+        return result
+
     def finalize_calibration(self) -> dict[str, Any]:
         if self._calibration_session is None:
             raise RuntimeError(
                 "未收集校准数据；请先设置 calibrating=True 并执行 forward"
             )
-        result = self._calibration_session.finalize(
-            self.require_exact_accumulation
-        )
+        result = self._finalize_direction(self._calibration_session, False)
         self._quant_params_bundle_json = result["bundle_json"]
         self._calibration_ranges = {"operators": result["activation_ranges"]}
         self._po2_bias_ranges = {"operators": result["bias_ranges"]}
@@ -800,6 +821,11 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
         with torch.set_grad_enabled(torch.is_grad_enabled() and not is_cpu):
             if self.calibrating:
                 result = self._collect_calibration(input, hx)
+            elif self.use_quantization and getattr(self, "_rx_disabled_points", None):
+                from aimet_common.rx_mixed_recurrent import forward
+                seq = input.transpose(0, 1) if self.batch_first else input
+                y, states = forward(self, seq, hx)
+                result = (y.transpose(0, 1) if self.batch_first else y), states
             elif self.use_quantization:
                 result = self._quantized_forward(input, hx)
             else:
@@ -876,6 +902,8 @@ class _UnidirectionalQuantLSTM(LSTMAimetIntegration, nn.Module):
         resolved = _strict_json_loads(audited["resolved_config_json"])
         if metadata["standard_scale_mode"] != resolved["scale_mode"]:
             raise ValueError("standard_scale_mode 与参数包不一致")
+        self.__dict__.pop("_rx_mixed_loaded", None)
+        self.__dict__.pop("_rx_mixed_affine", None)
         self._quant_params_bundle_json = audited["bundle_json"]
         self._resolved_config_json = audited["resolved_config_json"]
         self._override_config = _resolved_override(resolved)
@@ -1082,9 +1110,7 @@ class QuantLSTM(_UnidirectionalQuantLSTM):
                 "双向模块尚未收集 reverse 方向校准数据"
             )
         forward_report = super().finalize_calibration()
-        reverse_result = self._reverse_calibration_session.finalize(
-            self.require_exact_accumulation
-        )
+        reverse_result = self._finalize_direction(self._reverse_calibration_session, True)
         if reverse_result["resolved_config_json"] != self._resolved_config_json:
             raise RuntimeError("双向 resolved config 不一致")
         forward_bundle = _strict_json_loads(
@@ -1124,6 +1150,8 @@ class QuantLSTM(_UnidirectionalQuantLSTM):
         }
 
     def is_calibrated(self) -> bool:
+        if getattr(self, "_rx_mixed_loaded", None):
+            return True
         if not self.bidirectional:
             return super().is_calibrated()
         return (
@@ -1333,6 +1361,8 @@ class QuantLSTM(_UnidirectionalQuantLSTM):
         if metadata["standard_scale_mode"] != resolved["scale_mode"]:
             raise ValueError("standard_scale_mode 与参数包不一致")
 
+        self.__dict__.pop("_rx_mixed_loaded", None)
+        self.__dict__.pop("_rx_mixed_affine", None)
         self._quant_params_bundle_json = audited[0]["bundle_json"]
         self._reverse_quant_params_bundle_json = audited[1]["bundle_json"]
         self._resolved_config_json = audited[0]["resolved_config_json"]

@@ -47,7 +47,7 @@ rx-met 通过 Python API 提供量化功能。PyTorch v2 和 ONNX PTQ 使用同�
 | `defaults.power_of_2.enabled` | true | 全部校准成功后转换整数网格，包括启用的原生循环层。 |
 | `defaults.power_of_2.method` | `cover_range` | 也可选 `round`。 |
 | `defaults.power_of_2.tolerance` | 0.02 | 有限非负数，仅 `cover_range` 使用。 |
-| `defaults.bias_alignment.enabled` | true | 按最终输入和权重 scale 的乘积对齐普通层 bias。关闭后沿用独立网格。 |
+| `defaults.bias_alignment.enabled` | true | 按最终输入和权重 scale 的乘积对齐普通层及原生 GRU/LSTM 两路 Linear 的 bias。关闭后沿用独立网格。 |
 | `defaults.bias_alignment.bitwidth` | 32 | 对齐后的有符号位宽，范围 2 到 32。独立校准使用 `defaults.params.bias.bitwidth`。 |
 
 早期嵌套写法 `defaults.calibration.percentile` 仍可读取，运行报告统一输出 `percentile_value`。旧顶层 `calibration.scheme`、`calibration.percentile_value` 和顶层 Po2、bias 块按字段迁移。新旧有效值冲突时请删除重复设置或统一取值。原 Torch v2 构造器仍默认 `min_max`。旧 ONNX PTQ 构造器默认使用百分位 99.99。
@@ -410,9 +410,73 @@ JSON2 的 `layer_name_config` 可以覆盖单个实例。例如设置 `operator_
 
 激活点的 `bitwidth`、`signed`、`is_symmetric` 分别对应端口的 `*_bitwidth`、`*_signed`、`*_symmetric`。按字段从 `defaults.activations`、`op_type`、原生量化点到 JSON2 依次覆盖。单输入激活取端口列表第 0 项。例如设置 `op_type.Sigmoid.output_signed` 为 `false`，普通 Sigmoid 和采用继承的循环层门输出都使用 UINT。
 
-LSTM 初始状态和各时间步的 `cell_state` 共用一个独立网格。状态与隐藏层输出只共享默认格式，各自统计 scale 和零点。修改 `op_type.LSTM.output_bitwidth` 仅影响隐藏输出。示例 JSON2 还会将 `lstms.0` 的状态位宽覆盖为 16 位。
+整层启用量化时，`Linear_ih` 始终使用量化输入。设置 `defaults.activations.is_input_quantized=false`
+或 `operator_config.input.is_quantized=false` 仍保留循环层的输入网格及相邻网格共享。
+量化报告在输入点记录 `requested_is_quantized=false` 和实际生效的 `is_quantized=true`。
+关闭整个循环层的量化后，输入随该层走浮点路径。
 
-权重和 bias 的 `granularity` 按对应参数的 `per_channel_quantization` 选择逐通道或逐张量，逐门请显式填 `per_gate`。普通算子的启停开关、激活逐通道配置和累加器 bias 对齐不应用到原生内部量化点。
+`operator_config.output.is_quantized=false` 时，序列输出、最终隐藏状态和 GRU 直接反馈支路
+保留 FP32。只有进入 `Linear_hh` 的副本按隐藏状态网格量化。导出时该网格放在
+`internal_ops.linear_hh_input`，双向层的反向网格放在 `internal_ops_reverse.linear_hh_input`。
+开启输出量化时直接复用已量化的隐藏状态，无需额外的入口编码。
+
+量化层的可选点有关闭项时使用混合前向。两路 Linear 使用 FP32 承载量化码值，
+按各自的输入、权重、bias 和输出网格进行零点补偿、bias 对齐、重缩放和饱和。
+门和状态更新用 FP32 标准公式，只在开启的边界执行 QDQ。CUDA QAT 采用独立反向接口，
+真实激活值用于求导，饱和掩码只截断经过对应量化点的梯度。关闭 output 时，
+Linear_hh 入口的掩码不会截断 GRU 的直接反馈梯度。
+
+混合 CUDA 需要重新构建对应的 QuantGRU、QuantLSTM 扩展，构建时包含
+`operators/common`。安装后可在仓库根目录运行
+`python3 scripts/internal/benchmark_mixed_recurrent.py --shape 8 32 32`，
+在同一 GPU 上交替测试全开与仅关闭 output 的推理和前反向耗时。可多次指定
+`--shape B T H`，其中输入维度等于 H。指定 `--max-ratio` 时，任一形状的混合耗时
+中位数除以全开耗时中位数超过该值会返回非零退出码。
+
+校准时跳过框架默认补零的初始隐藏状态和 LSTM 初始 Cell 状态。显式传入的初态（包括全零张量）
+与各时间步实际产生的状态都参与统计。LSTM 的 `cell_state` 单独统计 scale 和零点。
+修改 `op_type.LSTM.output_bitwidth` 仅影响隐藏输出。示例 JSON2 还会将 `lstms.0` 的状态位宽覆盖为 16 位。
+
+权重和独立 bias 的 `granularity` 按对应参数的 `per_channel_quantization` 选择逐通道或逐张量，逐门请显式填 `per_gate`。普通算子的启停开关和激活逐通道配置不应用到原生内部量化点。
+
+启用 `defaults.bias_alignment` 后，原生 GRU/LSTM 仍收集 bias 统计。最终两路均使用
+`defaults.bias_alignment.bitwidth`（默认 INT32），有符号、零点为 0。每个方向按通道计算
+`Sb_ih[c] = Sx * Sw_ih[c]` 和 `Sb_hh[c] = Sh * Sw_hh[c]`。关闭 output 时，Sh 取自
+`linear_hh_input`。Po2 转换或相邻网格共享改变输入或权重 scale 时，重新计算对应乘积。
+若当前 bias 码超出配置范围，校准报错。QAT 使用固定编码，训练期间仍需监测饱和。
+关闭 `defaults.bias_alignment.enabled` 后，两路使用同一份 `operator_config.bias` 位宽和粒度，
+按各自的统计分别计算 scale。字段优先级从高到低为 JSON2 命名节点、循环层类型、
+`op_type.Gemm.params.bias` 和 `defaults.params.bias`。例如下面的配置让两路 bias
+均按 16 位逐门校准，保留两路权重的独立设置。
+
+```json
+{
+  "defaults": {"bias_alignment": {"enabled": false}},
+  "GRU_config": {
+    "operator_config": {
+      "weight_ih": {"bitwidth": 8},
+      "weight_hh": {"bitwidth": 16},
+      "bias": {"bitwidth": 16, "granularity": "per_gate"}
+    }
+  }
+}
+```
+
+LSTM 使用同样的 `bias` 配置。部署时应选择目标硬件和编译器支持的权重组合。
+
+### 混合编码的保存与恢复
+
+加载阶段编码前，请先对模型应用保存时的点位配置。加载会校验门、状态和
+Linear 网格，检查两个方向的参数数量和输入输出摘要。缺失门编码不会自动关闭该门。
+直接调用 `load_bitwidth_config` 和 QuantSim 均支持点位开关。
+
+带偏置的 GRU/LSTM 在 Torch 阶段编码和编译器 JSON 中都使用单条 `<模块名>.bias`。
+每个方向按输入偏置、循环偏置的顺序拼接。临时拆分为 `.bias_ih` 和 `.bias_hh` 的文件
+无法直接加载，请用原始模型和统一配置重新生成。原生参数包仍保存两个物理偏置。
+
+混合阶段编码默认锁定。以 `allow_overwrite=True` 恢复后可执行 Po2 转换。
+转换依据保存的 affine 网格覆盖范围。独立 bias 的 scale 向上取整到二次幂，对齐 bias 使用转换后的乘积。
+若要依据原始数据重新估计范围，请先重置并重新校准。
 
 ### 整层字段
 
@@ -449,7 +513,7 @@ GRU 和 LSTM 使用相同的写法。
 | `bitwidth` | 指定该点的整数位宽，随仓配置的原生点默认使用 `8` 位。GRU 接受 1 到 32 位配置，组合及可表示范围由原生算子校验。LSTM 的有符号点支持 1 到 32 位，无符号点支持 1 到 31 位，有符号对称点及权重、bias 从 2 位起。 |
 | `is_symmetric` | `true` 使用对称标定，`false` 使用非对称标定。随仓配置的原生激活点采用对称标定。GRU 的权重和 bias 要求 `true`。LSTM 的参数固定为有符号对称，只提供位宽和粒度属性。 |
 | `signed` | `true` 使用 INT，`false` 使用 UINT。旧 `is_unsigned` 按相反含义兼容读取。两个字段同时填写时必须互为反值。 |
-| `granularity`（GRU 和 LSTM） | 用于 `weight_ih`、`weight_hh`、`bias_ih`、`bias_hh`。`per_tensor` 为整个参数共用一个 scale，`per_gate` 为每个门一个 scale，`per_channel` 为每个输出通道一个 scale。旧 GRU 配置仍接受 `quantization_granularity` 和对应大写值。 |
+| `granularity`（GRU 和 LSTM） | 用于 `weight_ih`、`weight_hh`、`bias`。`per_tensor` 为每个物理参数共用一个 scale，`per_gate` 为每个门一个 scale，`per_channel` 为每个输出通道一个 scale。GRU 仍接受 `quantization_granularity` 和对应大写值。 |
 
 每个方向的 `per_gate` 分组分别有 3 个（GRU）或 4 个（LSTM）scale。`per_channel` 按门展开到每组的隐藏输出通道。原生激活点使用逐张量网格。
 
@@ -461,8 +525,7 @@ GRU 和 LSTM 使用相同的写法。
 | `output` | 每个时间步输出的隐藏状态。 |
 | `weight_ih` | 输入线性分支的权重。 |
 | `weight_hh` | 隐藏状态线性分支的循环权重。 |
-| `bias_ih` | 输入线性分支的偏置。 |
-| `bias_hh` | 隐藏状态线性分支的偏置。 |
+| `bias` | 两路线性分支共用的偏置配置。对齐开启时，以 `defaults.bias_alignment` 为准。 |
 | `weight_ih_linear` | 输入序列经过输入权重的线性分支输出。 |
 | `weight_hh_linear` | 上一时刻隐藏状态经过循环权重的线性分支输出。 |
 
@@ -496,7 +559,8 @@ GRU 和 LSTM 使用相同的写法。
 | --- | --- |
 | GRU `default_config.disable_quantization` | 取反后等于 `quantization_config.is_quantized`。 |
 | GRU `default_config.use_po2_scale`、`default_config.use_pot2_scale` | 迁到 `quantization_config.power_of_2.enabled`。两个旧别名同时出现时须一致。旧 `po2_method`、`po2_tolerance` 迁到同一块的 `method`、`tolerance`。 |
-| GRU 点位 `W`、`R`、`bw`、`br`、`x`、`h` | 依次对应 `weight_ih`、`weight_hh`、`bias_ih`、`bias_hh`、`input`、`output`。别名归一后的同字段异值会报冲突。 |
+| GRU 点位 `W`、`R`、`x`、`h` | 依次对应 `weight_ih`、`weight_hh`、`input`、`output`。别名归一后的同字段异值会报冲突。 |
+| 已移除的 `bias_ih`、`bias_hh`、`bw`、`br` | 请只填写 `operator_config.bias`。即使两路配置相同，旧键也会报错。 |
 | LSTM 块内的旧 `use_quantization` | 移到 `quantization_config.is_quantized`。 |
 | LSTM `quant_config.schema_version`、`quant_config.operators` | 兼容对象中的可选版本字段接受 `1`，量化点写在旧 `operators` 对象里。迁移时将点位移到 `operator_config`，将缩放与 Po2 字段移到 `quantization_config`。新结构由原生接口处理 schema 版本。 |
 
@@ -679,9 +743,9 @@ Torch 的 `report["po2"]["verification"]` 中，`generic` 记录普通量化器�
 所选 bias 位宽；不能仅修改元数据而让部署继续按 bias16 执行。对齐只检查当前参数，QAT
 期间仍应监测固定编码下的参数饱和；重复调用不会改变已经对齐的网格。
 
-该对齐不覆盖原生 QuantGRU/QuantLSTM 内部 bias。循环算子当前保留独立配置的
-bias 编码，再重缩放到乘积 scale 的累加域；它与 INT32、`Sb = Sx * Sw` 的直接
-累加方案存在设计差异，详见 [Bias 编码差异](QuantLSTM_integration.md#bias-编码差异)。
+原生 QuantGRU/QuantLSTM 在生成内部网格时执行同一对齐策略。单独调用普通层
+`align_bias_scale` 不会改动这些原生参数。整网校准的 `align_bias_scale` 和
+`bias_bitwidth` 参数优先于 JSON 设置，详见 [Bias 编码差异](QuantLSTM_integration.md#bias-编码差异)。
 
 ## QAT 和重新加载
 

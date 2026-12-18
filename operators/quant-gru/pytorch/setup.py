@@ -217,10 +217,10 @@ setup(
     ext_modules=([cpu_extension] if not ENABLE_CUDA else [
         CUDAExtension(
             name='gru_interface_binding',
-            sources=['lib/gru_interface_binding.cc'],
+            sources=['lib/gru_interface_binding.cc', 'lib/mixed.cu'],
             include_dirs=[os.path.join(here, '../include')],
             define_macros=ACTIVATION_MACROS,
-            libraries=['gru_quant_shared'],
+            libraries=['gru_quant_shared', 'cublas'],
             library_dirs=[os.path.join(here, 'lib')],
             extra_compile_args={
                 'cxx': [

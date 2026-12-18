@@ -200,13 +200,7 @@
         "signed": null,
         "granularity": null
       },
-      "bias_ih": {
-        "bitwidth": null,
-        "is_symmetric": null,
-        "signed": null,
-        "granularity": null
-      },
-      "bias_hh": {
+      "bias": {
         "bitwidth": null,
         "is_symmetric": null,
         "signed": null,
@@ -305,11 +299,7 @@
         "bitwidth": null,
         "granularity": null
       },
-      "bias_ih": {
-        "bitwidth": null,
-        "granularity": null
-      },
-      "bias_hh": {
+      "bias": {
         "bitwidth": null,
         "granularity": null
       },

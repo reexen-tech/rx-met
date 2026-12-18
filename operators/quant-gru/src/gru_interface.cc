@@ -3,6 +3,7 @@
 // =====================================================================
 
 #include "gru_interface.h"
+#include "aligned_bias.h"
 #include "gru_calibration_helpers.h"
 
 #include <cuda_runtime.h>
@@ -167,8 +168,6 @@ void quantitativeWeight(const int input_size, const int hidden_size, const float
     const bool usePOT2 = quant_parms.bitwidth_config_.usePOT2_;
     dev::vector<FixedPointScale> shift_W_dev(toFixedScales(quant_parms.W_, usePOT2));
     dev::vector<FixedPointScale> shift_R_dev(toFixedScales(quant_parms.R_, usePOT2));
-    dev::vector<FixedPointScale> shift_bw_dev(toFixedScales(quant_parms.bw_, usePOT2));
-    dev::vector<FixedPointScale> shift_br_dev(toFixedScales(quant_parms.br_, usePOT2));
 
     // 统一 int32_t 输出，使用 clamp_by_bitwidth 限制到实际位宽
     const auto &bw_cfg = quant_parms.bitwidth_config_;
@@ -176,10 +175,17 @@ void quantitativeWeight(const int input_size, const int hidden_size, const float
                                                     shift_W_dev, bw_cfg.W_);
     dev::quantificationPerChannelBitwidth<Training>(R, R_quant, R_mask, hidden_size, 3 * hidden_size, 
                                                     shift_R_dev, bw_cfg.R_);
-    dev::quantificationPerChannelBitwidth<Training>(bw, bw_quant, bw_mask, 1, 3 * hidden_size, 
-                                                    shift_bw_dev, bw_cfg.bw_);
-    dev::quantificationPerChannelBitwidth<Training>(br, br_quant, br_mask, 1, 3 * hidden_size, 
-                                                     shift_br_dev, bw_cfg.br_);
+    if (quant_parms.bias_aligned_) {
+        dev::quantizeAlignedBias(bw, br, bw_quant, br_quant, Training ? bw_mask : nullptr,
+                                 Training ? br_mask : nullptr, quant_parms);
+    } else {
+        dev::vector<FixedPointScale> shift_bw_dev(toFixedScales(quant_parms.bw_, usePOT2));
+        dev::vector<FixedPointScale> shift_br_dev(toFixedScales(quant_parms.br_, usePOT2));
+        dev::quantificationPerChannelBitwidth<Training>(bw, bw_quant, bw_mask, 1, 3 * hidden_size,
+                                                        shift_bw_dev, bw_cfg.bw_);
+        dev::quantificationPerChannelBitwidth<Training>(br, br_quant, br_mask, 1, 3 * hidden_size,
+                                                        shift_br_dev, bw_cfg.br_);
+    }
 
     // 同步 CUDA 操作
     cudaDeviceSynchronize();
@@ -239,8 +245,6 @@ void quantizeGRUWeights(const float *W, const float *R, const float *bw, const f
     const bool usePOT2 = bw_cfg.usePOT2_;
     const std::vector<FixedPointScale> fW = toFixedScales(quant_params.W_, usePOT2);
     const std::vector<FixedPointScale> fR = toFixedScales(quant_params.R_, usePOT2);
-    const std::vector<FixedPointScale> fbw = toFixedScales(quant_params.bw_, usePOT2);
-    const std::vector<FixedPointScale> fbr = toFixedScales(quant_params.br_, usePOT2);
 
     dev::vector<FixedPointScale> shift_W_dev, shift_R_dev, shift_bw_dev, shift_br_dev;
     if (bw_cfg.W_granularity_ == OperatorQuantConfig::PER_CHANNEL) {
@@ -248,12 +252,6 @@ void quantizeGRUWeights(const float *W, const float *R, const float *bw, const f
     }
     if (bw_cfg.R_granularity_ == OperatorQuantConfig::PER_CHANNEL) {
         shift_R_dev = dev::vector<FixedPointScale>(fR);
-    }
-    if (bw_cfg.bw_granularity_ == OperatorQuantConfig::PER_CHANNEL) {
-        shift_bw_dev = dev::vector<FixedPointScale>(fbw);
-    }
-    if (bw_cfg.br_granularity_ == OperatorQuantConfig::PER_CHANNEL) {
-        shift_br_dev = dev::vector<FixedPointScale>(fbr);
     }
     
     // 量化 W
@@ -272,6 +270,17 @@ void quantizeGRUWeights(const float *W, const float *R, const float *bw, const f
                                           bw_cfg.R_granularity_ == OperatorQuantConfig::PER_CHANNEL ? shift_R_dev : empty_shift,
                                           bw_cfg.R_);
     
+    if (quant_params.bias_aligned_) {
+        dev::quantizeAlignedBias(bw, br, bw_q_out, br_q_out, Training ? bw_mask : nullptr,
+                                 Training ? br_mask : nullptr, quant_params);
+        return;
+    }
+    const auto fbw = toFixedScales(quant_params.bw_, usePOT2);
+    const auto fbr = toFixedScales(quant_params.br_, usePOT2);
+    if (bw_cfg.bw_granularity_ == OperatorQuantConfig::PER_CHANNEL)
+        shift_bw_dev = dev::vector<FixedPointScale>(fbw);
+    if (bw_cfg.br_granularity_ == OperatorQuantConfig::PER_CHANNEL)
+        shift_br_dev = dev::vector<FixedPointScale>(fbr);
     // 量化 bw
     dev::quantificationWeightFP<Training>(bw, bw_q_out, bw_mask, 1, hidden_size,
                                           bw_cfg.bw_granularity_,
@@ -1010,7 +1019,7 @@ void forwardWithCalibrationGPU(
             forward.getWxAddBw(), forward.getRhAddBr(),
             forward.getZPres(), forward.getRPres(), forward.getGPres(),
             forward.getPresSize(),
-            *quant_ranges);
+            *quant_ranges, 0, h0 != nullptr);
     } else {
         // SQNR/Percentile: 收集直方图
         // 使用 Wx+bw 和 Rh+br 的结果（而非纯 GEMM 输出）进行直方图收集
@@ -1019,7 +1028,7 @@ void forwardWithCalibrationGPU(
                                 W, R, bw, br,
                                 time_steps, batch_size, input_size, hidden_size,
                                 forward.getZPres(), forward.getRPres(), forward.getGPres(),
-                                forward.getPresSize(), bitwidth_config);
+                                forward.getPresSize(), bitwidth_config, 0, h0 != nullptr);
     }
 }
 

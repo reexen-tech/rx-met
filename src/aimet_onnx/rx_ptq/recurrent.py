@@ -21,9 +21,17 @@ def native_recurrent(sim):
 
 
 def export_native_encodings(sim):
+    from aimet_common.compiler_graph_validation import validate_native_recurrent_encoding_coverage
+
     payload = {"activation_encodings": {}, "param_encodings": {}, "excluded_layers": []}
     for adapter in native_recurrent(sim).values():
         part = adapter.export_encodings()
+        for name, entry in part["activation_encodings"].items():
+            validate_native_recurrent_encoding_coverage(
+                entry, "GRU" if entry.get("is_GRU") else "LSTM",
+                bidirectional=adapter.module.bidirectional, name=name,
+                expected_disabled=getattr(adapter.module, "_rx_disabled_points", ()),
+            )
         for key in ("activation_encodings", "param_encodings"):
             overlap = payload[key].keys() & part[key].keys()
             if overlap:

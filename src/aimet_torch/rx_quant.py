@@ -56,7 +56,8 @@ class _TorchWorkflow(Workflow):
                 self.model(*(sample if isinstance(sample, tuple) else (sample,)))
 
     def native_modules(self):
-        return (m for _, m, _ in validate_native_po2_targets(self.model))
+        from .native_recurrent import named_native_recurrent
+        return (m for _, m, _ in named_native_recurrent(self.model))
 
     def validate(self):
         validate_native_po2_targets(self.model)

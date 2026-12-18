@@ -212,6 +212,8 @@ class OnnxLSTM:
         entry = expected['activation_encodings'][self.name]
         for kind in ('input', 'output'):
             port = entry[kind]
+            if port == {} and kind not in entry["internal_ops"]:
+                continue
             if isinstance(port, list) and len(port) == 1:
                 entry[kind] = {'0': port[0]}
             elif not isinstance(port, dict) or set(port) != {'0'}:

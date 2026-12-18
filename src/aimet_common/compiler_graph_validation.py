@@ -54,6 +54,8 @@ def native_recurrent_output_grids(node, entry, output_index):
     that a bidirectional ONNX tensor has a single per-tensor grid.
     """
     key = ("cell_state" if output_index == 2 else "output") if node.op_type == "LSTM" else "add_final_hidden"
+    if key not in entry["internal_ops"]:
+        return ()
     forward = entry["internal_ops"][key]["output"][0]
     reverse = entry.get("internal_ops_reverse")
     return (forward, reverse[key]["output"][0]) if reverse is not None else (forward,)
@@ -62,7 +64,7 @@ def native_recurrent_output_grids(node, entry, output_index):
 def common_native_recurrent_output_grid(node, entry, output_index):
     """Return one scalar grid only when it represents every native direction."""
     records = native_recurrent_output_grids(node, entry, output_index)
-    return records[0] if all(_grid(record) == _grid(records[0]) for record in records[1:]) else None
+    return records[0] if records and all(_grid(record) == _grid(records[0]) for record in records[1:]) else None
 
 
 def _tensor_types(model):
@@ -114,7 +116,22 @@ def _control_roles(model):
     return ports, control_only
 
 
-def validate_native_recurrent_encoding_coverage(entry, kind, *, bidirectional, name):
+def omitted_recurrent_points(entry, kind):
+    """Infer optional FP32 boundaries from the forward direction's records."""
+    internal = entry.get("internal_ops")
+    if not isinstance(internal, dict):
+        return frozenset()
+    known = _GRU_INTERNAL if kind == "GRU" else _LSTM_INTERNAL
+    optional = {key for key in known if "_gate_" in key}
+    if kind == "LSTM":
+        optional.update(("cell_state", "cell_tanh_output"))
+    missing = optional.difference(internal)
+    if entry.get("output") == {}:
+        missing.add("output")
+    return frozenset(missing)
+
+
+def validate_native_recurrent_encoding_coverage(entry, kind, *, bidirectional, name, expected_disabled=None):
     """Validate native encoding coverage without requiring an exported ONNX graph."""
     if kind not in ("GRU", "LSTM"):
         raise ValueError(f"{name}: unsupported native encoding kind {kind!r}")
@@ -128,6 +145,19 @@ def validate_native_recurrent_encoding_coverage(entry, kind, *, bidirectional, n
     if has_reverse != (directions == 2):
         raise ValueError(f"{name}: native internal_ops_reverse does not match ONNX direction")
     required = _GRU_INTERNAL if kind == "GRU" else _LSTM_INTERNAL
+    disabled = omitted_recurrent_points(entry, kind)
+    if expected_disabled is not None and disabled != frozenset(expected_disabled):
+        raise ValueError(f"{name}: encoding coverage differs from configured {kind} points: "
+                         f"{sorted(disabled.symmetric_difference(expected_disabled))}")
+    if disabled:
+        required = required.difference(disabled)
+        if "output" in disabled:
+            required = required.union({"linear_hh_input"})
+        if kind == "GRU":
+            required = required.difference({"sub_one_minus_update", "mul_reset_hidden",
+                                            "mul_old_contribution", "mul_new_contribution"})
+            if "output" in disabled:
+                required = required.difference({"add_final_hidden"})
     for field in ("internal_ops", "internal_ops_reverse")[:directions]:
         internal = entry.get(field)
         if not isinstance(internal, dict) or set(internal) != required:
@@ -141,6 +171,10 @@ def validate_native_recurrent_encoding_coverage(entry, kind, *, bidirectional, n
                     or not isinstance(value["output"][0], dict)):
                 raise ValueError(f"{name}.{field}.{operation}: expected one internal output record")
     for kind_io in ("input", "output"):
+        if kind_io in disabled:
+            if entry.get(kind_io) != {}:
+                raise ValueError(f"{name}: disabled {kind_io} must have no encoding")
+            continue
         if not isinstance(entry.get(kind_io), dict) or set(entry[kind_io]) != {"0"}:
             raise ValueError(f"{name}.{kind_io}: native compatibility summary requires only port 0")
 
@@ -156,10 +190,10 @@ def _validate_native(node, entry, parameters, initializers):
     validate_native_recurrent_encoding_coverage(
         entry, kind, bidirectional=directions == 2, name=name,
     )
-    hidden_output = native_recurrent_output_grids(node, entry, 0)[0]
-    if _grid(entry["output"]["0"]) != _grid(hidden_output):
+    hidden_output = native_recurrent_output_grids(node, entry, 0)
+    if hidden_output and _grid(entry["output"]["0"]) != _grid(hidden_output[0]):
         raise ValueError(f"{name}: output summary grid differs from forward internal output")
-    if kind == "LSTM" and _grid(entry["input"]["0"]) != _grid(entry["internal_ops"]["input"]["output"][0]):
+    if kind == "LSTM" and entry["input"] and _grid(entry["input"]["0"]) != _grid(entry["internal_ops"]["input"]["output"][0]):
         raise ValueError(f"{name}: input summary grid differs from forward internal input")
     hidden = attrs.get("hidden_size")
     if type(hidden) is not int or hidden < 1:
@@ -368,6 +402,8 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
             if not tensor or common_native_recurrent_output_grid(node, entry, output_index) is not None:
                 continue
             grids = native_recurrent_output_grids(node, entry, output_index)
+            if not grids:
+                continue
             mixed_outputs.append((tensor, node.name, output_index, grids))
     visited = set()
     while mixed_outputs:

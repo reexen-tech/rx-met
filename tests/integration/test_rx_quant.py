@@ -534,7 +534,7 @@ class UnifiedTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 def check(module, po2):
                     for role, bits in (("input", 10), ("output", 12), ("weight_ih", 6),
-                                       ("weight_hh", 6), ("bias_ih", 16), ("bias_hh", 16)):
+                                       ("weight_hh", 6), ("bias_ih", 32), ("bias_hh", 32)):
                         self.assertEqual(module.get_quant_config(role)["bitwidth"], bits, role)
                     gate = "reset" if kind == "gru" else "forget"
                     self.assertEqual(module.get_quant_config("weight_ih_linear")["bitwidth"], 11)

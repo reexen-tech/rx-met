@@ -417,15 +417,17 @@ void lstmForwardCalibrateCuda(const LstmShape& shape, const LstmFloatWeights& we
     LstmCalibrationBatch calibration_batch = createBatch(collector);
     collectOperator(&calibration_batch, QuantOperator::Input,
                     contiguousView(input, 1, steps * batch_size * input_size), collector, stream);
-    const float* initial_hidden_values =
-        initial_hidden == nullptr ? zero_state.get() : initial_hidden;
     const float* initial_cell_values = initial_cell == nullptr ? zero_state.get() : initial_cell;
-    collectOperator(&calibration_batch, QuantOperator::Output,
-                    contiguousView(initial_hidden_values, 1, state_elements), collector, stream);
+    if (initial_hidden) {
+        collectOperator(&calibration_batch, QuantOperator::Output,
+                        contiguousView(initial_hidden, 1, state_elements), collector, stream);
+    }
     collectOperator(&calibration_batch, QuantOperator::Output,
                     contiguousView(output, 1, state_trace_elements), collector, stream);
-    collectOperator(&calibration_batch, QuantOperator::CellState,
-                    contiguousView(initial_cell_values, 1, state_elements), collector, stream);
+    if (initial_cell) {
+        collectOperator(&calibration_batch, QuantOperator::CellState,
+                        contiguousView(initial_cell, 1, state_elements), collector, stream);
+    }
     collectOperator(&calibration_batch, QuantOperator::CellState,
                     contiguousView(cell_states.get(), 1, state_trace_elements), collector, stream);
 

@@ -23,16 +23,13 @@ void collectAllHistogramsGPU(
     int time_steps, int batch_size, int input_size, int hidden_size,
     const float *z_pres, const float *r_pres, const float *g_pres, size_t pres_size,
     const OperatorQuantConfig &bitwidth_config,
-    cudaStream_t stream) {
+    cudaStream_t stream, bool observe_initial) {
     
     const size_t x_size = time_steps * batch_size * input_size;
-    const size_t h_size = time_steps * batch_size * hidden_size;
+    const size_t h_size = (time_steps + int(observe_initial)) * size_t(batch_size) * hidden_size;
     const size_t Wx_add_bw_size = time_steps * batch_size * hidden_size * 3;
     const size_t Rh_add_br_size = time_steps * batch_size * hidden_size * 3;
-    // 跳过 h[0]（初始隐藏状态），假设 h0 恒为零（无状态 GRU）。
-    // 详见 calibration_gpu.cu updateGRUQuantizationRangesGPU 中 h 范围统计处的说明：
-    // 若未来校准会传入非零 h0，需改为按需纳入 h0（否则 h0 超范围会被 clamp）。
-    const float *h_skip_initial = h + batch_size * hidden_size;
+    const float *observed_h = observe_initial ? h : h + batch_size * hidden_size;
 
     // 创建 streams（按需数量）
     constexpr int NUM_STREAMS = 8;
@@ -43,7 +40,7 @@ void collectAllHistogramsGPU(
 
     // 并行收集 x, h, Wx+bw, Rh+br 的直方图
     hist_collectors.x_hist.collect(x, x_size, streams[0]);
-    hist_collectors.h_hist.collect(h_skip_initial, h_size, streams[1]);
+    hist_collectors.h_hist.collect(observed_h, h_size, streams[1]);
     hist_collectors.Wx_hist.collect(Wx_add_bw, Wx_add_bw_size, streams[2]);
     hist_collectors.Rh_hist.collect(Rh_add_br, Rh_add_br_size, streams[3]);
 

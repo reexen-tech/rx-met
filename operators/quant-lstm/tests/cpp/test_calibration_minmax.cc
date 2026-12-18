@@ -82,6 +82,16 @@ int main() {
                 "h0 must share output range");
         require(near(ranges.at(QuantOperator::CellState)[0].maximum, 1.0F),
                 "c0 must share cell range");
+        // The implicit initial zero participates in the recurrence, but is not a sample.
+        const float positive[2]{0.25F, 0.5F};
+        const float candidate[4]{0.0F, 0.0F, 1.0F, 0.0F};
+        const LstmFloatWeights rising{candidate, weight_hh, nullptr, nullptr};
+        LstmCalibrationSession stateless(config, 1, 1, false);
+        stateless.collect(shape, rising, positive, nullptr, nullptr);
+        for (auto id : {QuantOperator::Output, QuantOperator::CellState}) {
+            require(stateless.collector().ranges().at(id)[0].minimum > 0.0F,
+                    "implicit initial state must not extend the raw observed range");
+        }
         require(ranges.at(QuantOperator::WeightInputHidden).size() == 1 &&
                     ranges.at(QuantOperator::WeightHiddenHidden).size() == 4,
                 "parameter group allocation");

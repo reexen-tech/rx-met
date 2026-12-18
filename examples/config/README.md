@@ -4,10 +4,10 @@
 
 | 想改什么 | 修改位置 |
 | --- | --- |
-| 全局位宽、符号、校准、Po2 和 bias 对齐 | JSON1 的 `defaults` |
+| 全局位宽、符号、校准、Po2 和 bias 对齐（含 GRU/LSTM 两路 Linear） | JSON1 的 `defaults` |
 | 普通算子分组的量化开关 | JSON1 的 `op_group.TE.is_quantized` 和 `op_group.VE.is_quantized` |
 | 某类算子，如 Conv 或 Sigmoid | JSON1 的 `op_type` |
-| 原生循环层的内部量化点例外 | JSON1 顶层的 `GRU_config.operator_config`、`LSTM_config.operator_config` |
+| 原生循环层的内部量化点例外 | JSON1 顶层的 `GRU_config.operator_config`、`LSTM_config.operator_config`。两路权重分别使用 `weight_ih`、`weight_hh`，偏置只使用 `bias`。 |
 | 指定模块或节点 | JSON2 的 `layer_name_config` |
 
 普通算子按字段从前端初值、`defaults`、`op_group`、`op_type` 到 JSON2 依次覆盖。省略或填写 `null` 会保留上一级的值。只改位宽不会重新开启已关闭的量化点。原生循环层独立启停，内部量化点的显式设置优先于继承的算子类型规则。

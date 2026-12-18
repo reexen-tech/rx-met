@@ -13,7 +13,7 @@
       "tolerance": 0.02
     },
     "bias_alignment": {
-      "common": "enabled 为 true 时按最终输入与权重 scale 的乘积对齐普通层 bias，false 时保留独立网格。bitwidth 为对齐后的有符号位宽，可填 2 到 32 的整数。独立校准位宽由 params.bias.bitwidth 控制。",
+      "common": "enabled 为 true 时，普通层及 GRU/LSTM 内部两路 Linear 按各自最终输入与权重 scale 的乘积对齐 bias。bitwidth 为对齐后的有符号位宽，可填 2 到 32 的整数。关闭时保留独立校准网格和各路位宽。",
       "enabled": true,
       "bitwidth": 32
     },

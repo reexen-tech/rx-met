@@ -177,29 +177,21 @@ QuantLSTM 的 `load_quant_config()`、`percentile_value`、量化参数锁和安
 
 ## Bias 编码差异
 
-普通层与原生循环层采用不同的 bias 编码方案。部署前应确认目标编译器和硬件是否支持
-所用的 bias 网格及重缩放规则。
+整网校准默认启用 `defaults.bias_alignment.enabled`。普通层和原生 GRU/LSTM
+共用对齐策略。两路 Linear 保留各自的输入和权重网格，按方向、通道计算乘积。
+即使 output 关闭，循环 Linear 仍以隐藏状态副本的网格作为入口。
 
 ### 乘积 scale 与独立 bias scale
 
-矩阵乘法的中心化整数累加器使用 `Sacc = Sx * Sw`；逐通道权重对应
-`Sacc[c] = Sx * Sw[c]`。若 bias 直接量化到该域，则 `Sb[c] = Sacc[c]`，
-通常使用 INT32，量化后的 bias 可直接与整数累加结果相加。
-
-当前仓库存在两条不同路径：
-
-| 项目 | 普通 Conv/Linear 等的 bias 对齐路径 | 原生 QuantGRU/QuantLSTM |
+| 属性 | 开启对齐 | 关闭对齐 |
 | --- | --- | --- |
-| bias 编码 scale | 对齐后为 `Sx * Sw` | 根据 bias 自身范围独立计算 `Sb` |
-| bias 量化位宽 | 对齐后默认有符号 32 位，可显式指定并检查范围 | 由算子配置控制的有符号 2–32 位；当前 KWS 示例两种 RNN 均配置为 8 位 |
-| 加入累加器前 | 同一 scale，可直接相加 | 先将 bias 从 `Sb` 重缩放到 `Sacc` |
-| 校准后与 Po2 转换后 | 使用累加器网格时，在校准及 Po2 转换后调用 bias 对齐 | bias 始终重缩放到对应分支累加域。Po2 调用算子自身的 `enable_po2()`，沿用独立的 bias 网格 |
+| bias 位宽 | `defaults.bias_alignment.bitwidth`，默认 INT32 | `operator_config.bias` 统一配置，未设置时继承 Gemm 和全局 bias 配置 |
+| bias scale | 各路入口与权重最终 scale 的乘积 | 按各自统计独立计算 |
+| 加入累加器前 | 同一尺度，重缩放比例为 1 | 从独立网格重缩放至累加域 |
+| Po2 | 使用转换后的输入与权重重算乘积 | 独立 bias scale 向上取整 |
 
-目标后端需要累加器网格时，在校准后调用 `align_bias_scale()`（Torch）或 `align_onnx_bias_scale()`（ONNX），
-默认将普通层 bias 对齐为 INT32、`Sb = Sx * Sw`。若再执行 Po2，需要用更新后的 scale 重新对齐。
-Po2 接口也支持用 `align_bias_scale=True` 在转换后对齐。
-PyTorch 的该对齐覆盖 Conv/Linear，ONNX 的对应路径覆盖带 bias 的
-Conv/ConvTranspose/Gemm/MatMul，不覆盖原生 GRU/LSTM 内部 bias。
+原生层在生成参数时执行对齐。底层普通层工具 `align_bias_scale()`、`align_onnx_bias_scale()`
+仍只处理普通算子。单独使用原生算子且未加载 RX 基础配置时，沿用原生独立校准。
 
 原生循环层有输入和循环两条线性分支，概念关系为：
 
@@ -222,7 +214,7 @@ bias 编码位宽、物理存储载体和累加器宽度是不同概念；
 
 ### 固定 bias 网格的训练余量
 
-当前两种原生算子对新校准的 `bias_ih` / `bias_hh`，在各自量化组内采用：
+关闭对齐时，两种原生算子对新校准的 `bias_ih` 和 `bias_hh` 在各自量化组内采用下式。
 
 ```text
 M = max(abs(bias_min), abs(bias_max))
@@ -245,13 +237,10 @@ Po2 模式再将该 scale 严格向上取为 2 的幂。此策略扩大的是独
 并不等价于该方案。算子数值测试验证的是所配置网格下的执行结果，不能证明目标
 部署规范接受独立 bias scale。
 
-### 统一 bias 编码的待决问题
+### 部署检查
 
-以下设计问题记录于 2026-10-26：
-
-- 目标编译器/硬件是否要求原生 GRU/LSTM 的 bias 为 INT32 且使用对应分支的乘积 scale。
-- CPU 纯 PTQ 是否应与 QAT 区分训练余量策略，并验证精度差异。
-- 如统一 bias 方案，配置类型、校准、重缩放、参数导入导出和测试需要怎样同步。
+导出前请确认目标后端支持所选 bias 位宽。INT32 指量化编码范围，FP32 载体
+无法逐个精确表示绝对值大于 2²⁴ 的所有整数码。
 
 相关实现见 [普通层 bias 对齐](../src/aimet_torch/utils_rx.py)、
 [ONNX bias 对齐](../src/aimet_onnx/rx_ptq/po2.py)、

@@ -11,7 +11,7 @@ from .rx_config import (
     read_document,
 )
 
-_PARAMS = {"weight_ih", "weight_hh", "bias_ih", "bias_hh"}
+_PARAMS = {"weight_ih", "weight_hh", "bias"}
 _SHARED = _PARAMS | {"input", "output", "weight_ih_linear", "weight_hh_linear"}
 _POINTS = {
     "GRU": _SHARED
@@ -32,13 +32,12 @@ _POINTS = {
 _GRU_ALIASES = {
     "W": "weight_ih",
     "R": "weight_hh",
-    "bw": "bias_ih",
-    "br": "bias_hh",
     "x": "input",
     "h": "output",
 }
 _QUANTIZATION_FIELDS = {"use_quantization", "scale_mode", "po2_method", "po2_tolerance"}
 _DATA_POINT_FIELDS = {"bitwidth", "is_symmetric", "signed", "is_unsigned"}
+_LINEAR = _PARAMS | {"weight_ih_linear", "weight_hh_linear"}
 # Only real operator boundaries have a matching op_type. The layer I/O and
 # LSTM accumulator are not the output of one of these internal operations.
 _POINT_PORTS = {
@@ -77,10 +76,14 @@ def merge_native(base, override, *, conflict=None, prefix=""):
     return result
 
 
-def _point_spec(kind, key):
+def _point_spec(kind, key, path):
+    if key in {"bias_ih", "bias_hh", "bw", "br"}:
+        raise ValueError(f"{path}.{key} 已移除，请统一使用 operator_config.bias。")
     name = _GRU_ALIASES.get(key, key) if kind == "GRU" else key
     if name not in _POINTS[kind]:
         return name, set()
+    if name not in _LINEAR and not name.startswith("mul_"):
+        return name, _DATA_POINT_FIELDS | {"is_quantized"}
     if name not in _PARAMS:
         return name, _DATA_POINT_FIELDS
     if kind == "GRU":
@@ -116,7 +119,7 @@ def _normalize_sign(attrs, path):
 
 def _validate_named_points(data, path, diag):
     for key, attrs in _object(data, path).items():
-        allowed = _point_spec("GRU", key)[1] | _point_spec("LSTM", key)[1]
+        allowed = _point_spec("GRU", key, path)[1] | _point_spec("LSTM", key, path)[1]
         if _is_comment(key, attrs):
             continue
         if not allowed:
@@ -133,8 +136,10 @@ def _native_points(kind, data, path, diag):
     for key, attrs in _object(data, path).items():
         if _is_comment(key, attrs):
             continue
-        name, allowed = _point_spec(kind, key)
+        name, allowed = _point_spec(kind, key, path)
         loc = _path(path, key)
+        if isinstance(attrs, dict) and "is_quantized" in attrs and "is_quantized" not in allowed:
+            raise ValueError(f"{loc}.is_quantized: only activation boundaries support point switches")
         if not allowed:
             _unknown(path, key, _POINTS[kind] | (set(_GRU_ALIASES) if kind == "GRU" else set()),
                      f"{kind} 量化点")
@@ -330,6 +335,8 @@ def _inherited_section(kind, defaults, power, op_types, *, standalone=False, use
             override = op_types.get(op, {})
             keys = {"bitwidth": f"{side}_bitwidth", "is_symmetric": f"{side}_symmetric",
                     "is_unsigned": f"{side}_signed"}
+            if name == "input":
+                keys["is_quantized"] = "is_input_quantized"
 
         point = {}
         for key, field in keys.items():
@@ -377,11 +384,29 @@ def _validate_inherited_params(kind, section, path):
     return section
 
 
-def standalone_native_section(document, kind, path):
+def _aligned_section(section, kind, width):
+    if width is None:
+        return section
+    result = copy.deepcopy(section)
+    points = result.setdefault("operator_config", {})
+    points["bias"] = (dict(bitwidth=width, quantization_granularity="PER_CHANNEL",
+                           is_unsigned=False, is_symmetric=True) if kind == "GRU"
+                      else dict(bitwidth=width, granularity="per_channel"))
+    return result
+
+
+def _alignment_width(options):
+    from .rx_config import WORKFLOW_DEFAULTS
+
+    policy = {**WORKFLOW_DEFAULTS["bias_alignment"], **options}
+    return policy["bitwidth"] if policy["enabled"] else None
+
+
+def standalone_native_section(document, kind, path, *, with_alignment=False):
     """Use the same validated defaults for direct operator loading as for QuantSim."""
     diagnostics = Diagnostics()
     defaults, types, _ = _parse_base(document, path, diagnostics)
-    _, power, _ = _parse_workflow_options(document, path, diagnostics)
+    _, power, bias = _parse_workflow_options(document, path, diagnostics)
     inherited = _inherited_section(kind, defaults, power, types, standalone=True)
     key = kind + "_config"
     explicit, _ = _section(kind, document.get(key, {}), f"{path}.{key}", diagnostics)
@@ -389,7 +414,36 @@ def standalone_native_section(document, kind, path):
     # quantization, as integer QuantSim already does for both frontends.
     if document.get("defaults"):
         inherited.setdefault("quantization_config", {})["use_quantization"] = True
-    return _validate_inherited_params(kind, merge_native(inherited, explicit), path)
+    section = _validate_inherited_params(kind, merge_native(inherited, explicit), path)
+    if not with_alignment:
+        return section
+    width = _alignment_width(bias) if "defaults" in document or bias else None
+    return _aligned_section(section, kind, width), width
+
+
+def apply_bias_policy(module, policy):
+    """Resolve compute_encodings overrides before starting a new observation pass."""
+    from .rx_native_grids import locked
+
+    if not module.bias or not module.use_quantization or locked(module):
+        return
+    width = _alignment_width(policy)
+    if width == getattr(module, "_rx_bias_width", None):
+        return
+    kind, section = module._rx_calibration_recipe
+    module.reset_calibration()
+    _, apply = module.prepare_rx_config(_aligned_section(section, kind, width), module._module_name)
+    apply()
+    module._rx_bias_width = width
+
+
+def extract_point_switches(section):
+    """Remove switches from a resolved recipe before native format parsing."""
+    points = section.get("operator_config", {})
+    requested_input = points.get("input", {}).pop("is_quantized", None)
+    disabled = frozenset(name for name, attrs in points.items()
+                         if attrs.pop("is_quantized", True) is False)
+    return requested_input, disabled
 
 
 class RecurrentRules:
@@ -476,7 +530,24 @@ class RecurrentRules:
     def prepare_node(self, kind, name, module):
         if not getattr(module, "supports_quantization_config", False):
             raise RuntimeError(f"{name}: install the matching {kind} operator package for quantization_config")
-        return module.prepare_rx_config(self.for_node(kind, name), name)
+        section = self.for_node(kind, name)
+        # Linear_ih is the sole consumer of x. Keep its grid and adjacency
+        # even when ordinary activation inputs are disabled by the recipe.
+        requested_input, disabled = extract_point_switches(section)
+        width = _alignment_width(self.rules.bias_alignment) if module.bias else None
+        enabled, apply = module.prepare_rx_config(_aligned_section(section, kind, width), name)
+        if disabled != getattr(module, "_rx_disabled_points", frozenset()) and (
+                module.is_calibrated() or getattr(module, "_quant_params_locked", False)):
+            raise RuntimeError(f"{name}: reset calibration before changing recurrent point switches")
+
+        def configure():
+            apply()
+            module._rx_disabled_points = disabled
+            module._rx_requested_input = requested_input
+            module._rx_calibration_recipe = kind, section
+            module._rx_bias_width = width
+
+        return enabled, configure
 
     def finish(self):
         for kind, section in self.types.items():

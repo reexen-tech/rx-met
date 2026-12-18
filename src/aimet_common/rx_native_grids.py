@@ -12,7 +12,13 @@ def prepare_boundary_update(module, name, updates):
     """Validate a complete replacement without publishing a partially loaded module."""
     if locked(module):
         raise ValueError(f"{name}: locked native grid cannot be replaced")
-    document = module.export_quant_params_to_aimet_format({}, module_name=name, for_onnx=False)
+    candidate = object.__new__(type(module))
+    candidate.__dict__ = module.__dict__.copy()
+    # Keep the native calibration bundle intact across temporary edge
+    # overrides. Only a checkpoint import should switch to sparse storage.
+    disabled = (None if getattr(candidate, "_rx_mixed_loaded", None)
+                else candidate.__dict__.pop("_rx_disabled_points", None))
+    document = candidate.export_quant_params_to_aimet_format({}, module_name=name, for_onnx=False)
     record = document["activation_encodings"][name]
     for side, grid in updates.items():
         original = (record["internal_ops"][side]["output"][0] if side == "cell_state"
@@ -27,10 +33,14 @@ def prepare_boundary_update(module, name, updates):
             record["internal_ops"][key]["output"] = [point]
         if side == "input" and key in record.get("internal_ops_reverse", {}):
             record["internal_ops_reverse"][key]["output"] = [point]
-    candidate = object.__new__(type(module))
-    candidate.__dict__ = module.__dict__.copy()
+    if getattr(candidate, "_rx_bias_width", None):
+        from .rx_recurrent_bias import update_packed_bias
+        params = {k.removeprefix(name + "."): v for k, v in document["param_encodings"].items()}
+        update_packed_bias(candidate, record, params)
     if not candidate.load_quant_params_from_aimet_format(document, module_name=name, verbose=False):
         raise ValueError(f"{name}: cannot restore shared activation grid")
+    if disabled is not None:
+        candidate._rx_disabled_points = disabled
     # A boundary override is part of this calibration, not a fresh import.
     for key in ("quant_ranges", "hist_collectors", "_calibration_session"):
         if key in module.__dict__:

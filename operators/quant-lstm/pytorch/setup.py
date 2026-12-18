@@ -60,7 +60,8 @@ setup(
     ext_modules=[
         binding(
             name="_quant_lstm",
-            sources=[str(HERE / "lib" / binding_source)],
+            sources=[str(HERE / "lib" / binding_source)] + (
+                [str(HERE / "lib/mixed.cu")] if ENABLE_CUDA else []),
             include_dirs=[str(ROOT / "include")],
             library_dirs=[str(BUILD_DIR)],
             libraries=["quant_lstm", "cublas", "cudart"] if ENABLE_CUDA else ["quant_lstm"],

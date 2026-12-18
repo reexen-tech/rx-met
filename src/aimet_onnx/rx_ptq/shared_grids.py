@@ -25,7 +25,8 @@ def _native_ports(sim):
         if not module.use_quantization:
             continue
         record = adapter.export_encodings()["activation_encodings"][name]
-        yield (name, "input"), adapter.inputs[0], record["input"]["0"]
+        if record["input"]:
+            yield (name, "input"), adapter.inputs[0], record["input"]["0"]
         if module.bidirectional:
             # A scalar summary cannot describe both output directions.
             continue
@@ -33,8 +34,10 @@ def _native_ports(sim):
             if not tensor:
                 continue
             if index == 2:
+                if "cell_state" not in record["internal_ops"]:
+                    continue
                 yield (name, "cell_state"), tensor, record["internal_ops"]["cell_state"]["output"][0]
-            else:
+            elif record["output"]:
                 yield (name, "output"), tensor, record["output"]["0"]
 
 

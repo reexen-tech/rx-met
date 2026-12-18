@@ -59,9 +59,14 @@ def _native(module, kind):
               "method": module.po2_method, "tolerance": module.po2_tolerance}
     result = {}
     calibrated = module.is_calibrated()
-    exported = module.export_quant_params() if lstm and calibrated else None
+    mixed = getattr(module, "_rx_mixed_loaded", None)
+    disabled = getattr(module, "_rx_disabled_points", ())
+    exported = module.export_quant_params() if lstm and calibrated and not mixed else None
     for name, attrs in points.items():
         if name in ("bias_ih", "bias_hh") and not module.bias:
+            continue
+        if (name != "output" and name in disabled) or (disabled and name.startswith("mul_")):
+            result[name] = {"is_quantized": False}
             continue
         if lstm:
             signed = not attrs.get("is_unsigned", False)
@@ -77,11 +82,26 @@ def _native(module, kind):
         result[name] = {"is_quantized": True, "initialized": calibrated,
                         "bitwidth": attrs["bitwidth"], "signed": signed,
                         "is_symmetric": attrs.get("is_symmetric", True)}
+        if name == "input" and getattr(module, "_rx_requested_input", None) is False:
+            result[name].update(requested_is_quantized=False, reason="Linear_ih requires quantized input")
         if granularity is not None:
             result[name]["granularity"] = granularity
         if calibrated:
             for suffix in ("", "_reverse") if module.bidirectional else ("",):
-                if lstm:
+                if mixed:
+                    entry, parameters = mixed
+                    if name.startswith(("weight_", "bias_")) and not name.endswith("_linear"):
+                        from .rx_mixed_recurrent import parameter_record
+                        record = parameter_record(parameters, name, int(bool(suffix)), module.bidirectional)
+                        scale, zero = record["scale"], record["zero_point"]
+                    else:
+                        role = "add_final_hidden" if not lstm and name == "output" else name
+                        if name == "output" and name in disabled:
+                            role = "linear_hh_input"
+                        record = (entry["input"]["0"] if name == "input" else
+                                  entry["internal_ops" + suffix][role]["output"][0])
+                        scale, zero = record["scale"], record["zero_point"]
+                elif lstm:
                     values = exported["operators" + suffix][name]
                     scale, zero = values["scale"], values["zero_point"]
                 else:
@@ -91,6 +111,9 @@ def _native(module, kind):
                 scales = [float(scale)] if isinstance(scale, (int, float)) else list(scale)
                 result[name]["scale" + suffix] = scales
                 result[name]["zero_point" + suffix] = zero if isinstance(zero, list) else [zero] * len(scales)
+    if "output" in disabled:
+        result["linear_hh_input"] = result["output"]
+        result["output"] = {"is_quantized": False}
     return {"power_of_2": policy, "operator_config": result}
 
 
@@ -162,17 +185,23 @@ def _entries(sim, model, onnx):
             module = native[name] if onnx else ops[name]
             entry.pop("config")
             entry["match"] = rules._selected_rules.get(name)
-            entry["sources"] = rules.recurrent.node_sources.get(name, {})
+            entry["sources"] = dict(rules.recurrent.node_sources.get(name, {}))
+            if "bias" in entry["sources"]:
+                bias_source = entry["sources"].pop("bias")
+                if module.bias:
+                    entry["sources"].update(bias_ih=bias_source, bias_hh=bias_source)
             entry["is_quantized"] = module.use_quantization
             if module.use_quantization:
                 entry.update(_native(module, entry["type"]))
             else:
                 from .rx_recurrent_config import _POINTS
 
+                points = _POINTS[entry["type"]] - {"bias"}
+                if module.bias:
+                    points.update(("bias_ih", "bias_hh"))
                 entry["operator_config"] = {
                     key: {"is_quantized": False}
-                    for key in sorted(_POINTS[entry["type"]])
-                    if module.bias or key not in ("bias_ih", "bias_hh")
+                    for key in sorted(points)
                 }
         elif onnx:
             _onnx_fields(sim, ops[name], entry, owners)
@@ -324,6 +353,7 @@ def _summary(entries):
                 native.append(f'{node["type"]} {name} | Po2={node["power_of_2"]["enabled"]}')
                 native.extend(_table([("Point", "Dtype", "Symmetric", "Granularity")] + [
                     (point, dtype(grid), str(grid["is_symmetric"]), grid.get("granularity", "per_tensor"))
+                    if grid["is_quantized"] else (point, "FP32", "-", "-")
                     for point, grid in points.items()
                 ]))
         else:

@@ -32,19 +32,12 @@
         "granularity": "per_channel",
         "comment": "循环权重矩阵 weight_hh, 包含 weight_hh_z/weight_hh_r/weight_hh_n 三个门的权重。granularity: per_tensor / per_gate / per_channel(默认)"
       },
-      "bias_ih": {
+      "bias": {
         "bitwidth": 8,
         "is_symmetric": true,
         "signed": true,
         "granularity": "per_channel",
-        "comment": "输入偏置 bias_ih, 包含 bias_ih_z/bias_ih_r/bias_ih_n 三个门的偏置。granularity: per_tensor / per_gate / per_channel(默认)"
-      },
-      "bias_hh": {
-        "bitwidth": 8,
-        "is_symmetric": true,
-        "signed": true,
-        "granularity": "per_channel",
-        "comment": "循环偏置 bias_hh, 包含 bias_hh_z/bias_hh_r/bias_hh_n 三个门的偏置。granularity: per_tensor / per_gate / per_channel(默认)"
+        "comment": "输入与循环偏置共享位宽和粒度，两路分别生成量化网格。"
       },
       "weight_ih_linear": {
         "bitwidth": 8,

@@ -153,8 +153,10 @@ void quantitativeWeightCPU(const int input_size, const int hidden_size, const fl
 
     // 量化偏置（per-channel）
     for (int m = 0; m < hidden3; m++) {
-        bw_quant[m] = quantize<false>(bw[m], fbw[m], 0, bw_cfg.bw_);
-        br_quant[m] = quantize<false>(br[m], fbr[m], 0, bw_cfg.br_);
+        const float sw = quant_parms.bias_aligned_ ? quant_parms.bw_.channel(m).scale : decode_scale(fbw[m]);
+        const float sr = quant_parms.bias_aligned_ ? quant_parms.br_.channel(m).scale : decode_scale(fbr[m]);
+        bw_quant[m] = quantize<false>(bw[m], sw, 0, bw_cfg.bw_);
+        br_quant[m] = quantize<false>(br[m], sr, 0, bw_cfg.br_);
     }
 }
 

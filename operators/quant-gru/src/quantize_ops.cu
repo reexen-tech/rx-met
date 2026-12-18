@@ -13,6 +13,7 @@
 
 #include "dev_vector.h"
 #include "quantize_ops_helper.h"
+#include "aligned_bias.h"
 
 // LUT 生成函数声明已在 quantize_lut_types.h 中（通过 quantize_ops_helper.h 包含）
 
@@ -524,6 +525,48 @@ template void computeWeightSumMulzp<int32_t>(const int32_t *W_q, int32_t *weight
                                              cudaStream_t stream);
 
 namespace dev {
+
+// Keep the raw product scale. Encoding it again as M+shift can change a bias
+// code even when the rescale from bias to the accumulator is exactly one.
+template <typename T>
+__global__ void alignedBiasKernel(const float* ih, const float* hh, T* qi, T* qh,
+                                  uint8_t* mi, uint8_t* mh, const float* scales,
+                                  int rows, QuantBitWidth bits) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * rows) return;
+    const int j = i % rows;
+    const float value = (i < rows ? ih : hh)[j];
+    uint8_t* mask = i < rows ? mi : mh;
+    uint8_t keep;
+    T* codes = i < rows ? qi : qh;
+    if constexpr (std::is_same_v<T, float>) {
+        codes[j] = ::quantize_f<true>(value, scales[i], 0, bits, &keep);
+    } else {
+        codes[j] = ::quantize<true>(value, scales[i], 0, bits, &keep);
+    }
+    if (mask) mask[j] = keep;
+}
+
+template <typename T>
+void quantizeAlignedBias(const float* ih, const float* hh, T* qi, T* qh,
+                         uint8_t* mi, uint8_t* mh, const GRUQuantParams& params) {
+    const int rows = 3 * params.hidden_;
+    std::vector<float> scales(2 * rows);
+    for (int i = 0; i < rows; ++i) {
+        scales[i] = params.bw_.channel(i).scale;
+        scales[rows+i] = params.br_.channel(i).scale;
+    }
+    dev::vector<float> device_scales(scales);
+    alignedBiasKernel<<<(2 * rows + 255) / 256, 256>>>(
+        ih, hh, qi, qh, mi, mh, device_scales.data(), rows, params.bitwidth_config_.bw_);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+template void quantizeAlignedBias<float>(const float*, const float*, float*, float*, uint8_t*, uint8_t*,
+                                         const GRUQuantParams&);
+template void quantizeAlignedBias<int32_t>(const float*, const float*, int32_t*, int32_t*, uint8_t*, uint8_t*,
+                                           const GRUQuantParams&);
 
 // ============================================================================
 // 量化函数（统一接口，支持可选 mask 输出）
