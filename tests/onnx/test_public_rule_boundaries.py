@@ -14,6 +14,7 @@ from torch import nn
 from aimet_common.rx_config import QuantizationRules
 from aimet_common.run_context import execution
 from aimet_onnx.quantsim import load_encodings_to_sim
+from aimet_onnx.rx_quant import compute_encodings
 from aimet_onnx.rx_ptq import pipeline
 from aimet_onnx.rx_ptq.compiler_encodings import CompilerEncodingConverter
 from aimet_onnx.rx_ptq.input_quantization import input_quantizer
@@ -76,6 +77,37 @@ class PublicRuleBoundaryTest(unittest.TestCase):
             bitwidth_config_file=overrides,
             quant_scheme="tf",
         )
+
+    def test_concat_input_grid_preserves_producer_scales_and_fanout(self):
+        feed = {"x": np.array([[0.3, 1]], np.float32), "y": np.array([[30, 100]], np.float32)}
+        base = {"defaults": {"activations": {"is_input_quantized": False, "is_output_quantized": True},
+                             "power_of_2": {"enabled": False}}}
+        overrides = {"layer_name_config": {
+            "join": {"is_input_quantized": True, "is_output_quantized": False},
+            "side": {"is_output_quantized": False},
+        }}
+        for order in (["small", "large"], ["large", "small"]):
+            with self.subTest(order=order):
+                source = model([
+                    helper.make_node("Relu", ["x"], ["small"], name="a"),
+                    helper.make_node("Relu", ["y"], ["large"], name="b"),
+                    helper.make_node("Concat", order, ["joined"], name="join", axis=1),
+                    helper.make_node("Relu", ["large"], ["branch"], name="side"),
+                ], [value("x", [1, 2]), value("y", [1, 2])],
+                   [value("joined", [1, 4]), value("branch", [1, 2])])
+                sim = self.sim(source, feed, base=base, overrides=overrides)
+                compute_encodings(sim, [feed])
+                joined, branch = sim.session.run(None, feed)
+                np.testing.assert_allclose(branch, [[38 * 100 / 127, 100]], rtol=1e-6)
+                artifacts = pipeline.export_onnx_json(sim, source, self.root, order[0])
+                enc = json.loads(artifacts["encodings"].read_text())["activation_encodings"]
+                self.assertAlmostEqual(enc["a"]["output"]["0"]["scale"], 1 / 127)
+                self.assertAlmostEqual(enc["b"]["output"]["0"]["scale"], 100 / 127)
+                self.assertEqual(enc["join"]["input"]["0"], enc["join"]["input"]["1"])
+                self.assertAlmostEqual(enc["join"]["input"]["0"]["scale"], 100 / 127)
+                restored = pipeline.load_onnx_ptq_artifacts(artifacts, feed)
+                for expected, actual in zip((joined, branch), restored.session.run(None, feed)):
+                    np.testing.assert_array_equal(actual, expected)
 
     def test_inherited_input_grids_survive_disabled_producers(self):
         source = model([

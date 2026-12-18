@@ -78,11 +78,15 @@ def sync_grids(sim, *, verify=False):
     labels = {k: ".".join(k) for k in native}
     for (name, index), alias in sim._rx_input_quantizers.items():
         if name in nodes and (name, index) not in getattr(sim, "_rx_disabled_input_ports", ()):
+            # Concat calibrates one input grid across branches. Linking it upstream
+            # would also tie independent producer outputs and their other consumers.
+            if nodes[name].op_type == "Concat":
+                continue
             q = grids[alias]
             labels[q] = f"{name}.input.{index}"
             inputs.append((q, nodes[name].input[index]))
 
-    # Local inputs (including Concat) can already share a quantizer.
+    # Local inputs can already share a quantizer.
     links = defaultdict(list)
     for target, tensor in inputs:
         fmt = signature(target)
