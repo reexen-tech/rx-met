@@ -12,6 +12,7 @@ from onnx import TensorProto, helper, numpy_helper
 from torch import nn
 
 from aimet_common.rx_config import QuantizationRules
+from aimet_common.rx_report import operator_snapshot
 from aimet_common.run_context import execution
 from aimet_onnx.quantsim import load_encodings_to_sim
 from aimet_onnx.rx_quant import compute_encodings
@@ -77,6 +78,40 @@ class PublicRuleBoundaryTest(unittest.TestCase):
             bitwidth_config_file=overrides,
             quant_scheme="tf",
         )
+
+    def test_independent_switches_match_forward_report_and_export(self):
+        source = model([
+            helper.make_node("Relu", ["x"], ["features"], name="a"),
+            helper.make_node("Relu", ["features"], ["y"], name="b"),
+        ], [value("x", [2, 4])], [value("y", [2, 4])])
+        feed = {"x": self.x}
+        raw = self.x.clip(min=0)
+        scale = raw.max() / 127
+        rounded = np.round(raw / scale) * scale
+        self.assertFalse(np.array_equal(raw, rounded))
+        for output_on, input_on in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(output_on=output_on, input_on=input_on):
+                overrides = {"layer_name_config": {
+                    "a": {"is_input_quantized": False, "is_output_quantized": output_on},
+                    "b": {"is_input_quantized": input_on, "is_output_quantized": False},
+                }}
+                sim = self.sim(source, feed, base={}, overrides=overrides)
+                sim.compute_encodings([feed])
+                artifacts = pipeline.export_onnx_json(sim, source, self.root, "switches")
+                enc = json.loads(artifacts["encodings"].read_text())["activation_encodings"]
+                restored = pipeline.load_onnx_ptq_artifacts(artifacts, feed)
+                for current in (sim, restored):
+                    snap = operator_snapshot(current)
+                    for name, side, enabled in (("a", "output", output_on), ("b", "input", input_on)):
+                        point = snap[name][side + "s"][0]
+                        self.assertEqual(point["is_quantized"], enabled)
+                        ports = enc.get(name, {}).get(side, {})
+                        self.assertEqual("0" in ports, enabled)
+                        if enabled:
+                            self.assertAlmostEqual(ports["0"]["scale"], scale)
+                            self.assertEqual(ports["0"]["zero_point"], 0)
+                    np.testing.assert_allclose(current.session.run(None, feed)[0],
+                                               rounded if output_on or input_on else raw, atol=1e-7)
 
     def test_concat_input_grid_preserves_producer_scales_and_fanout(self):
         feed = {"x": np.array([[0.3, 1]], np.float32), "y": np.array([[30, 100]], np.float32)}
