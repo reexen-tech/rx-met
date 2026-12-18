@@ -44,7 +44,7 @@ for path in (DEFAULT_BASE_CONFIG, DEFAULT_NODE_OVERRIDE_CONFIG):
     assert path.read_bytes() == (root / 'examples/config' / path.name).read_bytes(), path
 patterns = ('aimet_common/_libpymo*.so', 'aimet_common/libquant_info*.so',
             'aimet_common/libaimet_onnxrt_ops.so', 'gru_interface_binding*.so',
-            'lib/libgru_quant_shared.so', '_quant_lstm*.so')
+            'lib/libquant_gru_shared.so', '_quant_lstm*.so')
 for pattern in patterns:
     libraries = list((root / 'python').glob(pattern))
     assert libraries, pattern

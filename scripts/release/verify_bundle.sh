@@ -151,7 +151,7 @@ patterns = [
     (site_roots, "aimet_common/libaimet_onnxrt_ops.so"),
     (site_roots, "gru_interface_binding*.so"),
     (site_roots, "_quant_lstm*.so"),
-    (site_roots, "lib/libgru_quant_shared.so"),
+    (site_roots, "lib/libquant_gru_shared.so"),
 ]
 if cpu_variant:
     patterns.extend([

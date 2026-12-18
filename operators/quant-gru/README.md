@@ -49,7 +49,7 @@ cmake --build build --parallel 2
 python3 -m pip install ./pytorch --no-deps --no-build-isolation
 ```
 
-CMake 生成 `pytorch/lib/libgru_quant_shared.so` 和 `build/gru_example`，pip 构建
+CMake 生成 `pytorch/lib/libquant_gru_shared.so` 和 `build/gru_example`，pip 构建
 `gru_interface_binding` 扩展并安装 `quant_gru`。构建机器缺少可见 GPU 时，在 CMake
 配置中传入 `-DCMAKE_CUDA_ARCHITECTURES`，并在 pip 构建时设置
 `TORCH_CUDA_ARCH_LIST`，为两个构建步骤指定同一目标架构。

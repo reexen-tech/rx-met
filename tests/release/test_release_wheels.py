@@ -14,7 +14,7 @@ SPEC.loader.exec_module(artifacts)
 VERSION = '1.1.0+cpu'
 RESOURCES = {
     'rx-met': 'aimet_onnx/rx_ptq/config/node_override_config.json',
-    'quant-gru': 'lib/libgru_quant_shared.so',
+    'quant-gru': 'lib/libquant_gru_shared.so',
     'quant-lstm': 'quant_lstm_resources/lstm_quant_default_v1.json',
 }
 
