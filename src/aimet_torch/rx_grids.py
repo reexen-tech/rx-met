@@ -44,7 +44,7 @@ def _components(links):
         yield group
 
 
-def share_grids(model, *, verify=False, modules=None):
+def share_grids(model, *, verify=False, modules=None, loaded=()):
     if not getattr(model, "_rx_edges", None):
         return
     if modules is None:
@@ -72,7 +72,11 @@ def share_grids(model, *, verify=False, modules=None):
 
     updates = []
     for group in _components(links):
+        # A checkpoint value is authoritative for this load even when subsequent
+        # calibration is allowed. Check it against locked and other loaded ports.
         fixed = [q for q in group if verify or frozen(q)]
+        if loaded and not verify:
+            fixed.extend(q for q in group if q in loaded and not frozen(q))
         owner = (fixed or group)[0]
         for q in fixed[1:]:
             check_equal(ports[owner][0][0], owner, ports[q][0][0], q)
@@ -83,7 +87,7 @@ def share_grids(model, *, verify=False, modules=None):
         slots[index] = owner
 
 
-def sync_native(model, *, verify=False, modules=None):
+def sync_native(model, *, verify=False, modules=None, loaded=()):
     if not getattr(model, "_rx_edges", None):
         return set()
     if modules is None:
@@ -136,7 +140,10 @@ def sync_native(model, *, verify=False, modules=None):
             links.setdefault(b, []).append(a)
 
     def fixed(key):
-        return locked(native[key[0]]) if isinstance(key, tuple) else frozen(key)
+        if isinstance(key, tuple):
+            module = native[key[0]]
+            return module in loaded or locked(module)
+        return key in loaded or frozen(key)
 
     def values(key):
         if isinstance(key, tuple):
@@ -148,8 +155,7 @@ def sync_native(model, *, verify=False, modules=None):
 
     replacements, pending = {}, {}
     for group in _components(links):
-        # Native grids are authoritative after calibration unless a member
-        # was locked. Decide once before changing any sibling consumer.
+        # A locked or freshly loaded boundary takes precedence over calibration.
         owner = next((k for k in group if fixed(k)), next(k for k in group if isinstance(k, tuple)))
         target = values(owner)
         if target is None:

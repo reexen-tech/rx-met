@@ -55,6 +55,62 @@ class GridGroupTest(unittest.TestCase):
         q.allow_overwrite(False)
         return q.get_scale().detach().clone()
 
+    def test_partial_input_load_survives_sharing_with_unloaded_producer(self):
+        donor = self.sim(Consumers())
+        self.calibrate(donor)
+        key = "left.input_quantizers.0"
+        record = save_quantizer_encodings(donor.model, str(self.path))[key]
+        for calibrated in (False, True):
+            for overwrite in (False, True, None):
+                with self.subTest(calibrated=calibrated, overwrite=overwrite):
+                    target = self.sim(Consumers())
+                    if calibrated:
+                        tq.compute_encodings(target, [self.x / 10], enable_po2=False, align_bias_scale=False)
+                    m = target.model
+                    self.path.write_text(json.dumps({key: record}))
+                    stats = load_quantizer_encodings(m, str(self.path), allow_overwrite=overwrite)
+                    self.assertEqual(stats["loaded"], 1)
+                    grid = m.left.input_quantizers[0]
+                    self.assertTrue(grid.is_initialized())
+                    self.assertIs(grid, m.source.output_quantizers[0])
+                    self.assertIs(grid, m.right.input_quantizers[0])
+                    self.assertEqual(grid.get_scale().item(), record["scale"])
+                    self.assertEqual(all(grid._is_overwrite_allowed.values()), overwrite is not False)
+                    saved = save_quantizer_encodings(m, str(self.path))
+                    self.assertEqual(saved[key], record)
+
+    def test_partial_input_load_updates_unlocked_native_boundary(self):
+        for cell in (QuantGRU, QuantLSTM):
+            with self.subTest(cell=cell):
+                sim = self.sim(Consumers(cell))
+                self.calibrate(sim)
+                m = sim.model
+                key = "left.input_quantizers.0"
+                record = save_quantizer_encodings(m, str(self.path))[key]
+                for field in ("scale", "min", "max"):
+                    record[field] *= 2
+                self.path.write_text(json.dumps({key: record}))
+                load_quantizer_encodings(m, str(self.path), allow_overwrite=True)
+                saved = save_quantizer_encodings(m, str(self.path))
+                self.assertEqual(saved[key]["scale"], record["scale"])
+                self.assertEqual(saved["right.input_quantizers.0"]["scale"], record["scale"])
+                native = saved["activation_encodings"]["source"]["output"]["0"]
+                self.assertEqual(native["scale"], record["scale"])
+
+    def test_conflicting_unlocked_checkpoint_ports_do_not_mutate_model(self):
+        sim = self.sim(Consumers())
+        self.calibrate(sim)
+        m = sim.model
+        before = save_quantizer_encodings(m, str(self.path))
+        keys = ["left.input_quantizers.0", "right.input_quantizers.0"]
+        records = {k: dict(before[k]) for k in keys}
+        for field in ("scale", "min", "max"):
+            records[keys[1]][field] *= 2
+        self.path.write_text(json.dumps(records))
+        with self.assertRaisesRegex(ValueError, "channel 0"):
+            load_quantizer_encodings(m, str(self.path), allow_overwrite=True)
+        self.assertEqual(save_quantizer_encodings(m, str(self.path)), before)
+
     def test_partial_conflict_preserves_aliases_and_parameters(self):
         for cell in (None, QuantGRU, QuantLSTM):
             with self.subTest(cell=cell):

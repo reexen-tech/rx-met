@@ -171,7 +171,12 @@ class _StageLoad:
             return
         for name, original in self.native.items():
             candidate = self.modules[name]
-            if candidate in self.loaded and locked(original) and not self.allow_overwrite:
+            if candidate not in self.loaded:
+                # GRU deepcopy drops calibrated C++ state. Boundary synchronization
+                # reads that state and publishes replacements on the staged copy.
+                candidate.__dict__ = original.__dict__.copy()
+                continue
+            if locked(original) and not self.allow_overwrite:
                 def document(m):
                     return m.export_quant_params_to_aimet_format({}, module_name=name, for_onnx=False)
                 if document(original) != document(candidate):
@@ -191,8 +196,8 @@ class _StageLoad:
                     slots = getattr(self.modules[name], kind + "_quantizers", {})
                     if index in slots:
                         self.quantizer(name, kind, index)
-        share_grids(self.model, modules=self.modules)
-        affected = sync_native(self.model, modules=self.modules)
+        share_grids(self.model, modules=self.modules, loaded=self.loaded)
+        affected = sync_native(self.model, modules=self.modules, loaded=self.loaded)
         for _, _, slots, pending in self.slots:
             for i, q in pending.items():
                 if q not in self.loaded and q not in affected:
