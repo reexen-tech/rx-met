@@ -5,7 +5,7 @@ from aimet_common.defs import QuantizationDataType
 from aimet_common.libpymo import TensorQuantizerOpMode as OpMode
 from aimet_common.quantization_grid import IntegerGrid
 from aimet_common.quantsim_config.compute_ops import is_grid_preserving_op
-from aimet_common.rx_native_grids import locked, prepare_boundary_update
+from aimet_common.rx_native_grids import locked, prepare_boundary_update, same_native_scale
 from .po2 import _encoding_from_values
 
 
@@ -16,8 +16,13 @@ def _format(q):
     return q.bitwidth, q.signed, q.use_symmetric_encodings, q.use_strict_symmetric, axis
 
 
-def _values(encodings):
-    return [(e.delta, e.offset) for e in encodings]
+def _same_grid(left, right, *, native_boundary):
+    return len(left) == len(right) and all(
+        a.offset == b.offset and (
+            same_native_scale(a.delta, b.delta) if native_boundary else a.delta == b.delta
+        )
+        for a, b in zip(left, right)
+    )
 
 
 def _native_ports(sim):
@@ -154,9 +159,14 @@ def sync_grids(sim, *, verify=False):
         owner = next((q for q in group if frozen(q)), first)
         expected = values(owner)
         for q in group:
-            if q == owner or _values(values(q)) == _values(expected):
+            if q == owner:
                 continue
-            if verify or frozen(q):
+            # Synchronize writable grids exactly. Only compare a native readback
+            # at its storage precision when no further update is possible.
+            check_only = verify or frozen(q)
+            if _same_grid(values(q), expected, native_boundary=check_only and (q in native or owner in native)):
+                continue
+            if check_only:
                 raise ValueError(f"Inconsistent activation grids: {labels[owner]} and {labels[q]}")
             if q in native:
                 enc = expected[0]

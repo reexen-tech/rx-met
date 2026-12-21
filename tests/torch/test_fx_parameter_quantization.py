@@ -337,14 +337,16 @@ class FxParameterQuantizationTest(unittest.TestCase):
 
     def test_percentile_parameters_match_onnx_without_metadata_override(self):
         from aimet_onnx.rx_ptq import pipeline
+        from tests.support.torch_export import ve_config
 
-        sim = self.make_sim(quant_scheme='percentile')
         with tempfile.TemporaryDirectory() as directory:
+            config = ve_config(directory)
+            sim = self.make_sim(quant_scheme='percentile', config=config)
             onnx_path, _ = export_onnx_json(sim, directory, 'bn', tuple(self.x.shape))
             model = onnx.load(onnx_path)
             self.assertNotIn('rx_met.parameter_calibration', {entry.key for entry in model.metadata_props})
             feeds = {'input': self.x.numpy()}
-            other = pipeline.create_onnx_ptq_sim(model, feeds, config_file=str(CONFIG), quant_scheme='percentile')
+            other = pipeline.create_onnx_ptq_sim(model, feeds, config_file=str(config), quant_scheme='percentile')
             other.set_percentile_value(99.99)
             other.compute_encodings([feeds])
             for key in ('weight', 'bias'):
@@ -353,4 +355,4 @@ class FxParameterQuantizationTest(unittest.TestCase):
             pipeline.apply_power_of_2_workflow(other, align_bias_scale=False, verbose=False)
             artifacts = pipeline.export_onnx_json(other, model, Path(directory) / 'second', 'bn')
             pipeline.verify_onnx_ptq_artifacts(artifacts, feeds, other.session.run(None, feeds),
-                config_file=str(CONFIG), quant_scheme='percentile')
+                config_file=str(config), quant_scheme='percentile')

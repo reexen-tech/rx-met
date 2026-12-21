@@ -1115,6 +1115,29 @@ class QuantizationRules:
                 sources["params"][role]["is_quantized"] = origin
         return NodeRules(inputs, output, params, disabled, match, sources, group)
 
+    def validate_bias_alignment(self, nodes):
+        """Check resolved node switches before committing a configuration change."""
+        if not self.bias_alignment.get("enabled", WORKFLOW_DEFAULTS["bias_alignment"]["enabled"]):
+            return
+        errors = []
+        for name, kind, policy in nodes:
+            if kind not in ("Conv", "ConvTranspose", "Gemm", "MatMul"):
+                continue
+            if not policy.params.get("bias", {}).get("is_quantized"):
+                continue
+            invalid = []
+            if policy.inputs and policy.inputs[0].get("is_quantized") is False:
+                invalid.append("输入量化已关闭 " + policy.sources["input"][0]["is_quantized"])
+            if policy.params.get("weight", {}).get("is_quantized") is False:
+                invalid.append("权重量化已关闭 " + policy.sources["params"]["weight"]["is_quantized"])
+            if invalid:
+                errors.append(f"{name or '<root>'} ({kind}): {', '.join(invalid)}")
+        if errors:
+            raise ValueError("以下节点的整数 bias 无法对齐到 Sx * Sw\n  - " + "\n  - ".join(errors)
+                             + "\n请开启 is_input_quantized 和 params.weight.is_quantized，"
+                             "或关闭 params.bias.is_quantized。独立校准 bias 时将 "
+                             "defaults.bias_alignment.enabled 设为 false。")
+
     def finish(self):
         self.recurrent.finish()
         for key in self.names:

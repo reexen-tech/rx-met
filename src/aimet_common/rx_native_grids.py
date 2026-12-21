@@ -1,6 +1,13 @@
 """Update native recurrent boundaries through the operator encoding interface."""
 
 import math
+from ctypes import c_float
+
+
+def same_native_scale(left, right):
+    """Compare at the FP32 precision of native GRU/LSTM boundaries only."""
+    a, b = c_float(left).value, c_float(right).value
+    return a == b and a > 0 and math.isfinite(a)
 
 
 def locked(module):
@@ -42,7 +49,8 @@ def prepare_boundary_update(module, name, updates):
     if disabled is not None:
         candidate._rx_disabled_points = disabled
     # A boundary override is part of this calibration, not a fresh import.
-    for key in ("quant_ranges", "hist_collectors", "_calibration_session"):
+    for key in ("quant_ranges", "quant_ranges_reverse", "hist_collectors",
+                "hist_collectors_reverse", "_calibration_session"):
         if key in module.__dict__:
             candidate.__dict__[key] = module.__dict__[key]
     return candidate.__dict__

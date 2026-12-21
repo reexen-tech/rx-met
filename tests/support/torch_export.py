@@ -17,6 +17,15 @@ exporter = importlib.import_module("aimet_torch.rx_export.export_onnx_json")
 CONFIG = REPO_ROOT / "examples/config/base_config.json"
 
 
+def ve_config(directory):
+    """Use explicit VE coverage for tests that require arithmetic operator grids."""
+    recipe = json.loads(CONFIG.read_text())
+    recipe["op_group"]["VE"]["is_quantized"] = True
+    path = Path(directory) / "ve.json"
+    path.write_text(json.dumps(recipe))
+    return path
+
+
 class Model(nn.Module):
     def __init__(self):
         super().__init__()
@@ -33,8 +42,10 @@ class TorchExportFixture:
         testcase.addCleanup(self.tmp.cleanup)
         self.x = torch.randn(2, 4)
 
-    def sim(self, model=None, calibrate=True, *, x=None, config_file=CONFIG):
+    def sim(self, model=None, calibrate=True, *, x=None, config_file=None):
         x = self.x if x is None else x
+        if config_file is None:
+            config_file = ve_config(self.tmp.name)
         sim = QuantizationSimModel(prepare_model((model or Model()).eval()), x,
                                   quant_scheme='tf', config_file=str(config_file))
         if calibrate:

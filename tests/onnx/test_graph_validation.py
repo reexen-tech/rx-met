@@ -190,6 +190,20 @@ class CompilerGraphValidationTest(unittest.TestCase):
             entry["internal_ops_reverse"][output]["output"][0] = encoding(2 ** -18)
             validate_compiler_encoding_graph(model, document)
 
+    def test_mixed_direction_grid_allows_explicit_float_consumer_only(self):
+        from aimet_common.compiler_encoding_coverage import attach_compiler_encoding_coverage
+        model, document = recurrent_graph("LSTM", consumer="Relu")
+        entry = document["activation_encodings"]["rnn"]
+        entry["internal_ops_reverse"]["output"]["output"][0] = encoding(2 ** -18)
+        document["activation_encodings"].pop("after", None)
+        with self.assertRaisesRegex(ValueError, "direction.*grid"):
+            validate_compiler_encoding_graph(model, document)
+        attach_compiler_encoding_coverage(model, document, float_consumers={("after", 0)})
+        validate_compiler_encoding_graph(model, document)
+        document["activation_encodings"]["after"] = {"input": {"0": encoding()}}
+        with self.assertRaisesRegex(ValueError, "floating-point input"):
+            validate_compiler_encoding_graph(model, document)
+
     def test_mixed_direction_grid_cannot_propagate_to_identity(self):
         for kind in ("GRU", "LSTM"):
             outputs = range(2 if kind == "GRU" else 3)

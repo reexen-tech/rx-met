@@ -41,12 +41,19 @@ def read_simulation_metadata(model):
     return metadata
 
 
-def attach_compiler_encoding_coverage(model, expected, *, inherited_ports=()):
+def float_recurrent_consumers(model):
+    coverage = _read_metadata(model, _COVERAGE_PROPERTY) or {}
+    return {tuple(port) for port in coverage.get("float_recurrent_consumers", ())}
+
+
+def attach_compiler_encoding_coverage(model, expected, *, inherited_ports=(), float_consumers=()):
     """Record the expected locations, keeping the calibrated values in JSON."""
     entry = next((entry for entry in model.metadata_props if entry.key == _COVERAGE_PROPERTY), None)
     if entry is None:
         entry = model.metadata_props.add(key=_COVERAGE_PROPERTY)
     coverage = {"version": 1, "records": sorted(_records(expected))}
+    if float_consumers:
+        coverage["float_recurrent_consumers"] = sorted(float_consumers)
     if inherited_ports:
         coverage["inherited"] = [("activation_encodings", *port) for port in sorted(inherited_ports)]
     entry.value = json.dumps(coverage, separators=(",", ":"))

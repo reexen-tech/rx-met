@@ -76,6 +76,7 @@ class TensorQuantizerParams:
     tensor_shape: Tuple[int, ...]
     channel_axis: Optional[int] = None
     block_axis: Optional[int] = None
+    output_groups: int = 1
 
 
 # pylint: disable=too-many-public-methods
@@ -152,6 +153,15 @@ class QcQuantizeOp:
         """
         self._restore_eval_qdq()
         self.quant_info.usePerChannelMode = enable
+
+        params = self.tensor_quantizer_params
+        if params is not None and params.output_groups > 1:
+            # ConvTranspose stores [Cin, Cout/group, ...]. A block of Cin/group
+            # rows and one column represents one logical output channel.
+            if enable:
+                self._enable_blockwise_quantization(params.tensor_shape[0] // params.output_groups)
+                return
+            self.quant_info.blockSize = 0
 
         if enable:
             assert self.tensor_quantizer_params is not None

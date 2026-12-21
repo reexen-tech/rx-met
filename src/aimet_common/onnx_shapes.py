@@ -93,14 +93,74 @@ def _copy_annotations(target, inferred):
                     _copy_annotations(child, inferred_child)
 
 
+def _infer_shapes(model):
+    return onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True, data_prop=True)
+
+
+def _shape_conflict(error):
+    return "differ in rank" in str(error) or "differ in dimension" in str(error)
+
+
+def _repair_conflicts(model):
+    # Stale metadata on one output can make downstream nodes look invalid too.
+    # Infer independently, then replace only proven conflicts on a graph copy.
+    probe = copy.deepcopy(model)
+    fixed = {v.name for v in (*model.graph.input, *model.graph.output, *model.graph.initializer)}
+    original = {}
+    for value in probe.graph.value_info:
+        tensor = value.type.tensor_type
+        if value.name not in fixed and tensor.HasField("shape"):
+            original[value.name] = copy.deepcopy(tensor.shape)
+            tensor.ClearField("shape")
+
+    inferred = _infer_shapes(probe)
+    shapes = {v.name: v.type.tensor_type.shape for v in inferred.graph.value_info
+              if v.type.tensor_type.HasField("shape")}
+    changes = {}
+    for value in probe.graph.value_info:
+        old = original.get(value.name)
+        if old is None:
+            continue
+        new = shapes.get(value.name)
+        if new is not None and all(d.HasField("dim_value") for d in new.dim):
+            if len(old.dim) != len(new.dim) or any(
+                    a.HasField("dim_value") and a.dim_value != b.dim_value
+                    for a, b in zip(old.dim, new.dim)):
+                changes[value.name] = ([d.dim_value if d.HasField("dim_value") else d.dim_param for d in old.dim],
+                                       [d.dim_value for d in new.dim])
+                value.type.tensor_type.shape.CopyFrom(new)
+                continue
+        value.type.tensor_type.shape.CopyFrom(old)
+
+    # Recheck with all unaffected annotations and the original endpoint constraints.
+    return _infer_shapes(probe), changes
+
+
+def repair_intermediate_shapes(model):
+    """Validate conflicting intermediate annotations before creating quantizers."""
+    if not model.graph.value_info:
+        return model, {}
+    try:
+        _infer_shapes(model)
+    except onnx.shape_inference.InferenceError as exc:
+        if _shape_conflict(exc):
+            repaired, changes = _repair_conflicts(model)
+            onnx.checker.check_model(repaired, full_check=True)
+            return repaired, changes
+    return model, {}
+
+
 def complete_onnx_shapes(model):
     """Use existing inference engines; copy back only tensor type annotations."""
     result = copy.deepcopy(model)
     missing = []
     try:
-        inferred = onnx.shape_inference.infer_shapes(
-            model, check_type=True, strict_mode=True, data_prop=True
-        )
+        try:
+            inferred = _infer_shapes(model)
+        except onnx.shape_inference.InferenceError as exc:
+            if not _shape_conflict(exc):
+                raise
+            inferred, _ = _repair_conflicts(model)
         missing, _ = _inspect_shapes(inferred)
         if missing:
             from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference

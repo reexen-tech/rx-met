@@ -20,7 +20,7 @@ from aimet_common.quantization_grid import IntegerGrid, integer_bounds
 from aimet_common.rx_config import quantization_config_hint
 from aimet_common.quantsim_config.compute_ops import is_grid_preserving_op
 from aimet_onnx.quantization_roles import QuantizationInputRoles
-from aimet_onnx.math_scalar_constants import scalar_constant_values
+from aimet_onnx.static_tensors import static_tensors
 from .validation import validate_quantizer_state
 from .linear import linear_groups, validate_legacy_linear_boundaries
 from .gemm import validate_gemm_coefficients
@@ -104,6 +104,7 @@ class CompilerEncodingConverter:
         self.unmapped: List[str] = []
         self.propagated: List[str] = []
         self.propagated_ports: set[tuple[str, str, str]] = set()
+        self.float_consumers = set()
         self.mixed_native_outputs: set[str] = set()
         self.reload_bindings: dict = {}
 
@@ -164,6 +165,8 @@ class CompilerEncodingConverter:
         signed = getattr(quantizer, 'signed', True)
         strict = bool(getattr(quantizer, "use_strict_symmetric", False))
         enc_type = quantizer._encoding_type().name
+        if enc_type == "PER_BLOCK" and quantizer.tensor_quantizer_params.output_groups > 1:
+            enc_type = "PER_CHANNEL"
         entries = []
         for entry in raw:
             entry = dict(entry)
@@ -212,6 +215,10 @@ class CompilerEncodingConverter:
                             pending.append(name)
                     continue
                 if consumer.name in getattr(self.sim, "_rx_native_recurrent", {}) and input_index == 0:
+                    continue
+                port = (consumer.name, input_index)
+                if port in getattr(self.sim, "_rx_disabled_input_ports", ()):
+                    self.float_consumers.add(port)
                     continue
                 alias = ports.get((consumer.name, input_index))
                 if alias is None or not self.sim.qc_quantize_op_dict[alias].enabled:
@@ -290,16 +297,16 @@ class CompilerEncodingConverter:
                 raise RuntimeError(f'{name}: multiple Linear output quantizers: {sorted(enabled)}; '
                                    'recalibrate with one terminal output boundary')
         validate_quantizer_state(self.sim)
-        literal_values = scalar_constant_values(self.original_model)
+        literal_values = static_tensors(self.original_model)
         for name in set(self.input_roles.math_scalar_ports.values()):
             quantizer = self.sim.qc_quantize_op_dict.get(name)
             if quantizer is None or not quantizer.enabled:
                 continue
-            value = np.asarray(literal_values[name], dtype=np.float32)
+            value = onnx.numpy_helper.to_array(literal_values[name]).astype(np.float32)
             decoded = np.asarray(quantizer.quantize_dequantize(value))
             if decoded.size != 1 or decoded.reshape(()).item() != value.item():
                 raise RuntimeError(
-                    f'{name}: compiler export cannot preserve a shared mathematical GELU literal '
+                    f'{name}: compiler export cannot preserve a shared mathematical literal '
                     'whose data-consumer quantizer changes its value; the mathematical port '
                     'requires the original constant while the data port requires a different grid')
         tensor_encodings: Dict[str, Dict[str, Any]] = {}
@@ -406,5 +413,5 @@ class CompilerEncodingConverter:
             ),
         }
         payload = finalize_compiler_encodings(payload)
-        validate_compiler_encoding_graph(self.original_model, payload)
+        validate_compiler_encoding_graph(self.original_model, payload, float_consumers=self.float_consumers)
         return payload, report

@@ -4,7 +4,7 @@ from collections import defaultdict
 import copy
 import hashlib
 
-from .math_scalar_constants import identify_math_scalar_constants
+from .math_scalar_constants import identify_math_scalar_constants, scalar_attribute_ports
 
 
 _TRANSPARENT_OPS = frozenset({"Identity", "Cast", "Reshape", "Transpose", "Squeeze", "Unsqueeze", "Flatten"})
@@ -23,7 +23,8 @@ class QuantizationInputRoles:
         self._bounds = {(node.name, index): name for node in model.graph.node
                         if node.op_type == "Clip" and not node.domain
                         for index, name in enumerate(node.input) if index in (1, 2) and name}
-        self.math_scalar_ports = identify_math_scalar_constants(model)
+        self.attribute_ports = scalar_attribute_ports(model)
+        self.math_scalar_ports = identify_math_scalar_constants(model, attributes=self.attribute_ports)
         self._raw_ports = {**self._bounds, **self.math_scalar_ports}
         self.control_ports = set(self._raw_ports)
         self.control_only = set()

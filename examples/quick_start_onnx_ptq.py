@@ -42,7 +42,6 @@ if str(_SRC) not in sys.path:
 
 from aimet_onnx.rx_quant import (
     QuantizationSimModel,
-    apply_node_override_config,
     compute_encodings,
     export_onnx_json,
 )
@@ -289,15 +288,13 @@ def _run_onnx_ptq(run, args) -> None:
         )
         print_accuracy_report("FP32 验证", fp32_evaluation)
 
-    # 首份样本提供建图输入，JSON1 定义基础量化策略。
+    # 合并 JSON1 和 JSON2 后，统一检查各节点的 bias 对齐条件。
     sim = QuantizationSimModel(
         original_model, feeds[0], base_config_file=args.base_config,
+        node_override_config_file=args.node_overrides,
         providers=providers, work_dir=run.work / "aimet",
     )
     require_active_cuda_session(sim.session, args.device)
-
-    # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时可省略此步骤。
-    apply_node_override_config(sim, node_override_config_file=args.node_overrides, verbose=False)
 
     # 可选回调用独立样本比较各阶段。只关心最终模型时可省略 on_stage_end。
     evaluations = {"fp32": fp32_evaluation}

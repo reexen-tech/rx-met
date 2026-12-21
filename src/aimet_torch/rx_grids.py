@@ -5,7 +5,7 @@ import torch
 from .v2.quantization.affine import QuantizeDequantize
 from .native_recurrent import named_native_recurrent
 from aimet_common.quantization_grid import IntegerGrid
-from aimet_common.rx_native_grids import locked, prepare_boundary_update
+from aimet_common.rx_native_grids import locked, prepare_boundary_update, same_native_scale
 
 
 def _format(q):
@@ -165,9 +165,13 @@ def sync_native(model, *, verify=False, modules=None, loaded=()):
                                         qmin=owner.qmin, qmax=owner.qmax))
         for key in group:
             current = values(key)
-            if current == target:
+            check_only = verify or fixed(key)
+            if current == target or (
+                check_only and current is not None and (isinstance(owner, tuple) or isinstance(key, tuple))
+                and current[1] == target[1] and same_native_scale(current[0], target[0])
+            ):
                 continue
-            if verify or fixed(key):
+            if check_only:
                 raise ValueError(f"Inconsistent activation grids: {labels[owner]} and {labels[key]}, "
                                  f"channel 0 (scale, zero_point) {target} != {current}")
             if isinstance(key, tuple):

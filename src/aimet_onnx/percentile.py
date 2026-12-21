@@ -11,6 +11,7 @@ import torch
 from aimet_common import libpymo
 from aimet_common.defs import QuantizationDataType, QuantScheme
 from aimet_common.percentile import PercentileCalibrator
+from aimet_onnx.static_tensors import static_tensors
 from aimet_onnx.utils import OrtInferenceSession, add_hook_to_get_activation
 
 
@@ -78,7 +79,8 @@ def compute_encodings(quantizer):
 
 
 class _CalibrationSession:
-    def __init__(self, original, collector, quantizers, inputs):
+    def __init__(self, original, collector, quantizers, inputs, model):
+        self._model = model
         self._original = original
         self._collector = collector
         self._quantizers = quantizers
@@ -99,7 +101,13 @@ class _CalibrationSession:
         values = dict(zip(runtime_names, outputs))
         values.update({name: input_feed[name] for name in fetched if name in self._inputs})
         for name, quantizer in self._quantizers.items():
-            quantizer.update_encoding_stats(input_feed[name] if name in self._inputs else values[name])
+            value = input_feed[name] if name in self._inputs else values[name]
+            try:
+                quantizer.update_encoding_stats(value)
+            except RuntimeError as exc:
+                from .numerical_diagnostics import describe
+                detail = describe(self._model, name, value, values={**input_feed, **values})
+                raise RuntimeError(f"{exc} | {detail}") from exc
         return [values[name] for name in requested]
 
     def run_with_iobinding(self, *args, **kwargs):
@@ -125,7 +133,7 @@ def calibration_context(sim, quantizers):
         if name == "CUDAExecutionProvider":
             device = f"cuda:{options.get('device_id', 0)}"
             break
-    initializers = {value.name: value for value in sim.model.model.graph.initializer}
+    parameters = static_tensors(getattr(sim, "_rx_normalized_model", sim.model.model))
     activations = {}
     try:
         for name, quantizer in selected.items():
@@ -133,9 +141,9 @@ def calibration_context(sim, quantizers):
             # CPU and CUDA scalar division can differ by one float32 ULP.
             quantizer._rx_calibration_device = device
             if name in sim.param_names:
-                if name not in initializers:
+                if name not in parameters:
                     raise RuntimeError(f"Percentile parameter has no constant initializer: {name}")
-                quantizer.update_encoding_stats(numpy_helper.to_array(initializers[name]))
+                quantizer.update_encoding_stats(numpy_helper.to_array(parameters[name]))
                 quantizer.compute_encodings()
                 if getattr(quantizer, "_rx_calibration_passthrough", False):
                     quantizer.op_mode = libpymo.TensorQuantizerOpMode.passThrough
@@ -149,7 +157,8 @@ def calibration_context(sim, quantizers):
             for name in activations.keys() - inputs - outputs:
                 add_hook_to_get_activation(model, name)
             collector = OrtInferenceSession(model, sim.providers, sim._ort_session_options)
-            sim.session = _CalibrationSession(original, collector, activations, inputs)
+            sim.session = _CalibrationSession(original, collector, activations, inputs,
+                                              getattr(sim, "_rx_normalized_model", sim.model.model))
         yield
     except BaseException:
         for name, mode in modes.items():

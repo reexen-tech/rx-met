@@ -310,6 +310,7 @@ def apply_rules(model, rules, *, verbose=False):
     native = {name: (mod, kind) for name, mod, kind in named_native_recurrent(model)}
     builtins = registered_operator_types(builtins_only=True)
     changes, native_updates, policies, report = [], [], [], {}
+    bias_policies = []
     stats = dict(
         conv_count=0,
         linear_count=0,
@@ -454,6 +455,7 @@ def apply_rules(model, rules, *, verbose=False):
                                   dtype=("INT" if grid.signed else "UINT") + str(grid.bitwidth))
             entry["params"][role] = actual
         changes.append((mod, originals, node, new_in, new_out, new_params))
+        bias_policies.append((name, typ, node))
         policies.append((mod, fp_in, fp_out))
         report[name] = entry
         if node.disabled:
@@ -472,6 +474,7 @@ def apply_rules(model, rules, *, verbose=False):
         if stat:
             stats[stat + "_count"] += 1
     rules.finish()
+    rules.validate_bias_alignment(bias_policies)
     for mod, originals, node, ins, outs, params in changes:
         mod._rx_rule_origins = originals
         mod._rx_applied_node_rules = node

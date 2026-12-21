@@ -24,7 +24,7 @@ from aimet_common.run_context import (
     get_run, logged_export, logged_operation, logged_workflow, metadata_output, note_output,
     reuse_config_snapshots,
 )
-from aimet_common.onnx_shapes import save_onnx_with_shapes, validate_onnx_shapes
+from aimet_common.onnx_shapes import repair_intermediate_shapes, save_onnx_with_shapes, validate_onnx_shapes
 from aimet_common.rx_config import QuantizationRules, effective_config, resolve_config_alias, resolve_json1_path
 from .calibration import inspect_model_input_dtypes, inspect_model_inputs, iter_calibration_feeds
 from .compiler_encodings import CompilerEncodingConverter
@@ -60,13 +60,13 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _check_linear_float_equivalence(reference, actual, *, atol=1e-6, rtol=1e-5):
+def _check_linear_float_equivalence(reference, actual, *, atol=1e-6, rtol=1e-5, operation="Linear normalization"):
     report = compare_output_batches(reference, actual)
     for batch_index, (expected, values) in enumerate(zip(reference, actual)):
         for output_index, (left, right) in enumerate(zip(expected, values)):
             if not np.allclose(right, left, atol=atol, rtol=rtol):
                 raise RuntimeError(
-                    f"Linear normalization changed FP32 output {output_index} in batch {batch_index}: "
+                    f"{operation} changed FP32 output {output_index} in batch {batch_index}: "
                     f"{report[output_index]} (atol={atol}, rtol={rtol})"
                 )
     for output_index, item in enumerate(report):
@@ -215,6 +215,7 @@ def create_onnx_ptq_sim(
     *,
     base_config_file: str | Path | None = None,
     node_override_config_file: str | Path | dict | None = None,
+    align_bias_scale: bool | None = None,
     param_type: str = "int8",
     activation_type: str = "int8",
     quant_scheme: str | None = None,
@@ -234,6 +235,8 @@ def create_onnx_ptq_sim(
         node_override_config_file,
         operator_types=(node.op_type for node in original_model.graph.node),
     )
+    if align_bias_scale is not None:
+        rules.bias_alignment = effective_config(rules, align_bias_scale=align_bias_scale)["bias_alignment"]
     get_run().snapshot_config(node_override_config_file, "config_file")
     return _create_onnx_ptq_sim_from_rules(
         original_model, dummy_input, rules=rules, param_type=param_type,
@@ -264,13 +267,31 @@ def _create_graph_sim(original_model, dummy_input, *, config_file, param_type, a
     from .input_quantization import InputQuantizationSim
 
     linear_groups(original_model)  # Validate persisted aliases before changing any Gemm attributes.
-    normalized_model, gemm_coefficients = normalize_gemm_coefficients(original_model)
+    prepared, shape_changes = repair_intermediate_shapes(original_model)
+    if shape_changes:
+        reference = _float_session(original_model, providers).run(None, dummy_input)
+        actual = _float_session(prepared, providers).run(None, dummy_input)
+        _check_linear_float_equivalence([reference], [actual], operation="ONNX shape repair")
+        details = ", ".join(f"{name} {before} -> {after}"
+                            for name, (before, after) in list(shape_changes.items())[:10])
+        get_run().message(f"已修复 {len(shape_changes)} 个 ONNX 中间张量的形状，浮点输出验证通过。{details}")
+    normalized_model, gemm_coefficients = normalize_gemm_coefficients(prepared)
     normalized_model = normalize_linear_graph(normalized_model)
+    # Persist the same unique keys in the simulator, clean graph, and compiler JSON.
+    names = {n.name for n in normalized_model.graph.node if n.name}
+    for index, node in enumerate(normalized_model.graph.node):
+        if not node.name:
+            name = f"{node.op_type}_{index}"
+            while name in names:
+                name += "_"
+            node.name = name
+            names.add(name)
     groups = linear_groups(normalized_model)
     validate_linear_quantizer_config(normalized_model, config_file)
     normalization_report = []
     if groups or gemm_coefficients:
-        reference = _float_session(original_model, providers).run(None, dummy_input)
+        if not shape_changes:
+            reference = _float_session(original_model, providers).run(None, dummy_input)
         actual = _float_session(normalized_model, providers).run(None, dummy_input)
         normalization_report = _check_linear_float_equivalence([reference], [actual])
     sim_type = InputQuantizationSim
@@ -357,7 +378,8 @@ def export_onnx_json(
     clean = copy.deepcopy(original_model)
     onnx.external_data_helper.convert_model_from_external_data(clean)
     attach_simulation_metadata(clean, sim, converter.reload_bindings, rules)
-    attach_compiler_encoding_coverage(clean, payload, inherited_ports=converter.propagated_ports)
+    attach_compiler_encoding_coverage(clean, payload, inherited_ports=converter.propagated_ports,
+                                      float_consumers=converter.float_consumers)
     if clean.ByteSize() >= onnx.checker.MAXIMUM_PROTOBUF:
         onnx.save_model(clean, onnx_output_path, save_as_external_data=True,
                         all_tensors_to_one_file=True, location=f"{filename_prefix}.data")
@@ -628,6 +650,7 @@ def run_onnx_ptq(
         feeds[0],
         base_config_file=base_config_file,
         node_override_config_file=node_override_config_file,
+        align_bias_scale=align_bias_scale,
         param_type=param_type,
         activation_type=activation_type,
         quant_scheme=quant_scheme,

@@ -483,6 +483,7 @@ def _apply_rules(sim, rules, backup, saved_bindings):
                         settings.sources["output"][0][dest] = f"{rules.node_path}.layer_name_config[{key!r}].{k}"
         plans.append((n, op, roles, parameters, settings))
     rules.finish()
+    rules.validate_bias_alignment((n.name, n.op_type, policy) for n, _, _, _, policy in plans)
     signature = {
         node.name: (settings.inputs, settings.output, settings.params, settings.disabled)
         for node, _, _, _, settings in plans
@@ -651,7 +652,8 @@ def _apply_rules(sim, rules, backup, saved_bindings):
     constants.difference_update(sim.param_names)
     external_sources = graph_inputs | constants
     external = {}
-    local_inputs = set()
+    # Keep compiler attributes raw when another consumer quantizes the same literal.
+    local_inputs = {origin(tensor) for tensor in sim._input_roles.attribute_ports.values()}
     for n, op, roles, _, settings in plans:
         if n.name in passive_views:
             continue

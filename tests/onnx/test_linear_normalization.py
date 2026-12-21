@@ -33,6 +33,16 @@ def model_for(shape=(2, 3), reverse_bias=False):
 
 
 class LinearNormalizationTest(unittest.TestCase):
+    def test_identity_weight_has_its_own_linear_binding(self):
+        model = model_for()
+        model.graph.node[0].input[1] = 'alias'
+        model.graph.node.insert(0, helper.make_node('Identity', ['w'], ['alias'], name='copy'))
+        normalized = linear.normalize_linear_graph(model)
+        self.assertEqual(linear.linear_groups(normalized)['fc']['weight'], 'alias')
+        self.assertEqual(normalized.graph.node[0].op_type, 'Gemm')
+        model.graph.input.append(helper.make_tensor_value_info('w', TensorProto.FLOAT, [3, 4]))
+        self.assertFalse(linear.linear_groups(linear.normalize_linear_graph(model)))
+
     def test_two_dimensional_linear_preserves_values_names_and_original_model(self):
         for reverse_bias in (False, True):
             with self.subTest(reverse_bias=reverse_bias):

@@ -179,7 +179,7 @@ def _compare(expected, actual, path: str, errors: list[str]) -> None:
 
 def validate_exported_artifacts(onnx_path: str, encodings_path: str, expected: dict,
                                 *, scalar_inputs=(), reference_graph=None,
-                                disabled_recurrent=None) -> None:
+                                disabled_recurrent=None, float_inputs=None) -> set:
     """Fail unless the final ONNX is valid and all required encodings survived.
 
     ``expected`` must come from collect_expected_encodings, never from an
@@ -237,10 +237,12 @@ def validate_exported_artifacts(onnx_path: str, encodings_path: str, expected: d
                 if ((isinstance(activations, dict) and name in activations)
                         or (isinstance(params, dict) and any(key.startswith(name + '.') for key in params))):
                     errors.append(f'{name}: disabled recurrent layer has quantization encodings')
-            validate_compiler_encoding_graph(
+            float_consumers = validate_compiler_encoding_graph(
                 graph, actual, reference_graph=reference_graph, scalar_inputs=scalar_inputs,
+                float_consumers=float_inputs,
             )
             validate_live_encoding_coverage(expected, actual)
     except (OSError, ValueError) as exc:
         errors.append(f'encodings {encodings_path}: {exc}')
     _fail(errors)
+    return float_consumers

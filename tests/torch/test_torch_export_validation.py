@@ -13,7 +13,7 @@ from aimet_torch.model_preparer import prepare_model
 from aimet_torch.v2.quantsim import QuantizationSimModel
 from aimet_torch.v2.nn import compute_encodings
 
-from tests.support.torch_export import CONFIG, TorchExportFixture, exporter
+from tests.support.torch_export import TorchExportFixture, exporter, ve_config
 
 
 class TorchExportValidationTest(unittest.TestCase):
@@ -86,7 +86,7 @@ class TorchExportValidationTest(unittest.TestCase):
         right = torch.randn(2, 4)
         sim = QuantizationSimModel(
             prepare_model(TwoInputAdd().eval()), (left, right),
-            quant_scheme='tf', config_file=str(CONFIG),
+            quant_scheme='tf', config_file=str(ve_config(self.tmp.name)),
         )
         with torch.no_grad(), compute_encodings(sim.model):
             sim.model(left, right)

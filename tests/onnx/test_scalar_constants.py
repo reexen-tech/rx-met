@@ -327,6 +327,112 @@ class MathScalarConstantTest(unittest.TestCase):
                     quant_scheme='tf', work_dir=fixture.path / 'ordinary')
                 self.assertTrue(sim.qc_quantize_op_dict['half'].enabled)
 
+    def test_where_static_branches_keep_raw_values_and_consumer_grids(self):
+        fixture = OnnxFixture(self)
+
+        def info(name, dtype=TensorProto.FLOAT):
+            return helper.make_tensor_value_info(name, dtype, [2])
+
+        graph = helper.make_graph([
+            helper.make_node('Constant', [], ['masked'], name='mask_value', value_float=-math.inf),
+            helper.make_node('Where', ['cond', 'masked', 'x'], ['scores'], name='mask'),
+            helper.make_node('Where', ['cond', 'x', 'c'], ['selected'], name='select'),
+            helper.make_node('Mul', ['x', 'c'], ['scaled'], name='mul'),
+        ], 'branches', [info('cond', TensorProto.BOOL), info('x')],
+            [info('scores'), info('selected'), info('scaled')],
+            [numpy_helper.from_array(np.array([.3], np.float32), 'c')])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 18)], ir_version=8)
+        feed = {'cond': np.array([True, False]), 'x': np.array([1., 2.], np.float32)}
+        overrides = {'layer_name_config': {
+            'mask': {'is_input_quantized': True, 'is_output_quantized': False},
+            'select': {'is_input_quantized': True, 'is_output_quantized': False},
+            'mul': {'is_input_quantized': True, 'input_bitwidth': [8, 4]},
+        }}
+        sim = pipeline.create_onnx_ptq_sim(model, feed, base_config_file=fixture.config,
+                                            node_override_config_file=overrides, quant_scheme='percentile')
+
+        def check(current):
+            ops = current.connected_graph.get_all_ops()
+            self.assertIsNone(input_quantizer(current, ops['mask'], 1))
+            self.assertIsNone(input_quantizer(current, ops['select'], 2))
+            self.assertTrue(input_quantizer(current, ops['mask'], 2).enabled)
+            self.assertEqual(input_quantizer(current, ops['mul'], 1).bitwidth, 4)
+            scores, selected, _ = current.session.run(None, feed)
+            self.assertTrue(np.isneginf(scores[0]))
+            self.assertEqual(selected[1], np.float32(.3))
+
+        compute_encodings(sim, [feed], on_stage_end=lambda stage, current: check(current))
+        artifacts = pipeline.export_onnx_json(sim, model, fixture.path, 'where')
+        doc = json.loads(artifacts['encodings'].read_text())
+        self.assertEqual(set(doc['activation_encodings']['mask']['input']), {'2'})
+        self.assertEqual(set(doc['activation_encodings']['select']['input']), {'1'})
+        self.assertIn('1', doc['activation_encodings']['mul']['input'])
+        self.assertNotIn('c', doc['param_encodings'])
+        self.assertNotIn('masked', doc['param_encodings'])
+        check(pipeline.load_onnx_ptq_artifacts(artifacts, feed))
+
+    def test_where_runtime_and_nonscalar_branches_are_not_literals(self):
+        graph = helper.make_graph([
+            helper.make_node('Where', ['cond', 'runtime', 'vector'], ['y'], name='select'),
+        ], 'where', [helper.make_tensor_value_info('runtime', TensorProto.FLOAT, [])], [],
+            [numpy_helper.from_array(np.array(.5, np.float32), 'runtime'),
+             numpy_helper.from_array(np.array([.25, .5], np.float32), 'vector')])
+        self.assertEqual(identify_math_scalar_constants(helper.make_model(graph)), {})
+
+    def test_pow_exponent_is_exact_through_calibration_po2_export_and_reload(self):
+        fixture = OnnxFixture(self)
+        feed = {'x': np.array([1., 2.], np.float32)}
+
+        def info(name):
+            return helper.make_tensor_value_info(name, TensorProto.FLOAT, [2])
+
+        for source in ('initializer', 'constant', 'singleton'):
+            with self.subTest(source=source):
+                value = np.array([.3] if source == 'singleton' else .3, np.float32)
+                tensor = numpy_helper.from_array(value, 'power')
+                nodes = [helper.make_node('Pow', ['x', 'power'], ['y'], name='power_op'),
+                         helper.make_node('Mul', ['x', 'power'], ['z'], name='product')]
+                if source == 'constant':
+                    nodes.insert(0, helper.make_node('Constant', [], ['power'], name='literal', value=tensor))
+                graph = helper.make_graph(nodes, 'pow', [info('x')], [info('y'), info('z')],
+                                          [] if source == 'constant' else [tensor])
+                model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 18)], ir_version=8)
+                config = {'layer_name_config': {
+                    'power_op': {'is_input_quantized': True, 'is_output_quantized': False},
+                    'product': {'is_input_quantized': True, 'input_bitwidth': [8, 4]},
+                }}
+                sim = pipeline.create_onnx_ptq_sim(model, feed, base_config_file=fixture.config,
+                                                   node_override_config_file=config)
+
+                def check(current):
+                    ops = current.connected_graph.get_all_ops()
+                    self.assertIsNone(input_quantizer(current, ops['power_op'], 1))
+                    self.assertEqual(input_quantizer(current, ops['product'], 1).bitwidth, 4)
+                    x = input_quantizer(current, ops['power_op'], 0).quantize_dequantize(feed['x'])
+                    y = current.session.run(None, feed)[0]
+                    np.testing.assert_allclose(y, np.power(x, value), rtol=1e-6)
+
+                compute_encodings(sim, [feed], on_stage_end=lambda stage, current: check(current))
+                art = pipeline.export_onnx_json(sim, model, fixture.path / source, 'pow')
+                doc = json.loads(art['encodings'].read_text())
+                self.assertNotIn('power', doc['param_encodings'])
+                self.assertNotIn('1', doc['activation_encodings']['power_op']['input'])
+                self.assertIn('1', doc['activation_encodings']['product']['input'])
+                check(pipeline.load_onnx_ptq_artifacts(art, feed))
+
+    def test_only_static_scalar_pow_exponents_are_exempt(self):
+        for exponent in (2., 2.0004883, -.5):
+            model = helper.make_model(helper.make_graph([
+                helper.make_node('Pow', ['x', 'power'], ['y'], name='square'),
+                helper.make_node('Mul', ['x', 'power'], ['z'], name='multiply'),
+            ], 'shared', [], [], [numpy_helper.from_array(np.array(exponent, np.float32), 'power')]))
+            self.assertEqual(identify_math_scalar_constants(model), {('square', 1): 'power'})
+            model.graph.input.append(helper.make_tensor_value_info('power', TensorProto.FLOAT, []))
+            self.assertEqual(identify_math_scalar_constants(model), {})
+            del model.graph.input[:]
+            model.graph.initializer[0].CopyFrom(numpy_helper.from_array(np.array([.3, .7], np.float32), 'power'))
+            self.assertEqual(identify_math_scalar_constants(model), {})
+
     def test_changed_or_unproven_formulas_do_not_partially_exempt_literals(self):
         cases = ('near_coefficient', 'tensor_literal', 'double_literal', 'overridable_literal',
                  'different_data_input', 'custom_operator', 'intermediate_output', 'side_consumer')
@@ -353,7 +459,8 @@ class MathScalarConstantTest(unittest.TestCase):
                     model.graph.output.append(helper.make_tensor_value_info('activation', TensorProto.FLOAT, [2, 16]))
                 elif case == 'side_consumer':
                     model.graph.node.append(helper.make_node('Identity', ['activation'], ['side'], name='side'))
-                self.assertEqual(identify_math_scalar_constants(model), {})
+                # The exponent remains an integer literal even outside a complete GELU.
+                self.assertEqual(identify_math_scalar_constants(model), {('cube', 1): 'exponent'})
 
 
 if __name__ == '__main__':

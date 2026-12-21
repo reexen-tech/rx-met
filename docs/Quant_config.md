@@ -36,6 +36,31 @@ rx-met 通过 Python API 提供量化功能。PyTorch v2 和 ONNX PTQ 使用同�
 
 普通卷积、非深度分组卷积、MatMul 和 Gemm（含 Linear）归 TE。深度卷积和其他已识别的普通计算归 VE。无法归类时标为 `UNKNOWN`，给出告警并沿用 `defaults` 和前端初值。原生 GRU/LSTM 继续独立启停。详见[分组判定和覆盖示例](TE_VE_quantization_plan.md)。
 
+**归一化除零风险**。归一化计算常用 `sqrt(方差 + epsilon)` 作分母。即使浮点分母始终为正，整数量化也可能在开方前丢失 `epsilon` 的贡献，或在开方后把很小的正数舍入为零，导致 `Div` 输出 `NaN` 或 `Inf`。
+
+目标芯片支持 VE 浮点计算时，可按算子类型或具体节点关闭量化，无需修改整个 VE 组的默认开关 `op_group.VE.is_quantized`。
+
+**按类型关闭**时，在 JSON1 的 `op_type` 中添加对应规则。下例关闭模型中所有 `Sqrt` 和 `Div` 的输入、输出量化。检查 JSON2 是否对个别节点重新启用了量化。
+
+```json
+{
+  "op_type": {
+    "Sqrt": {"is_input_quantized": false, "is_output_quantized": false},
+    "Div": {"is_input_quantized": false, "is_output_quantized": false}
+  }
+}
+```
+
+**按节点关闭**适用于只有个别节点受影响的情况。对比浮点模型和量化模型中 `Sqrt` 的输入、输出以及 `Div` 的第二个输入，定位非零值变为零的位置。在 JSON2 的 `layer_name_config` 中按精确节点名将对应算子的 `is_quantized` 设为 `false`。
+
+调整后重新校准，用相同输入复测，确认浮点模型中非零的分母在量化模型中仍为非零，且输出均为有限值。
+
+**分母最小值保护（尚未实现）**。对数学上严格为正的 `Div` 分母，未来可考虑用校准数据评估最小值保护。当前工具不会自动抬高分母，也没有对应的配置开关。
+
+评估时应区分浮点模型中已有的零值和量化新增的零值。若分母采用均匀量化，可将最终量化网格中最小的可表示正值（通常为一个 `scale`）作为候选下限。启用 Po2 时应使用转换后的网格。校准样本中的最小正值可能仍会舍入为零，也不能证明分母始终为正。
+
+抬高分母可能显著改变商。采用该策略前，需要验证保护触发比例和输出误差，并确认仿真、编译器和芯片能在同一计算位置执行相同的保护。允许负值或零值的分母不能直接套用正下限。
+
 ## 校准与转换设置
 
 在 [base_config.json](../examples/config/base_config.json) 的 `defaults` 下填写整网策略。显式 API 参数优先于 JSON1，省略或 `null` 使用下一优先级，布尔值 `false` 明确关闭。即使关闭某一步，也会校验该块内的参数。请勿把策略放到 `op_type` 或 JSON2。

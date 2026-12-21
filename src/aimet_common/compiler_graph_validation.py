@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 
 import onnx
 
-from aimet_common.compiler_encoding_coverage import validate_declared_encoding_coverage
+from aimet_common.compiler_encoding_coverage import float_recurrent_consumers, validate_declared_encoding_coverage
 from aimet_common.quantization_grid import integer_bounds
 from aimet_common.quantsim_config.compute_ops import is_compute_op, is_grid_preserving_op
 
@@ -249,6 +249,7 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
         if kind == "PER_TENSOR":
             count = 1
         elif kind == "PER_CHANNEL":
+            group_counts = set()
             if len(shape) == 1:
                 axes = {0}
             else:
@@ -268,6 +269,10 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
                     if axis is None:
                         raise ValueError(f"{name}: unsupported PER_CHANNEL axis for initializer shape {shape} at "
                                          f"{node.name} ({node.op_type}).input[{index}]")
+                    groups = attrs.get("group", 1) if node.op_type == "ConvTranspose" else 1
+                    if groups <= 0 or shape[0] % groups:
+                        raise ValueError(f"{name}: invalid group={groups} for initializer shape {shape}")
+                    group_counts.add(groups)
                     axes.add(axis)
                 if not axes:
                     raise ValueError(f"{name}: unsupported PER_CHANNEL axis for initializer shape {shape} ({context})")
@@ -283,7 +288,12 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
                             or axis % len(shape) != channel_axis):
                         raise ValueError(f"{name}.{field}: expected PER_CHANNEL axis {channel_axis} "
                                          f"for initializer shape {shape} ({context}), got {axis!r}")
+            if len(group_counts) > 1:
+                raise ValueError(f"{name}: incompatible group counts for shared initializer ({context})")
             count = shape[channel_axis]
+            # Earlier artifacts shared a scale per column across groups.
+            if not isinstance(record.get("scale"), list) or len(record["scale"]) != count:
+                count *= next(iter(group_counts), 1)
         else:
             raise ValueError(f"{name}: unsupported ordinary parameter granularity {kind!r}; "
                              f"initializer shape {shape}, consumers: {context}")
@@ -297,7 +307,7 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
 
 
 def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
-                                     require_complete=False, scalar_inputs=()):
+                                     require_complete=False, scalar_inputs=(), float_consumers=None):
     """Reject declarations that do not describe the actual clean ONNX graph.
 
     ``reference_graph`` permits names eliminated by Torch simplification; real
@@ -386,6 +396,9 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
             if tensor:
                 consumers[tensor].append((node, index))
     mixed_outputs = []
+    used_float_consumers = set()
+    if float_consumers is None:
+        float_consumers = float_recurrent_consumers(model)
     for node in model.graph.node:
         if node.op_type not in ("GRU", "LSTM") or node.domain not in ("", "ai.onnx"):
             continue
@@ -416,6 +429,11 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
                 continue
             consumer_entry = activations.get(consumer.name, {})
             independent_input = _port(consumer_entry, "input", input_index)
+            if (consumer.name, input_index) in float_consumers:
+                if independent_input is not None:
+                    raise ValueError(f"{consumer.name}.input[{input_index}]: encoding on a floating-point input")
+                used_float_consumers.add((consumer.name, input_index))
+                continue
             if is_grid_preserving_op(consumer.op_type) and input_index == 0 and independent_input is None:
                 # Data movement preserves the compound directional ownership.
                 # Only an explicit output record starts a new tensor-wide QDQ
@@ -447,3 +465,4 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
                         and tensor not in scalar_constants
                         and _port(entry, "input", index) is None):
                     raise ValueError(f"{node.name}.input[{index}]: missing compiler quantization grid")
+    return used_float_consumers

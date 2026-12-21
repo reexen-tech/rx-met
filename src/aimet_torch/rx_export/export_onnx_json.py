@@ -227,16 +227,27 @@ def export_onnx_json(
         export_recurrent_encodings(sim.model, onnx_path, enc_out_path)
         restore_parameter_names(onnx_path, original_model, expected_encodings)
         finalize_static_matmul_encodings(onnx_path, enc_out_path, sim.model, expected_encodings)
-        validate_exported_artifacts(
+        # Only an explicitly floating input may consume distinct native
+        # direction grids without an independent integer encoding.
+        float_inputs = set()
+        for name, module in sim.model.named_modules():
+            rules = getattr(module, "_rx_applied_node_rules", None)
+            if rules is None:
+                continue
+            inputs = getattr(module, "input_quantizers", ())
+            for index, (settings, quantizer) in enumerate(zip(rules.inputs, inputs)):
+                if settings.get("is_quantized") is False and quantizer is None:
+                    float_inputs.add((name, index))
+        float_consumers = validate_exported_artifacts(
             onnx_path, enc_out_path, expected_encodings,
             scalar_inputs=scalar_inputs, reference_graph=reference_graph,
-            disabled_recurrent=disabled_recurrent,
+            disabled_recurrent=disabled_recurrent, float_inputs=float_inputs,
         )
 
         final_onnx = os.path.join(export_dir, os.path.basename(onnx_path))
         final_encodings = os.path.join(export_dir, os.path.basename(enc_out_path))
         stored = onnx.load(onnx_path, load_external_data=False)
-        attach_compiler_encoding_coverage(stored, expected_encodings)
+        attach_compiler_encoding_coverage(stored, expected_encodings, float_consumers=float_consumers)
         onnx.save_model(stored, onnx_path)
         external_data = onnx.external_data_helper
         locations = {external_data.ExternalDataInfo(tensor).location

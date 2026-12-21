@@ -42,7 +42,19 @@ def evaluate_onnx_dataset(source, feeds, *, reference=None, labels=None,
     outputs = []
     for feed in feeds:
         values = session.run(None, feed)
-        compare_outputs(values, values)
+        try:
+            compare_outputs(values, values)
+        except ValueError as exc:
+            import numpy as np
+            from ..numerical_diagnostics import trace_nonfinite
+            index = next((i for i, x in enumerate(values) if not np.isfinite(x).all()), None)
+            if index is None:
+                raise
+            try:
+                detail = trace_nonfinite(source, session, feed, index)
+            except Exception as trace_error:
+                detail = f"diagnostic replay failed: {trace_error}"
+            raise ValueError(f"{exc} (batch={len(outputs)}) {detail}") from exc
         outputs.append(values)
     if not outputs:
         raise ValueError('Evaluation dataset is empty')

@@ -361,6 +361,7 @@ def compute_encodings(sim: "QuantizationSimModel"):
             qc_op.op_mode = OpMode.quantizeDequantize
 
 
+
 # pylint: disable=missing-class-docstring, too-many-arguments, too-many-locals, too-many-instance-attributes
 class QuantizationSimModel:
     __doc__ = f"""
@@ -889,6 +890,12 @@ class QuantizationSimModel:
             channel_axis, block_axis = self._get_quantization_axes(op)
             tensor_quantizer_params.channel_axis = channel_axis
             tensor_quantizer_params.block_axis = block_axis
+            if op.type == "ConvTranspose" and len(param_shape) >= 3:
+                node = op.get_module()
+                groups = next((a.i for a in node.attribute if a.name == "group"), 1)
+                if groups <= 0 or param_shape[0] % groups:
+                    raise ValueError(f"{param_name}: invalid ConvTranspose group={groups} for {param_shape}")
+                tensor_quantizer_params.output_groups = groups
 
         return tensor_quantizer_params
 

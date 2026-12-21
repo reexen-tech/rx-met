@@ -150,6 +150,7 @@ class PtqEvaluationTest(unittest.TestCase):
     def test_torch_defaults_do_not_create_explicitly_disabled_inputs(self):
         config = json.loads(self.fixture.config.read_text())
         config['defaults']['activations'].update(is_input_quantized='False', output_bitwidth=16)
+        config['defaults']['bias_alignment'] = {'enabled': False}
         self.fixture.config.write_text(json.dumps(config))
         sim = self.torch_sim()
         layer = sim.model.get_submodule('0')

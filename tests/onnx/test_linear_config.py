@@ -200,15 +200,14 @@ class SharedLinearBiasTest(unittest.TestCase):
         sim.compute_encodings([feed])
         return sim
 
-    def test_conflicting_shared_bias_scales_fail_before_reenabling_bias(self):
+    def test_conflicting_shared_bias_scales_have_independent_grids(self):
         sim = self.sim()
-        bias = sim.qc_quantize_op_dict['b']
-        old_bitwidth = bias.bitwidth
-        with self.assertRaisesRegex(ValueError, '[Ss]hared bias.*b'):
-            align_onnx_bias_scale(sim)
-        self.assertFalse(bias.enabled)
-        self.assertEqual(bias.bitwidth, old_bitwidth)
-        self.assertEqual(sim._rx_calibration_bias_quantizers, {'b'})
+        align_onnx_bias_scale(sim)
+        biases = [node.input[2] for node in sim._rx_normalized_model.graph.node if node.op_type == "Gemm"]
+        self.assertEqual(len(set(biases)), 2)
+        first, second = (sim.qc_quantize_op_dict[name] for name in biases)
+        self.assertTrue(first.enabled and second.enabled)
+        self.assertNotEqual(first.get_encodings()[0].delta, second.get_encodings()[0].delta)
 
     def test_compatible_shared_bias_scales_are_accepted(self):
         sim = self.sim(same_inputs=True)

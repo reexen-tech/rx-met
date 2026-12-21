@@ -127,8 +127,11 @@ class HistogramObserver:
 
             hist_stats.append(Histogram(histogram, bin_edges, hist_min, hist_max))
 
-        if not torch.stack([stat.min for stat in hist_stats]).isfinite().all():
-            raise RuntimeError("A histogram needs at least one finite observation per channel")
+        invalid = ~torch.stack([stat.min for stat in hist_stats]).isfinite()
+        if invalid.any():
+            channels = invalid.flatten().nonzero().flatten()
+            raise RuntimeError("A histogram needs at least one finite observation per channel"
+                               f" (invalid channels={channels.numel()}, indices={channels[:8].tolist()})")
         return hist_stats
 
     def _get_min_max(

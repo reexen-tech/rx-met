@@ -15,6 +15,31 @@ from tests.support.onnx import make_graph
 
 
 class OnnxBiasTest(unittest.TestCase):
+    def test_grouped_transpose_scales_are_group_major_and_survive_reload(self):
+        weights = np.array([[1, 2], [-1, -2], [4, 8], [-4, -8]], np.float32)[:, :, None]
+        model = helper.make_model(helper.make_graph([
+            helper.make_node("ConvTranspose", ["x", "weight", "bias"], ["y"], group=2, name="up")
+        ], "grouped", [helper.make_tensor_value_info("x", 1, [1, 4, 2])],
+            [helper.make_tensor_value_info("y", 1, [1, 4, 2])],
+            [numpy_helper.from_array(weights, "weight"),
+             numpy_helper.from_array(np.ones(4, np.float32), "bias")]),
+            opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+        feed = {"x": np.linspace(-1, 1, 8, dtype=np.float32).reshape(1, 4, 2)}
+        for method in ("tf", "percentile"):
+            with self.subTest(method=method):
+                sim = pipeline.create_onnx_ptq_sim(model, feed, base_config_file=self.config,
+                                                   quant_scheme=method, work_dir=self.path / method)
+                sim.compute_encodings([feed])
+                align_onnx_bias_scale(sim)
+                grids = sim.qc_quantize_op_dict
+                scales = np.array([enc.delta for enc in grids["weight"].get_encodings()])
+                np.testing.assert_allclose(scales / scales[0], [1, 2, 4, 8], rtol=.001)
+                np.testing.assert_allclose([enc.delta for enc in grids["bias"].get_encodings()],
+                                           scales * grids["x"].get_encodings()[0].delta, rtol=1e-6)
+                art = pipeline.export_onnx_json(sim, model, self.path / method, "up")
+                restored = pipeline.load_onnx_ptq_artifacts(art, feed)
+                np.testing.assert_array_equal(restored.session.run(None, feed)[0], sim.session.run(None, feed)[0])
+
     def setUp(self):
         self.fixture = fixtures.OnnxFixture(self)
         self.path = self.fixture.path
@@ -52,10 +77,20 @@ class OnnxBiasTest(unittest.TestCase):
 
     def test_alignment_reports_all_ineligible_biases_without_changes(self):
         sim, _ = self.fixture.sim(second_layer=True)
-        self.fixture.apply_config(sim, {'layer_name_config': {
-            'fc': {'is_input_quantized': False},
-        }})
+        with self.assertRaises(ValueError) as failed:
+            self.fixture.apply_config(sim, {'layer_name_config': {
+                'fc': {'is_input_quantized': False},
+                'fc2': {'params': {'weight': {'is_quantized': False}}},
+            }})
+        self.assertIn('fc (Gemm)', str(failed.exception))
+        self.assertIn('fc2 (Gemm)', str(failed.exception))
+        self.assertIn('layer_name_config', str(failed.exception))
+        # Later mutations still need the live-grid preflight.
         sim.compute_encodings([self.feed])
+        from aimet_onnx.rx_ptq.input_quantization import input_quantizer
+        q = input_quantizer(sim, sim.connected_graph.get_all_ops()['fc'], 0)
+        self.assertTrue(q.enabled)
+        q.enabled = False
         sim.qc_quantize_op_dict['w2'].reset_encoding_stats()
         weight_scale = [enc.delta for enc in sim.qc_quantize_op_dict['w'].get_encodings()]
         for call in (align_onnx_bias_scale, apply_power_of_2_workflow):
@@ -66,8 +101,6 @@ class OnnxBiasTest(unittest.TestCase):
             self.assertIn('fc2 (b2): 权重量化器已启用，尚未校准', message)
             self.assertIn(str(self.config), message)
             self.assertIn('op_type.<算子类型>.params.bias.is_quantized', message)
-            self.assertIn(str(self.path / 'mixed.json'), message)
-            self.assertIn('layer_name_config', message)
         self.assertEqual([enc.delta for enc in sim.qc_quantize_op_dict['w'].get_encodings()], weight_scale)
         for name in ('b', 'b2'):
             self.assertTrue(sim.qc_quantize_op_dict[name].enabled)

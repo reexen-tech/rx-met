@@ -49,11 +49,12 @@ class UnifiedTest(unittest.TestCase):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if self.device == "cuda" else ["CPUExecutionProvider"]
 
-    def create(self, api, flags=(True,) * 4, dtype="float32"):
+    def create(self, api, flags=(True,) * 4, dtype="float32", align=True):
         i, o, w, b = flags
         self.config.write_text(json.dumps({
             "defaults": {"activations": {"is_input_quantized": True, "is_output_quantized": o,
                                          "unquantized_input_dtype": dtype, "unquantized_output_dtype": dtype},
+                         "bias_alignment": {"enabled": align},
                          "params": {"weight": {"is_quantized": w, "per_channel_quantization": True},
                                     "bias": {"is_quantized": b, "bitwidth": 8, "per_channel_quantization": True}}},
             "op_type": {"Conv": {"is_input_quantized": None if i else False}},
@@ -392,12 +393,12 @@ class UnifiedTest(unittest.TestCase):
              (True, True, False, True), (True, True, True, False)),
         ):
             with self.subTest(api=api.__name__, dtype=dtype, flags=flags):
-                sim, sample = self.create(api, flags, dtype)
                 if not flags[0] or not flags[2]:
                     with self.assertRaisesRegex(ValueError, "输入|权重") as error:
-                        api.compute_encodings(sim, iter(()))
+                        self.create(api, flags, dtype)
                     self.assertIn(str(self.config), str(error.exception))
                     self.assertIn("defaults.bias_alignment.enabled", str(error.exception))
+                sim, sample = self.create(api, flags, dtype, align=False)
                 api.compute_encodings(sim, iter([sample]), align_bias_scale=False)
                 if api is tq:
                     layer = sim.model[0]
