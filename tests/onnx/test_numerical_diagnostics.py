@@ -17,6 +17,41 @@ from aimet_common.rx_native_grids import prepare_boundary_update
 
 
 class NumericalDiagnosticsTest(unittest.TestCase):
+    def test_replay_binds_only_failed_branch_to_cpu_and_preserves_scalar_inputs(self):
+        import onnxruntime as ort
+
+        def scalar(name):
+            return helper.make_tensor_value_info(name, TensorProto.FLOAT, [])
+
+        model = helper.make_model(helper.make_graph([
+            helper.make_node("Identity", ["a"], ["other"]),
+            helper.make_node("Div", ["a", "b"], ["ratio"], name="divide"),
+            helper.make_node("Identity", ["ratio"], ["y"]),
+        ], "ratio", [scalar("a"), scalar("b")], [scalar("other"), scalar("y")]),
+            opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "scalar.onnx"
+            onnx.save(model, path)
+            feed = {"a": np.array(1, np.float32), "b": np.array(0, np.float32)}
+            bound = []
+            bind = ort.IOBinding.bind_output
+
+            def capture(binding, name, device_type="cpu", **kwargs):
+                bound.append((name, device_type))
+                return bind(binding, name, device_type, **kwargs)
+
+            with patch.object(ort.IOBinding, "bind_output", capture):
+                with self.assertRaisesRegex(ValueError, "divide .*denominator_zeros=1"):
+                    evaluate_onnx_dataset(path, [feed])
+            self.assertIn(("ratio", "cpu"), bound)
+            self.assertNotIn(("other", "cpu"), bound)
+            with patch("aimet_onnx.numerical_diagnostics._REPLAY_BATCH_SIZE", 1):
+                with self.assertRaisesRegex(ValueError, "divide .*denominator_zeros=1"):
+                    evaluate_onnx_dataset(path, [feed])
+            with patch.object(ort.InferenceSession, "run_with_iobinding", side_effect=RuntimeError("probe")):
+                with self.assertRaisesRegex(ValueError, "Output 1 contains NaN or Inf .*diagnostic replay failed: probe"):
+                    evaluate_onnx_dataset(path, [feed])
+
     def test_division_reports_first_bad_tensor_and_preserves_valid_path(self):
         def info(name):
             return helper.make_tensor_value_info(name, TensorProto.FLOAT, [2])

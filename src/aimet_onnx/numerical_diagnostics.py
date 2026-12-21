@@ -2,6 +2,7 @@
 
 import copy
 import json
+from collections import deque
 
 import numpy as np
 import onnx
@@ -71,6 +72,31 @@ def describe(model, tensor, value, *, values=None, quantized=True):
     return detail + "\n请用相同输入检查浮点模型。若仅量化后异常，请核对该节点及上游的量化范围和位宽。"
 
 
+_REPLAY_BATCH_SIZE = 64
+
+
+def _ancestors(target, producers):
+    pending = deque([target])
+    seen = set()
+    while pending:
+        name = pending.popleft()
+        if name in seen or name not in producers:
+            continue
+        seen.add(name)
+        yield name
+        pending.extend(producers[name].input)
+
+
+def _replay(probe, feed, names):
+    binding = probe.io_binding()
+    for name, value in feed.items():
+        binding.bind_cpu_input(name, value)
+    for name in names:
+        binding.bind_output(name, "cpu")
+    probe.run_with_iobinding(binding)
+    return dict(zip(names, binding.copy_outputs_to_cpu()))
+
+
 def trace_nonfinite(source, session, feed, index):
     """Trace only nonfinite edges reaching the failed output, not unrelated mask literals."""
     if hasattr(source, "model") and hasattr(source.model, "model"):
@@ -83,20 +109,61 @@ def trace_nonfinite(source, session, feed, index):
     target = session.get_outputs()[index].name
     producers = {name: n for n in model.graph.node for name in n.output if name}
     # Appending output declarations keeps the simulator's live QDQ bindings.
-    for name in producers.keys() - outputs:
-        model.graph.output.add().name = name
+    for name in _ancestors(target, producers):
+        if name not in outputs:
+            model.graph.output.add().name = name
     probe = ort.InferenceSession(model.SerializeToString(), getattr(source, "_ort_session_options", None),
                                  providers=session.get_providers())
-    values = dict(zip([o.name for o in probe.get_outputs()], probe.run(None, feed)))
-    values.update(feed)
-    invalid = {name for name, value in values.items()
-               if isinstance(value, np.ndarray) and value.dtype.kind == "f" and not np.isfinite(value).all()}
-    if target not in invalid:
-        return ""
+    # Keep scalars rank zero. ascontiguousarray on a scalar would turn it into [1].
+    feed = {k: np.asarray(v, order="C") for k, v in feed.items()}
+    invalid = set()
+    checked = set()
+    for name, value in feed.items():
+        if value.dtype.kind == "f" and not np.isfinite(value).all():
+            invalid.add(name)
+
+    def inspect(names):
+        for key, value in _replay(probe, feed, names).items():
+            checked.add(key)
+            if isinstance(value, np.ndarray) and value.dtype.kind == "f" and not np.isfinite(value).all():
+                invalid.add(key)
+
     while target in producers:
         node = producers[target]
+        # Look ahead along this branch, retaining only flags across batches.
+        needed = {target, *node.input}.intersection(producers) - checked
+        if needed:
+            batch = []
+            for name in _ancestors(target, producers):
+                if name not in checked:
+                    batch.append(name)
+                if len(batch) == _REPLAY_BATCH_SIZE:
+                    inspect(batch)
+                    batch = []
+                    if needed <= checked:
+                        break
+            if batch:
+                inspect(batch)
+        if target not in invalid:
+            return ""
         ancestor = next((x for x in node.input if x in invalid), None)
         if ancestor is None:
             break
         target = ancestor
+    if target not in invalid:
+        return ""
+
+    # Only the offending value and the denominator before/after quantization
+    # are needed to explain the failure.
+    names = [target] if target in producers else []
+    if target in producers and producers[target].op_type == "Div":
+        denominator = producers[target].input[1]
+        if denominator in producers:
+            names.append(denominator)
+            parent = producers[denominator]
+            if parent.op_type in ("QcQuantizeOp", "QuantizeLinear") and parent.input[0] in producers:
+                names.append(parent.input[0])
+    values = dict(feed)
+    if names:
+        values.update(_replay(probe, feed, names))
     return describe(model, target, values[target], values=values, quantized=hasattr(source, "session"))
