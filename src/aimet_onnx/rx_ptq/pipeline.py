@@ -38,6 +38,7 @@ from .po2 import align_onnx_bias_scale, apply_power_of_2_workflow  # legacy modu
 from .execution import ptq_execution_providers
 from .validation import validate_quantizer_state
 from .gemm import normalize_gemm_coefficients, validate_gemm_coefficients
+from .topk import normalize_topk_length
 from .reload import (
     attach_simulation_metadata, read_simulation_metadata, restore_compiler_grids,
     validate_restored_compiler_encodings,
@@ -275,6 +276,7 @@ def _create_graph_sim(original_model, dummy_input, *, config_file, param_type, a
         details = ", ".join(f"{name} {before} -> {after}"
                             for name, (before, after) in list(shape_changes.items())[:10])
         get_run().message(f"已修复 {len(shape_changes)} 个 ONNX 中间张量的形状，浮点输出验证通过。{details}")
+    prepared = normalize_topk_length(prepared)
     normalized_model, gemm_coefficients = normalize_gemm_coefficients(prepared)
     normalized_model = normalize_linear_graph(normalized_model)
     # Persist the same unique keys in the simulator, clean graph, and compiler JSON.
