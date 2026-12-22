@@ -1,9 +1,8 @@
 # 导出与恢复参考
 
-本文档说明量化结果的制品关系、导出接口、图处理约束和 PyTorch 恢复顺序。
-首次接入流程见 [PyTorch 模型量化](../guides/pytorch.md)；已有 ONNX 的 PTQ、
-编译器字段和原生循环层 ONNX 限制见 [ONNX PTQ 编译器制品](../guides/onnx.md)。
-配置字段与匹配规则见 [量化配置](configuration.md)。
+部署、恢复训练和接续校准需要的文件各不相同。先按下表选择文件，再查看对应的导出和恢复步骤。
+
+首次接入请看 [PyTorch 模型量化](../guides/pytorch.md)。已有 ONNX 模型的校准和循环层限制见 [ONNX PTQ](../guides/onnx.md)。配置字段和匹配规则见[量化配置](configuration.md)。
 
 ## 制品与用途
 
@@ -14,20 +13,15 @@
 | `<prefix>.json` | 与同次 ONNX 配套的公共编译器编码，当前为 schema 4 |
 | 阶段编码 JSON | `save_quantizer_encodings()` 保存的全部或部分量化网格，供分阶段校准和训练恢复 |
 
-rx-met 的正式量化制品为同次导出的 `.onnx` 和编译器 `.json`。部署与 ONNX QuantSim
-重载使用该对文件。旧目录里如有 AIMET 遗留的 `.encodings` 或 `.aimet.encodings`，
-应忽略。主权重检查点用于 PyTorch 训练恢复。调用方使用导出接口返回的制品路径。
-运行报告和配置日志见 [运行目录与日志](runtime.md)。
+部署或重载 ONNX QuantSim 时，请使用同次导出的 `.onnx` 和编译器 `.json`。以导出接口返回的路径为准，忽略旧目录中 AIMET 遗留的 `.encodings` 或 `.aimet.encodings`。要恢复 PyTorch 训练，还需要主权重检查点。运行报告和配置日志见[运行目录与日志](runtime.md)。
 
 ### 形状算子的继承编码
 
-`Flatten`、`Reshape` 等形状算子传递已量化的数据时，编译器需要确定输出的量化类型。
-PyTorch 导出允许在编译器 JSON 中省略这类算子继承的端口编码。例如 `Conv → Flatten` 中，
-`rx-mlir` 导入时用已记录的 `Conv` 输出网格确定 `Flatten` 的量化类型。ONNX PTQ 会为可推导的
-浮点数据端口显式写入继承编码。两条路径的导出覆盖存在已知差异，统一显式导出暂缓处理。
+`Flatten`、`Reshape` 等算子只改变形状。输入已经量化时，编译器仍需知道输出用哪个网格。例如，在 `Conv → Flatten` 中，rx-mlir 可以根据 Conv 的输出网格确定 Flatten 的量化类型。
 
-`load_onnx_ptq_artifacts()` 接受由恢复后的网格沿图推导出的继承记录缺项。显式保存的编码仍须
-与恢复结果逐项相符，独立量化点须提供自己的编码。
+因此，PyTorch 导出的编译器 JSON 可以省略这类继承来的端口编码。ONNX PTQ 则会为能推导出网格的浮点数据端口显式写入编码。目前两种导出方式仍有这一区别。
+
+如果 `load_onnx_ptq_artifacts()` 能沿图推导出继承的网格，文件中就可以省略对应记录。已经写入的编码必须与恢复结果逐项一致。独立量化点仍须提供自己的编码。
 
 ## 导出入口
 
@@ -47,10 +41,9 @@ onnx_path, encodings_path = export_onnx_json(
 )
 ```
 
-以上为接口片段，`sim` 须已完成校准。`dummy_input_shape` 必须匹配实际 `forward`
-输入；省略时的兼容默认值是 `(1, 16000, 1)`，不是所有模型通用的 shape。
-`opset` 默认是 18，导出使用 PyTorch legacy exporter（`dynamo=False`）。返回值是
-`(onnx_path, encodings_path)` 两个字符串，分别指向最终 ONNX 和 `.json`。
+调用这个接口前，`sim` 必须已完成校准。请按 `forward` 的实际输入设置 `dummy_input_shape`。省略时，底层接口会使用为兼容旧调用而保留的默认形状 `(1, 16000, 1)`，它可能与当前模型不符。
+
+`opset` 默认为 18。导出器使用 PyTorch 的传统导出接口（`dynamo=False`），返回元组 `(onnx_path, encodings_path)`。两个值都是字符串，分别指向最终的 ONNX 和 `.json` 文件。
 
 多输入模型可按 `forward` 的位置参数顺序传入多个 shape、Tensor 或 NumPy 数组。
 数组输入保留实际值、dtype 和 shape，并转到 CPU；shape 输入生成浮点零张量。
@@ -90,11 +83,9 @@ artifacts = export_onnx_json(
 | `onnx_shapes` | ONNX shape 补全报告 |
 | `quantization_rules` | 供运行报告使用的配置快照 |
 
-加载器按 ONNX 中保存的端口归属恢复独立输入网格和浮点评估舍入，从编译器
-JSON 读取实际位宽、scale 和 zero point。例如生产者输出使用 A16 时，下游单独关闭的
-输入仍保持对应的端口配置。运行 `run_onnx_ptq()` 或 ONNX PTQ 示例时，另有
-`.meta.json` 评估报告。
-重载校准方案和百分位时，显式 API 参数优先，其次是 ONNX 保存的生效值，再使用 JSON1 和 API 默认值。
+重载时，工具根据 ONNX 记录的端口归属恢复独立输入网格和浮点评估时的舍入方式，再从编译器 JSON 读取实际位宽、scale 和 zero point。例如，即使上游输出使用 A16，下游单独关闭量化的输入端口也会保持关闭。
+
+校准方案和百分位优先使用调用时显式传入的值，其次使用 ONNX 中保存的生效值，最后依次使用 JSON1 和 API 默认值。运行 `run_onnx_ptq()` 或 ONNX PTQ 示例还会生成 `.meta.json` 评估报告。
 
 兼容名称 `export_onnx_compiler_artifacts()` 接受同样的参数，返回与 `export_onnx_json()`
 相同的字典。两框架
@@ -104,11 +95,11 @@ metadata 和重载验证见 [ONNX PTQ 编译器制品](../guides/onnx.md)。
 ## 导出前提与校验
 两端的 `rx_quant.compute_encodings` 先校准全部启用的量化器，再根据 JSON1 执行 Po2 转换和普通层 bias 对齐。对齐默认使用 INT32 和最终的 `Sb = Sx * Sw`。原生循环层使用各自的 bias 网格。导出和恢复支持合法的 affine 编码，均不会再次触发校准或转换。
 
-PyTorch 导出前应完成模型准备、配置、校准及目标后端所需的 bias 对齐和 Po2，再按需完成 QAT，并将 `sim.model`
-切换到 CPU 和 eval 模式。QuantGRU 当前要求 `bias=True` 才能导出，关闭量化也不豁免；
-QuantLSTM 支持 `bias=False`。无 bias GRU 的接入选择见[循环层约束](../guides/recurrent.md#使用与配置)。
-Torch 与 ONNX PTQ 导出都以实际启用的量化器为基准校验制品。两条路径都将应有的
-编码项写入 ONNX metadata，供独立复验使用。校验覆盖以下内容。
+PyTorch 导出前，先完成模型准备、配置和校准，按目标后端要求执行 Po2 转换和 bias 对齐。如需 QAT，请在这些步骤之后训练。最后将 `sim.model` 移到 CPU 并切换到 eval 模式。
+
+QuantGRU 要求 `bias=True` 才能导出，即使关闭量化也一样。QuantLSTM 支持 `bias=False`。原始 GRU 没有 bias 时，请参阅[循环层约束](../guides/recurrent.md#使用与配置)。
+
+Torch 和 ONNX PTQ 都按实际启用的量化器检查导出文件，并在 ONNX 元数据中记录应有的编码项，供后续独立复验。两者都会检查以下内容。
 
 - 输入、输出和参数编码是否完整，包括输入编号、每个通道及原生 GRU/LSTM 内部编码。
 - 编码值是否与模型一致，scale 是否为正数且有限。
@@ -145,11 +136,9 @@ PyTorch QuantSim 在校准前规范化的静态矩阵乘法，导出为标准右
 权重位于 `param_encodings`，动态输入位于算子的 `input[0]`，同一权重边不重复
 生成另一份激活量化。布局变换沿用原量化网格。
 
-恢复时，从原浮点模型重建相同的准备/QuantSim 流程，再加载保存的量化模型
-`state_dict` 与编码。规范化后的主权重和 QuantSim 状态使用内部结构的键，不能直接
-严格加载到未经转换的原模型；已有原始浮点检查点仍在准备模型之前正常加载。
-从旧双输入逐张量配方切换到新权重逐通道配方时需重新校准，不能沿用旧冻结编码
-或直接承诺旧优化器状态续训。工具执行的转换见 `config/static_matmul.json`。
+恢复量化模型时，先从原浮点模型开始，重复保存时的模型准备和 QuantSim 创建步骤，再加载保存的 `state_dict` 和编码。规范化后的主权重和 QuantSim 状态使用内部结构的键，不能直接严格加载到未经转换的模型。原始浮点检查点仍可在模型准备之前加载。
+
+如果从旧版的双输入逐张量配置改用逐通道权重量化，请重新校准。不能沿用旧的冻结编码，也不能保证旧优化器状态可以直接用于续训。具体转换见运行目录中的 `config/static_matmul.json`。
 
 ### GELU
 
@@ -217,17 +206,15 @@ load_quantizer_encodings(
 fresh_sim.model.eval()
 ```
 
-模板 QuantSim 使目标主模型包含同样的内部规范化，即使原模型含左常量 MatMul，也能
-严格匹配保存的权重键。它仅用于重建拓扑，不需要校准。模型有自定义量化开关或输入量化
-策略时，还需在恢复侧重新应用，例如 KWS 的 attention 量化器设置。额外的项目自定义
-图改写也必须保持一致，不可跳过不匹配项。
+模板 QuantSim 用于重建图结构，无需校准。它会对目标主模型执行与保存时相同的规范化。即使原模型的 MatMul 左侧是常量，重建后的权重键也能与检查点严格匹配。
+
+恢复时还须重复项目自定义的图改写，并重新应用量化开关和输入量化策略，例如 KWS 的 attention 量化器设置。不要跳过不匹配的条目。
 
 ### QuantSim state_dict
 
-若保存的是 `sim.model.state_dict()`，目标应先重建相同 QuantSim 和量化配置，再加载
-该状态。普通量化器参数及其形状依赖相同的图结构和实现版本；
-这类状态不能直接当作主权重加载到普通模型。原生循环层还需要其完整量化参数，不能
-假定任意筛选后的 PyTorch state dict 就足以恢复编码。
+如果保存的是 `sim.model.state_dict()`，请先按原配置重建 QuantSim，再加载这份状态。普通量化器的参数和形状取决于图结构和实现版本，因此不能把这份状态当作主权重直接加载到普通模型中。
+
+原生循环层还需要完整的量化参数。如果筛选过 PyTorch state dict 中的条目，请确认恢复编码所需的参数仍然齐全。
 
 旧流程若刻意只把量化模型中的主权重部分加载到新 QuantSim，可以使用非严格加载，
 但必须检查返回的 `missing_keys` 只包含预期的量化器参数、`unexpected_keys` 为空，
@@ -235,27 +222,21 @@ fresh_sim.model.eval()
 
 ### 恢复结果验证
 
-比较保存前和恢复后的同批输入输出及任务指标，记录容差和设备。KWS 按
-`atol=1e-5`、`rtol=1e-4` 比较输出，并对比测试精度；这些阈值不是所有模型的精度保证。
-KWS `--ptq-only` 和 `run_onnx_ptq()` 以导出前最后实际执行的量化阶段为基准，
-使用该阶段的 bias 网格。
-ONNX PTQ 示例报告重载后的推理样本数及可用的任务精度。输出归档只记录实际执行的阶段。
-名称错位通常来自模型准备、配置或默认位宽差异。固定编码后再创建训练 optimizer，
-需要继续 QAT 时按 [QAT 冻结要求](../guides/pytorch.md#5-可选cuda-qat)设置量化器和 BatchNorm。
+用同一批输入比较保存前后的模型输出，同时比较任务指标，记录设备和容差。KWS 使用 `atol=1e-5` 和 `rtol=1e-4` 比较输出，并核对测试精度。其他模型需要根据自身的数值范围确定容差。
+
+KWS 的 `--ptq-only` 模式和 `run_onnx_ptq()` 都以导出前最后实际执行的量化阶段为基准，并使用该阶段的 bias 网格。ONNX PTQ 示例还报告重载后的推理样本数，有标签时会报告任务精度。输出归档只包含实际执行的阶段。
+
+若名称不匹配，先核对模型准备方式、配置和默认位宽。继续 QAT 时，请按 [QAT 冻结要求](../guides/pytorch.md#5-可选cuda-qat)设置量化器和 BatchNorm，固定编码后再创建优化器。
 
 ## 分阶段编码保存与恢复
 
-`save_quantizer_encodings(sim.model, save_path, layer_types=None)` 保存全部或选定类型
-的量化参数，不保存模型权重。`load_quantizer_encodings()` 支持 `layer_types` 和
-优先级更高的 `exclude_layer_types` 筛选。`skip_if_not_found` 默认 `True`；设为 `False`
-可让所选原生循环层缺失编码和部分普通量化器加载失败成为错误。普通层的编译器 JSON
-按文件内的条目加载，缺失条目或无法匹配的模块和输入槽仍可能被跳过。完整恢复时，
-检查加载统计及对应的量化器，并比较恢复前后的输出。
-`load_quantizer_encodings()` 默认使用 `allow_overwrite=False`，锁定导入的网格，
-防止后续校准和 QAT 改写量化参数。分阶段加载会先检查相邻端口的锁定冲突，
-校验失败时保留加载前的模型。若需要重新校准，显式传入 `allow_overwrite=True`。
-`allow_overwrite=None` 保留原有锁定策略。建议在完成加载后创建 QAT 优化器，
-因为加载期间可能会重新绑定共享量化器或切换量化参数的表示方式。
+`save_quantizer_encodings(sim.model, save_path, layer_types=None)` 只保存量化参数，不保存模型权重。可以保存所有层，也可以用 `layer_types` 选择类型。加载时，`load_quantizer_encodings()` 同时支持 `layer_types` 和 `exclude_layer_types`，排除规则优先。
+
+`skip_if_not_found` 默认为 `True`。设为 `False` 后，如果选中的原生循环层缺少编码，或部分普通量化器加载失败，工具会报错。对于普通层，加载器按编译器 JSON 中已有的条目逐条处理。文件里缺失的条目以及无法匹配的模块或输入槽仍可能被跳过。要确认是否恢复完整，请核对加载统计、目标量化器和恢复前后的输出。
+
+加载器默认使用 `allow_overwrite=False`，锁定导入的网格，避免后续校准或 QAT 改写量化参数。需要重新校准时，显式传入 `allow_overwrite=True`。如需保留原有的锁定策略，传入 `allow_overwrite=None`。
+
+分阶段加载会先检查相邻端口的锁定状态是否冲突。检查失败时，模型保留加载前的状态。由于加载可能重新绑定共享量化器或改变参数的表示方式，建议加载完成后再创建 QAT 优化器。
 
 普通激活编码按模块的输入或输出端口恢复。一个端口下的多条通道记录共同描述该端口的量化网格，
 通道数须与目标量化器的形状相容。旧文件中带额外端口包装的记录也可加载。

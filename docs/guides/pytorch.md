@@ -1,37 +1,29 @@
 # 接入自己的 PyTorch 模型
 
-本文面向已有浮点模型、权重和代表性数据的使用者，按 PTQ、可选 QAT、导出与恢复的
-顺序接入 RX-MET。先按[用户使用指南](../getting-started.md)安装应用并进入匹配的 CPU/CUDA
-runtime。复现项目现成模型时，直接使用[KWS 示例](../../examples/README.md)。
+如果你已经有 PyTorch 浮点模型、权重和代表性数据，可以按下文完成校准、PTQ、导出和恢复。需要进一步微调时，在导出前加入 QAT。开始前，按[安装指南](../getting-started.md)进入匹配的 CPU 或 CUDA 容器。如果只想复现项目自带的模型，可以直接运行 [KWS 示例](../../examples/README.md)。
 
-下面的代码按顺序组成一个接入模板，面向**单个 Tensor 输入、输出分类 logits**的模型。
-`my_project` 是用户自己的 Python 模块，不由 RX-MET 提供；完成模型、数据与检查点适配后
-才能运行。多输入、多输出或其他任务需要相应调整前向调用、损失函数和评估指标。
+下面的代码片段按执行顺序排列，适用于**接收单个 Tensor、输出分类 logits** 的模型。请在自己的 Python 模块 `my_project` 中提供模型和数据加载函数，并按项目的检查点格式调整加载代码。rx-met 不包含这个模块。多输入、多输出模型或其他任务还需调整前向调用、损失函数和评估指标。
 
 ## 1. 准备模型、权重与数据
 
-项目侧需要提供以下对象：
+示例假定项目提供下列函数和数据。
 
-| 对象 | 契约 |
+| 对象 | 示例对它的要求 |
 | --- | --- |
 | `build_model()` | 每次创建相同结构的浮点模型；原生循环层初始关闭量化 |
 | `make_loaders()` | 返回 `train_loader, calibration_loader, validation_loader`；仅 PTQ 时训练 loader 可为 `None` |
 | loader 的每个 batch | `(inputs, labels)`；本模板中 `inputs` 是模型实际输入的 Tensor，分类标签为整数类别编号 |
 | 浮点检查点 | 本模板约定字典的 `model` 字段是 `build_model()` 对应的浮点 `state_dict` |
 
-校准 loader 使用代表性数据和固定前处理，避免随机训练增强；验证集用于独立评估精度。
-校准 loader 只需提供一轮非空数据，验证 loader 需要支持多次评估。前处理应与实际部署一致，
-并明确放在模型内还是模型外；外置前处理的参数需随主权重另行保存。
-随机 Tensor 只适合检查接口和 shape，不能替代正式校准数据。
+校准数据加载器只需提供一轮非空数据。请选择有代表性的样本，使用与部署时相同的固定前处理，避免随机数据增强。随机 Tensor 只能用来检查接口和形状，不能代替正式校准数据。
 
-通过本教程的 PyTorch 路径量化 GRU/LSTM 并导出 RX-MET 编译器编码时，需要将
-`torch.nn.GRU` / `torch.nn.LSTM` 显式替换为 `QuantGRU` / `QuantLSTM`。
-原生算子负责每个时间步的门控、中间结果和状态量化，生成编译器所需的内部编码。
-普通 GRU/LSTM 的 AIMET 包装对输入、输出、首尾状态和参数执行量化与反量化（QDQ），覆盖的是整个
-循环算子的调用边界。两者的作用、支持限制及替换代码见
-[循环算子接入](recurrent.md#使用与配置)。`prepare_model()` 不会自动替换。
-可先将原始检查点加载到普通模型，再逐层替换并复制权重，或准备与
-`build_model()` 所建结构匹配的检查点。验证替换前后的浮点输出后，再创建 QuantSim。
+验证集用于独立评估精度，加载器需要支持多次遍历。如果前处理放在模型外，请将前处理参数与主权重一起保存。
+
+如果模型含有 GRU 或 LSTM，且要导出 rx-met 编译器所需的内部编码，请手动将 `torch.nn.GRU` 和 `torch.nn.LSTM` 分别替换为 `QuantGRU` 和 `QuantLSTM`。`prepare_model()` 不会自动替换。
+
+AIMET 对普通循环层的包装只在算子边界对输入、输出、首尾状态和参数执行量化与反量化（QDQ）。原生算子还会逐时间步校准和量化门控、中间结果及状态，并生成内部编码。完整的替换代码和适用条件见[循环算子接入](recurrent.md#使用与配置)。
+
+可以先把原始检查点加载到普通模型，再逐层替换并复制权重。也可以直接准备与 `build_model()` 创建的结构匹配的检查点。创建 QuantSim 前，请先核对替换前后的浮点输出。
 
 在容器的可写工作目录运行，确保 `my_project` 可导入：
 
@@ -92,10 +84,9 @@ print("FP32:", evaluate(model))
 
 ## 2. 准备模型并创建 QuantSim
 
-先在浮点模型上调用 `prepare_model()`，再创建模拟器，按需应用节点覆盖配置。
-整数 QuantSim 默认启用已替换的 QuantGRU / QuantLSTM 内部量化；只使用基础配置时，
-可省略下面的 `apply_node_override_config()` 调用，原生内部位宽沿用算子配置。
-校准方案、百分位和量化规则都来自同一份 JSON1。下面的辅助函数供首次量化和后续恢复共用。
+先对浮点模型调用 `prepare_model()`，再创建 QuantSim。下面把创建模拟器和应用节点规则写进同一个函数，首次量化和恢复时都调用它。
+
+校准方法、百分位和量化规则来自同一份 JSON1。整数 QuantSim 默认启用已替换的 QuantGRU 和 QuantLSTM 的内部量化。只用基础配置时，可以省略 `apply_node_override_config()`，内部位宽沿用算子配置。
 
 ```python
 def create_sim(prepared_model):
@@ -113,11 +104,9 @@ prepared = model_preparer.prepare_model(model)
 sim = create_sim(prepared)
 ```
 
-`dummy_input` 必须能走过实际前向路径。数据相关的 Python 控制流、自定义模块及部署图
-覆盖问题需要按模型适配；不要通过跳过量化器来掩盖导出错误。调用
-`apply_node_override_config()` 后应确认所需的输入量化器存在，尤其是多输入算子的
-第 2 路及后续输入。涉及 GELU、BatchNorm、
-FX 参数及多输入模型时，先核对[图准备与导出约束](../reference/export.md#图准备与后处理)。
+选择能覆盖实际前向路径的 `dummy_input`。如果模型含有依赖输入数据的 Python 分支或自定义模块，请核对导出图是否覆盖要部署的计算。不要跳过量化器来掩盖导出错误。
+
+调用 `apply_node_override_config()` 后，确认需要量化的输入都有对应的量化器。多输入算子尤其要检查第 2 路及后续输入。涉及 GELU、BatchNorm、FX 参数或多输入模型时，请先核对[图准备与导出约束](../reference/export.md#图准备与后处理)。
 
 若项目另外调整了输入量化器或原生算子的开关，把这些操作也放入 `create_sim()`，
 保证恢复时执行相同设置。
@@ -128,19 +117,15 @@ FX 参数及多输入模型时，先核对[图准备与导出约束](../referenc
 
 ### 静态矩阵乘法
 
-对准备后的 FX 图，QuantSim 在创建量化器之前自动识别单侧静态矩阵的 MatMul，
-并在内部转换为无 bias Linear。用户继续提供原模型；默认 `in_place=False` 在副本上转换。
-左常量的激活和输出方向由工具自动转置，模型外部的输入输出形状保持。
-矩阵权重走普通参数量化路径，粒度由基础配置和节点覆盖决定。使用
-`per_channel_quantization=True` 可获得逐输出通道权重，激活继续使用逐张量量化。
+如果准备好的 FX 图中有一侧为静态矩阵的 MatMul，QuantSim 会在创建量化器之前将支持的计算转换为不带 bias 的 Linear。按默认设置 `in_place=False`，转换发生在模型副本上。如果常量在左侧，工具会自动转置激活和输出，模型对外的输入输出形状保持不变。
 
-支持二维浮点矩阵、前导维全部为 1 的广播矩阵，以及可解析的静态形状/转置视图。
-单独使用的可训练参数保持可训练，固定 Tensor/buffer 保持冻结。前向中有写入的
-buffer 和被调用叶子模块的状态保持原计算。模型任意模块或全局注册了 forward/backward
-hook 时，整个模型跳过静态 MatMul 规范化；工具不能假定 hook 只读取数据。
-共享可训练权重、非 singleton 批量常量等尚不支持的改写明确报错。动态×动态的
-MatMul 不转为 Linear。运行目录的 `config/static_matmul.json` 记录已转换节点、
-原常量来源、形状、方向及权重轴。
+矩阵权重按普通参数量化，粒度由基础配置和节点覆盖决定。设置 `per_channel_quantization=True` 后，权重按输出通道量化，激活仍按张量量化。
+
+支持的输入包括二维浮点矩阵、前导维全部为 1 的广播矩阵，以及工具能解析的静态形状或转置视图。独立的可训练参数仍可训练，固定 Tensor 和 buffer 仍保持冻结。前向计算会写入的 buffer 和被调用的叶子模块状态保留原来的计算方式。
+
+动态矩阵相乘时不做转换。只要模型中任一模块或全局注册了 forward/backward hook，整个模型都会跳过静态 MatMul 规范化，因为 hook 可能修改状态。遇到共享可训练权重、批量维度不为 1 的常量等不支持的情况，工具会明确报错。
+
+要核对转换结果，请查看运行目录中的 `config/static_matmul.json`。它记录了已转换的节点、原常量的来源、形状、方向和权重轴。
 
 转换后用 JSON1 的 `op_type.Gemm` 配置整类规则，JSON2 按实际模块名覆盖权重或激活端口。
 配置和校准行为见[静态 MatMul 配置](../reference/configuration.md#静态-matmul-的角色配置)。转换后的量化模型状态
@@ -162,19 +147,16 @@ print(evaluate(sim.model))
 
 ## 4. 检查部署策略
 
-在 JSON1 设置 `defaults.power_of_2.enabled` 和 `defaults.bias_alignment.enabled`。
-两个开关都开启时，工具先转换 scale，再按最终的 `Sb = Sx * Sw` 对齐普通层 bias。
-仅关闭对齐时，独立 bias 仍参与校准和可选的 Po2 转换。原生 GRU/LSTM 使用各自的 bias 编码和重缩放规则。
-报告的 `po2` 和 `bias_align` 包含实际执行的转换结果，跳过时为 `None`。
-转换失败会恢复到本次校准完成时的网格。校准中断后需要重新完整校准。
-局部校准仍使用 `aimet_torch.v2.nn.compute_encodings(sim.model)`，由调用方选择手动转换时机。
-详见[配置优先级和迁移](../reference/configuration.md#校准与转换设置)。
+在 JSON1 中分别用 `defaults.power_of_2.enabled` 和 `defaults.bias_alignment.enabled` 控制 Po2 转换和 bias 对齐。两者都开启时，工具先转换 scale，再按最终的 `Sb = Sx * Sw` 对齐普通层 bias。关闭对齐后，独立 bias 仍参与校准和已启用的 Po2 转换。原生 GRU/LSTM 在算子内部处理 bias 编码和重缩放。
+
+查看报告的 `po2` 和 `bias_align` 即可核对两步的结果。跳过的步骤对应 `None`。如果转换失败，工具会恢复到本轮校准完成时的网格。如果校准中断，需要重新完成校准。
+
+局部校准仍使用 `aimet_torch.v2.nn.compute_encodings(sim.model)`，由调用方决定何时手动转换。各选项的优先级见[校准与转换设置](../reference/configuration.md#校准与转换设置)。
 
 
 ## 5. 可选：CUDA QAT
 
-PTQ 达到要求时可直接进入导出。需要 QAT 时使用 CUDA，下面以一轮分类训练演示
-调用顺序；轮数、学习率、损失和验证策略由项目决定：
+如果 PTQ 已经达到要求，可以直接导出。需要 QAT 时，请使用 CUDA。下例用一轮分类训练演示调用顺序，实际轮数、学习率、损失函数和验证方法由项目决定。
 
 ```python
 do_qat = False
@@ -198,16 +180,13 @@ if do_qat:
     print("QAT:", evaluate(sim.model))
 ```
 
-每轮训练开始重新调用 `set_train_mode_freeze_bn()`；评估会将模型切回 eval。
-`freeze_bn_affine=True` 会冻结实际 BatchNorm 的 `weight` 和 `bias`，包括 `Sequential`
-中的 BN。`set_train_mode_freeze_bn()` 控制 BN 统计量的训练模式。这两个选项的作用独立。
-QAT 沿用已校准的固定量化网格，不在每个训练 batch 重新校准。
-CPU runtime 支持本教程的校准与 PTQ 路径，不支持浮点训练或 QAT。
+每次评估都会把模型切回 eval 模式，因此每轮训练开始时要重新调用 `set_train_mode_freeze_bn()`，让模型恢复训练，同时保持 BatchNorm 的统计量不变。`freeze_bn_affine=True` 单独控制 BatchNorm 的 `weight` 和 `bias` 是否冻结，对 `Sequential` 中的 BatchNorm 也生效。
+
+QAT 沿用校准好的固定网格，无需每个 batch 重新校准。CPU 版只支持本教程中的校准和 PTQ，浮点训练与 QAT 需要 CUDA。
 
 ## 6. 导出部署图并保存主权重
 
-先保留同批验证样本的输出，再切到 CPU 导出。`export_onnx_json()` 返回实际制品路径；
-导出器按默认策略创建独立运行目录，不能假设最终文件直接位于 `output_root`。
+先记录模型在一批固定验证样本上的输出，留作恢复后的比较基准。再把模型切到 CPU 导出。导出器默认创建独立的运行目录，请使用 `export_onnx_json()` 返回的实际文件路径，不要直接在 `output_root` 下拼接文件名。
 
 ```python
 sim.model.to(device).eval()
@@ -234,10 +213,9 @@ print("Master weights:", weights_path)
 
 ## 7. 严格恢复并比较结果
 
-这里保存的是 QuantSim 提取的主权重，可能包含静态 MatMul 规范化后的内部键。
-先按相同流程创建一个模板 QuantSim，提取与保存侧一致的主模型，再严格加载主权重并重建
-最终 QuantSim。第二次创建沿用已规范化的拓扑，不重复转换。`skip_if_not_found=False` 会把部分加载失败转为异常，
-仍需检查加载统计和恢复结果；它不做反向覆盖检查，无法保证文件覆盖每个目标量化器。
+从 QuantSim 提取的主权重可能包含静态 MatMul 转换后的内部键。要让这些键和待恢复的模型匹配，先按原流程创建一个模板 QuantSim，提取与保存时结构相同的主模型。严格加载主权重后，再创建最终的 QuantSim。第二次创建会沿用已规范化的图，不会重复转换。
+
+`skip_if_not_found=False` 能让部分加载失败抛出异常，但不会反向检查文件是否覆盖了每个目标量化器。即使没有异常，也要检查加载统计和恢复结果。
 
 ```python
 fresh_model = model_preparer.prepare_model(build_model().to(device).eval())
@@ -262,13 +240,11 @@ torch.testing.assert_close(restored_output, expected_output, atol=1e-5, rtol=1e-
 print("Restored:", evaluate(restored_sim.model))
 ```
 
-上面的输出容差与项目 KWS 示例一致，其他模型需要制定适合其数值尺度的验收标准。
-同时比较固定样本输出和独立验证集指标，记录 FP32、PTQ、已选用的 Po2/QAT 阶段及恢复后的结果。
-本模板直接组合库 API；导出运行记录的 `success` 只表示该次导出结束，不包含后续的
-主权重保存和恢复断言。完整接入应以脚本正常退出、恢复断言和任务指标共同判断。
-若恢复失败，先核对模型结构、准备方式、基础配置及所用的可选覆盖配置、默认位宽和量化方案，再检查编码覆盖。
-保存的是 QuantSim `state_dict` 或阶段文件时，按[对应恢复方式](../reference/export.md#权重和编码恢复)
-处理，不与本教程的主权重检查点混用。
+本例沿用了 KWS 示例的输出容差。换用其他模型时，请根据输出的数值范围确定验收标准。对 FP32、PTQ、实际启用的 Po2 或 QAT 阶段以及恢复后的模型，都要比较固定样本的输出，并记录独立验证集上的任务指标。
+
+导出记录中的 `success` 只表示导出完成。主权重保存和恢复断言发生在导出之后。请确认脚本正常退出、恢复断言通过，并检查任务指标是否达到预期。
+
+如果恢复失败，先核对模型结构、准备方式、基础配置、节点覆盖、默认位宽和量化方案，再检查编码是否完整。如果保存的是 QuantSim `state_dict` 或阶段文件，请使用[对应的恢复方式](../reference/export.md#权重和编码恢复)，不要与本例的主权重检查点混用。
 
 ## 8. 分阶段量化训练
 
@@ -308,10 +284,9 @@ for stage in (1, 2, 3):
     Path(f"base{stage}.json").write_text(json.dumps(config, indent=2))
 ```
 
-下面是接入训练脚本的片段。`build_model()` 返回带初始权重的同结构模型，能严格加载导出的主权重。
-`dummy_input` 和可重复迭代的 `calibration_data` 使用 CUDA 张量。
-`train` 和 `evaluate` 由训练脚本提供，训练时保持 BatchNorm 统计量冻结。
-导入默认锁定已有量化网格，优化器参数列表决定更新哪些模型权重。
+将以下片段接入自己的训练脚本。`build_model()` 要返回一个带初始权重的同结构模型，且能严格加载上一轮导出的主权重。`dummy_input` 和 `calibration_data` 使用 CUDA 张量，后者要能反复遍历。
+
+训练脚本负责提供 `train` 和 `evaluate`，训练时保持 BatchNorm 统计量冻结。导入编码时默认锁定已有网格。每轮更新哪些模型权重，由传给优化器的参数列表决定。
 
 ```python
 import torch
@@ -348,9 +323,9 @@ for stage, target in [(1, "rnn"), (2, "conv"), (3, None)]:
     torch.save({"model": master.state_dict()}, weights)
 ```
 
-每轮在返回的导出目录中保留`model.onnx`、编译器编码 `model.json` 和主权重 `model.weights.pth`。
-跨进程接续时，将 `weights` 和 `encodings` 分别指向上一轮配套的 PTH 和 JSON，从下一轮开始执行。
-第二轮 Conv 输出应继承 GRU 输入网格，第三轮与 GRU 输出直连的 Add 输入应继承该输出网格。
+每轮都要保留导出目录中的 `model.onnx`、编译器编码 `model.json` 和主权重 `model.weights.pth`。如果换一个进程继续训练，请把 `weights` 和 `encodings` 分别指向上一轮配套的 PTH 和 JSON，再从下一轮开始执行。
+
+第二轮应看到 Conv 输出继承 GRU 的输入网格。第三轮加入 Add 后，与 GRU 输出直接相连的 Add 输入应继承 GRU 的输出网格。
 
 首次接入时，用本轮 JSON1、PTH 和 JSON 重建同一轮模型，比较相同输入的推理结果。
 如果导出后节点名与模块名无法对应，部分编码可能被跳过。检查方法和阶段编码的替代路径见

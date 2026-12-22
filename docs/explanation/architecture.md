@@ -1,8 +1,6 @@
 # rx-met 系统架构
 
-本文档描述 rx-met 当前的系统结构、模块接口、量化数据流和发布架构。用户操作见
-[用户使用指南](../getting-started.md)，配置字段见[量化配置](../reference/configuration.md)，关键设计
-理由见 [`adr/`](../adr/)。
+rx-met 从 PyTorch 模型或已有的 ONNX 模型开始量化。下文沿这两条路径说明各模块如何传递模型、配置和编码，再介绍原生库、运行环境和应用包的构建关系。安装与运行见[用户指南](../getting-started.md)，配置字段见[量化配置](../reference/configuration.md)，设计取舍见[架构决策](../adr/)。
 
 ## 1. 目标与范围
 
@@ -42,9 +40,7 @@ flowchart LR
     Runtime --> OnnxFlow
 ```
 
-PyTorch 和 ONNX 是两条独立量化入口。`aimet_common` 提供共享算法，`native` 提供
-C++/CUDA 实现，QuantGRU / QuantLSTM 在 PyTorch 中替换原始循环层；ONNX PTQ
-也通过原生循环层适配器复用这些算子的校准与量化前向。
+PyTorch 和 ONNX 各有独立的量化入口。两者共用 `aimet_common` 中的算法和 `native` 中的 C++/CUDA 实现。在 PyTorch 模型中，QuantGRU 和 QuantLSTM 替换原有的循环层。ONNX PTQ 则通过适配器调用这两个算子，复用它们的校准和量化前向计算。
 
 ## 3. 模块划分
 
@@ -52,14 +48,14 @@ C++/CUDA 实现，QuantGRU / QuantLSTM 在 PyTorch 中替换原始循环层；ON
 | --- | --- | --- |
 | `aimet_common` | QuantSim 公共定义、配置规则、Power-of-2 数值函数 | 框架无关的量化算法、图规则和原生库加载 |
 | `aimet_torch` | `QuantizationSimModel`、`align_bias_scale()`、混合精度与 QAT 工具、`export_onnx_json()` | PyTorch 图准备、量化器管理、普通 bias 对齐、QuantGRU / QuantLSTM 协作和导出后处理 |
-| `aimet_onnx` | ONNX QuantSim、`align_onnx_bias_scale()`、`run_onnx_ptq()`、`CompilerEncodingConverter` | ONNX Runtime 会话、校准、普通 bias 对齐、可选 Po2 转换和节点级 encoding 映射 |
-| `native` | 安装到 `aimet_common` 的 Python 扩展和 ONNX Runtime custom op | AIMET C++/CUDA 量化内核与 Python binding |
+| `aimet_onnx` | ONNX QuantSim、`align_onnx_bias_scale()`、`run_onnx_ptq()`、`CompilerEncodingConverter` | ONNX Runtime 会话、校准、普通 bias 对齐、可选 Po2 转换和节点与编码的映射 |
+| `native` | 安装到 `aimet_common` 的 Python 扩展和 ONNX Runtime custom op | AIMET C++/CUDA 量化内核与 Python 绑定 |
 | `quant_gru` / `quant_lstm` | `QuantGRU` / `QuantLSTM`、`GRU_config` / `LSTM_config`、量化参数导入导出 | CPU/CUDA 循环层、校准器、激活实现、量化前向和 CUDA 反向传播 |
 | 构建与发布 | `scripts/environment/*.sh`、`scripts/release/*.sh` | 依赖锁、环境镜像、项目 wheel、验收和归档 |
 
-`aimet_onnx.rx_ptq` 根据 ONNX、配置和校准数据创建 QuantSim，完成校准、普通 bias 对齐与 PTQ 评估、
-可选的 Power-of-2 转换及 bias 重新对齐、
-制品导出和恢复验证。发布入口根据所选 CPU/CUDA 变体查找环境、构建 wheel、组装应用包并执行离线安装自检。
+`aimet_onnx.rx_ptq` 读取模型、配置和校准样本，创建 QuantSim 后执行校准和 PTQ 评估。如果需要 Po2 转换或 bias 对齐，它会在相应的评估阶段使用对齐后的网格。完成量化后，工具导出模型和编码，再重载并验证结果。
+
+发布脚本根据所选 CPU 或 CUDA 变体查找匹配的环境，构建 wheel、组装应用包，最后执行离线安装自检。
 
 ## 4. PyTorch 量化流程
 
@@ -95,39 +91,29 @@ flowchart LR
 1. `prepare_model` 在 QuantSim 创建前完成模型图规范化。
 2. 基础配置在创建 QuantSim 时加载，需要节点覆盖时在校准前应用。
 3. `compute_encodings` 使用代表性数据收集激活范围，参数编码从模型权重和偏置计算。
-4. 目标后端需要累加器编码时，校准后调用 `align_bias_scale()`，将普通 Conv/Linear bias 按 INT32、`Sb = Sx * Sw` 对齐，再评估 PTQ。
+4. 目标后端需要累加器编码时，启用 bias 对齐。整网接口会自动完成对齐，无需再手动调用 `align_bias_scale()`。普通 Conv/Linear 的 bias 默认使用 INT32，scale 按 `Sb = Sx * Sw` 计算。
 5. Power-of-2 按目标后端要求选用。转换后按需重新对齐 bias，再评估。省略转换时沿用 affine PTQ 网格。
 6. KWS 的 QAT 阶段冻结最终选定的量化参数和 BatchNorm 状态；只做 PTQ 时直接导出。
 7. KWS 在导出前将 QuantSim 模型切换到 CPU 和 eval 模式，导出器以 CPU 上的浮点模型生成 ONNX 图。
 8. 重载流程使用相同的模型准备参数、配置文件、默认位宽和量化方案。
 
-KWS 的 `--ptq-only` 路径从浮点检查点开始，跳过训练和 QAT，支持 CPU/CUDA。
-KWS 在导出接口之外显式保存主权重；`export_onnx_json()` 只返回 ONNX 和编码路径。
-主权重检查点不包含 QuantSim 内部状态；重载时先加载主权重，再创建 QuantSim 并加载
-编译器 encodings。
-PTQ-only 恢复验证使用内存中的最终输出快照，评估指标和恢复误差写入 metadata。
+KWS 的 `--ptq-only` 模式从浮点检查点开始，跳过浮点训练和 QAT，支持 CPU 和 CUDA。`export_onnx_json()` 只返回 ONNX 和编码的路径，KWS 示例另行保存主权重。
 
-QuantGRU / QuantLSTM 与其他模块共享同一次 `compute_encodings` 前向过程。循环层通过自己的
-校准实现收集内部算子范围，并通过 `GRU_config` / `LSTM_config` 接收位宽和量化粒度。
-内部 bias 保留独立网格，通过 `bias_to_accumulator` 重缩放到各线性分支的乘积 scale 累加域；
-普通层 bias 对齐 helper 不改变原生算子的位宽、网格或训练余量。
+主权重检查点不含 QuantSim 的内部状态。重载时，先加载主权重，再创建 QuantSim 并加载编译器编码。PTQ-only 模式会将重载结果与导出前保存在内存中的最终输出比较，把评估指标和恢复误差写入元数据。
+
+QuantGRU 和 QuantLSTM 与普通层在同一次 `compute_encodings` 调用中校准。循环层按 `GRU_config` 或 `LSTM_config` 中的位宽和粒度设置，自行收集内部算子的取值范围。
+
+整网默认启用 bias 对齐。原生循环层会为两路线性分支分别计算输入和权重 scale 的乘积。关闭对齐时，内部 bias 保留独立网格，再通过 `bias_to_accumulator` 重缩放到各分支的累加器尺度。单独调用普通层的对齐函数不会改变原生算子的位宽、网格或训练余量。
 
 ## 5. ONNX PTQ 流程
 
-标准入口位于 [`examples/quick_start_onnx_ptq.py`](../../examples/quick_start_onnx_ptq.py)，
-主要实现位于 [`src/aimet_onnx/rx_ptq`](../../src/aimet_onnx/rx_ptq/)。
-示例默认从 `output/quick_start_kws/<gru|lstm>/` 查找最近成功运行的 ONNX 文件，
-`--rnn-type` 默认是 `gru`。`--model` 可指定已有模型，`--calib-dir` 接收预处理样本。
-省略校准目录时，标准 KWS 模型可使用 Speech Commands 抽样和 MFCC 前处理。
-KWS 示例从 `examples/common/kws_model.py` 加载模型、图准备和检查点定义，从
-`examples/common/kws_data.py` 加载数据和 MFCC。模型模块引用数据模块的输入维度、类别数量和
-前处理定义，ONNX 示例的内置语音前处理直接使用数据模块。量化流程各自由入口组织。
-CPU/CUDA 验证驱动调用量化库
-并保存逐阶段输出，ONNX 的阶段结果由
-`run_onnx_ptq(on_evaluation=...)` 交付。
-下图描述示例及 `run_onnx_ptq()` 的执行路径。校准后的普通 bias 对齐独立于可选 Po2。
-示例在 `compute_encodings()` 内按配置转换。如何关闭 Po2 见[ONNX PTQ](../guides/onnx.md)。
-两条路径均支持后续导出和恢复。
+[ONNX 示例](../../examples/quick_start_onnx_ptq.py)和 [ONNX PTQ 库](../../src/aimet_onnx/rx_ptq/)共用校准与导出逻辑。示例默认在 `output/quick_start_kws/<gru|lstm>/` 下查找最近一次成功导出的 ONNX 文件。`--rnn-type` 默认为 `gru`。也可以用 `--model` 指定模型，用 `--calib-dir` 指定预处理好的样本。省略校准目录时，标准 KWS 模型可以直接从 Speech Commands 抽样并提取 MFCC。
+
+KWS 示例从 `examples/common/kws_model.py` 加载模型、图准备和检查点定义。输入维度、类别数、数据加载和 MFCC 前处理由 `examples/common/kws_data.py` 提供。ONNX 示例直接复用这个数据模块，两个示例分别组织自己的量化步骤。
+
+CPU 和 CUDA 验证脚本会调用量化库，保存各阶段的输出。ONNX 验证脚本通过 `run_onnx_ptq(on_evaluation=...)` 获取这些结果。
+
+下图展示示例和 `run_onnx_ptq()` 的执行顺序。校准后，普通层 bias 对齐和 Po2 转换可以分别开关。示例在 `compute_encodings()` 中读取配置并执行转换。关闭 Po2 的方法见 [ONNX PTQ](../guides/onnx.md)。两种调用方式都支持导出与恢复。
 
 ```mermaid
 flowchart LR
@@ -156,13 +142,9 @@ flowchart LR
 bias 网格时传入 `align_bias_scale=False`，需要 affine PTQ 时传入 `enable_po2=False`。
 metadata 只记录实际执行的评估阶段，恢复验证比较导出前最终量化状态的输出。
 
-`CompilerEncodingConverter` 把已启用量化器映射到
-节点输入、节点输出或参数条目，并输出 `schema_version: 4`，统一使用
-`real = scale * (q - zero_point)`。导出过程检查覆盖率和
-孤立键。Clean ONNX 与编译器 encodings 作为同一组部署制品使用。
-恢复验证从 clean ONNX 读取模拟端口归属和浮点评估舍入，从同次导出的编译器 JSON
-读取网格。加载器重建 QuantSim 后核对编译器编码。`run_onnx_ptq()` 比较导出前后的
-输出，ONNX PTQ 示例运行重载模型并记录验证指标。
+`CompilerEncodingConverter` 将每个启用的量化器映射到节点输入、输出或参数，生成 `schema_version: 4` 的编码。所有算子都用 `real = scale * (q - zero_point)` 还原实数。导出时，工具既检查是否漏掉了量化器，也检查编码中有没有找不到对应图对象的键。
+
+部署时需要同一次导出的 Clean ONNX 和编译器编码。重载时，加载器从 ONNX 读取模拟器的端口归属和浮点舍入方式，从 JSON 读取量化网格。重建 QuantSim 后再核对编码。`run_onnx_ptq()` 比较导出前后的输出，ONNX PTQ 示例则运行重载后的模型并记录验证指标。
 
 独立 ONNX 适配器的设计理由见
 [ADR 0001](../adr/0001-direct-onnx-ptq-compiler-adapter.md)，encoding 与 Po2 决策见
@@ -211,7 +193,7 @@ JSON2 的 `layer_name_config` 覆盖指定实例，并把合并后的配置交�
 
 ## 8. 配置接口
 
-| 配置 | 权威来源 | 消费模块 |
+| 配置 | 配置文件 | 使用方式 |
 | --- | --- | --- |
 | Python 兼容范围与包依赖 | `pyproject.toml` | Python 构建模块 |
 | CPU/CUDA 变体与精确依赖 | `docker/variants.json` | 依赖工具和 Docker 构建模块 |
@@ -221,8 +203,7 @@ JSON2 的 `layer_name_config` 覆盖指定实例，并把合并后的配置交�
 `scripts/dependencies.py lock` 根据 `docker/variants.json` 生成
 `docker/docker-bake.hcl` 和 `docker/requirements/*.lock`。生成文件由一致性测试校验。
 
-配置匹配优先级是精确模块名、模块类型、通配符、默认配置。已注册但当前模型缺少的
-量化模块类型会被跳过，未知类型会触发配置错误。
+普通算子先继承前端初值，再按 JSON1 的全局默认值、分组规则和类型规则逐字段覆盖。应用 JSON2 时，先检查精确名称。如果没有适用的设置，就按文件顺序选择第一条有效的通配规则。选中的规则只覆盖写明的字段。已注册的类型在当前模型中没有匹配节点时，工具会告警并跳过该项。未知类型会导致配置加载失败。
 
 ## 9. 构建与发布架构
 
@@ -252,10 +233,7 @@ flowchart LR
 - 项目版本随 AIMET Python、原生实现、QuantGRU / QuantLSTM、示例或产品行为变化。
 - 项目构建复用匹配的 build-env 和 runtime-env。
 
-`scripts/release/build.sh` 是发布构建入口，`scripts/release/verify_bundle.sh` 是安装包验收
-入口。产品目录包含应用归档及各自的 `.sha256`；独立环境目录包含镜像归档、每镜像的
-`.sha256` / `.json` 和 README。示例源码及应用文件校验清单位于应用包内。
-完整操作说明见 [Docker 构建与发布](../development/release.md)。
+用 `scripts/release/build.sh` 构建应用包，用 `scripts/release/verify_bundle.sh` 验收安装结果。产品目录保存应用归档及各自的 `.sha256` 文件，包内包含示例源码和应用文件校验清单。公共环境单独交付，目录中有镜像归档、每个镜像的 `.sha256` 和 `.json` 文件以及 README。具体步骤见 [Docker 构建与发布](../development/release.md)。
 
 ## 10. 制品关系
 
@@ -272,8 +250,7 @@ flowchart LR
 | Clean ONNX + compiler encodings | ONNX PTQ 流程 | 已有 ONNX 模型部署 |
 | metadata | ONNX PTQ 流程 | 输入、校准、bias 对齐、已执行的可选 Po2、覆盖率和数值对比记录 |
 
-模型文件和 encodings 按同一次导出结果配套使用。应用包内的 `manifest.json` 描述安装内容，
-归档同名 `.sha256` 校验分发文件；应用包内的 `SHA256SUMS` 校验应用文件。
+模型文件必须与同一次导出的 encodings 配套使用。交付时，归档旁的同名 `.sha256` 文件用于校验整个归档。解压后，查看 `manifest.json` 可了解安装内容，使用 `SHA256SUMS` 可逐一校验包内的应用文件。
 
 ## 11. 验证策略
 

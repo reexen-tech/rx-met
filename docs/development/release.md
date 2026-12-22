@@ -3,23 +3,17 @@
 本文面向构建和交付 rx-met 应用包的维护者，命令均在仓库根目录执行。
 安装和运行现成应用包见[用户使用指南](../getting-started.md)。
 
-发布流程为：准备 build/runtime 环境 → 构建并完成离线安装自检 → 验证目标设备和真实示例
-→ 交付应用包。接收方缺少匹配的本机 runtime 镜像时，离线交付还需提供 runtime 归档。
-Linux x86_64 构建宿主机需有 Python 3（3.10 或更新版本）、Docker 和 Buildx；构建包含本机 bind mount
-安装验收，因此需通过 Unix socket 访问本机 Docker daemon。GPU 验收另需匹配的
-NVIDIA 驱动及 Container Toolkit。接收方运行安装器需要本机 Docker daemon、Bash、
-GNU coreutils、GNU findutils、`flock` 和加载归档时使用的 `gzip`，宿主机无需 Python；
-下载 runtime 时还需 `curl`。远程 Docker context 不支持安装器所需的本机路径挂载。
-宿主 Python 需能导入 `packaging`，可复用 pip 内置副本；Python 3.10 的 TOML 解析还会使用
-pip 内置的 `tomli`。
-只升级软件包时，更新仓库根目录的 `VERSION` 和 `CHANGELOG.md` 即可。发布脚本读取 `VERSION`
-构建软件包，继续使用 `docker/variants.json` 中 `environment_version` 指定的公共环境。
-环境定义、版本及兼容镜像复用规则见[公共环境](environment.md#版本与复用)。
+先准备 build 和 runtime 环境，再构建应用包并完成离线安装自检。用目标设备和真实示例验证通过后，即可交付应用包。离线交付时，如果接收方本机没有匹配的 runtime 镜像，还需要提供 runtime 归档。
+
+**构建主机**需要 Linux x86_64、Python 3.10 或更新版本、Docker 和 Buildx。宿主机的 Python 要能导入 `packaging`，可以复用 pip 内置的副本。Python 3.10 还会用 pip 内置的 `tomli` 解析 TOML。构建时要挂载本机目录来验收安装结果，因此需要通过 Unix socket 访问本机 Docker daemon。验证 GPU 还需匹配的 NVIDIA 驱动和 Container Toolkit。
+
+**接收方主机**需要本机 Docker daemon、Bash、GNU coreutils、GNU findutils 和 `flock`，无需安装 Python。加载归档时需要 `gzip`，下载 runtime 时还需要 `curl`。远程 Docker context 无法挂载安装器需要的本机路径。
+
+只升级软件包时，更新仓库根目录的 `VERSION` 和 `CHANGELOG.md` 即可。发布脚本读取 `VERSION` 构建软件包，继续使用 `docker/variants.json` 中 `environment_version` 指定的公共环境。环境定义、版本及镜像复用规则见[公共环境](environment.md#版本与复用)。
 
 ## 日常发布
 
-本机准备好对应版本标签的 build/runtime 镜像后，选择要发布的变体。以下以 `cu126`
-为例，保留安装目录供下一节验证；已有同名归档时需显式加 `--replace`：
+先确认本机有版本标签匹配的 build 和 runtime 镜像，再选择要发布的变体。以下命令构建 `cu126`，并保留安装目录，供下一节验证使用。如果已有同名归档，必须显式加上 `--replace` 才能替换。
 
 ```bash
 ./scripts/release/build.sh cu126 --install-prefix .release/installed-validation
@@ -41,11 +35,9 @@ CPU 变体支持校准与 PTQ，不需要 NVIDIA Driver 或 Container Toolkit。
 ./scripts/release/verify_bundle.sh --install-prefix .release/installed-validation --no-gpu cpu
 ```
 
-CPU 的三个项目 wheel 使用 `+cpu` 版本后缀；构建原生库时设置
-`RX_MET_ENABLE_CUDA=0`，算子扩展不链接 CUDA。KWS CPU 验证加载现成浮点检查点并
-指定 `--ptq-only`。检查点用法见[示例说明](../../examples/README.md#从浮点检查点运行-ptq)。
-使用同一组输入比较两种设备的结果见[CPU 与 GPU 制品对照](../../scripts/README.md#cpu-与-gpu-制品对照)。
-Torch 版本更新时须重新编译这三个 wheel，不能沿用旧版本环境下的原生扩展。
+CPU 版的三个项目 wheel 都带 `+cpu` 版本后缀。构建原生库时设置 `RX_MET_ENABLE_CUDA=0`，算子扩展不会链接 CUDA。更新 Torch 后必须重新编译这三个 wheel，不能沿用旧环境的原生扩展。
+
+在 CPU 上验证 KWS 时，请加载已有的浮点检查点并指定 `--ptq-only`。检查点用法见[示例说明](../../examples/README.md#从浮点检查点运行-ptq)。要用同一组输入比较两种设备的结果，请看[CPU 与 GPU 制品对照](../../scripts/README.md#cpu-与-gpu-制品对照)。
 
 新构建机器可在构建命令中指定已归档的环境目录，替代上面的本地环境构建命令。
 两个参数可以指向同一目录：
@@ -57,21 +49,19 @@ Torch 版本更新时须重新编译这三个 wheel，不能沿用旧版本环�
   --install-prefix .release/installed-validation
 ```
 
-对每个角色，本地已有兼容版本标签时复用镜像；没有该标签时，从对应目录校验并加载归档。
-镜像的环境版本、角色、变体或平台不符时直接报错。两个目录参数不会触发镜像构建；
-发布命令只有带 `--with-env` 才会自动导出缺失的 runtime 归档。
+脚本分别检查 build 和 runtime 镜像。如果本地已有兼容的版本标签，就复用对应镜像。缺少标签时，脚本从指定目录校验并加载归档。如果环境版本、角色、变体或平台不匹配，脚本会直接报错。
 
-脚本核对环境元数据、Python ABI 和实际运行依赖，在对应 build 环境中生成三个项目 wheel，
-组装应用包，并在纯 runtime 中实际离线安装、自检。默认不生成公共环境交付目录，不执行 docker save。
-输出目录为 `.release/export/rx-met-v<VERSION>/`。未指定 `--install-prefix` 时，每个应用包
-在独立临时目录完成安装验收，成功或失败后自动清理，不受已有安装目录影响。
-指定该参数时保留安装结果，已有不同内容的目录不会被覆盖；需要重建时应使用新安装目录。
-从 1.1.1 起，产品目录生成 `README.md`，说明文件用途、当前已有变体的选择条件，以及环境准备、解压和安装步骤。
-增量追加变体时会更新该说明，已有归档及其独立校验文件保留。
+指定这两个目录不会触发镜像构建。只有加上 `--with-env`，发布命令才会自动导出缺少的 runtime 归档。
 
-应用包包含 install.sh、README、当前版本 CHANGELOG、manifest、SHA256SUMS、wheels、examples。
-用户运行 install.sh 后按 README 使用原生 Docker 命令，不提供 run.sh。
-每个变体的应用包只生成对应的一套启动命令；安装器核对环境元数据并准备可读的版本标签，用户无需填写长 SHA-256。
+发布脚本先核对环境元数据、Python ABI 和实际运行依赖，再在对应的 build 环境中生成三个项目 wheel 并组装应用包。最后，脚本在只含运行依赖的 runtime 中断网安装并自检。
+
+默认输出目录为 `.release/export/rx-met-v<VERSION>/`。默认构建不会生成公共环境交付目录，也不会执行 `docker save`。
+
+省略 `--install-prefix` 时，每个应用包都在独立的临时目录中验收。无论成功还是失败，脚本都会清理这个目录，不影响已有安装。指定该参数后，脚本会保留安装结果。若目标目录已有不同内容，请改用新目录，脚本不会覆盖它。
+
+从 1.1.1 起，脚本还会在产品目录中生成 `README.md`，列明已有变体、选择条件、文件用途以及环境准备、解压和安装步骤。追加变体时，脚本会更新这份说明，保留已有归档及其独立校验文件。
+
+应用包包含安装器、README、当前版本的 CHANGELOG、manifest、SHA256SUMS、wheels、examples 和 docs。用户运行 `install.sh` 后，按 README 中的 Docker 命令启动容器。每个包只列出对应变体的启动命令，不提供 `run.sh`。安装器会核对环境元数据并准备可读的版本标签，无需用户填写完整的 SHA-256。
 
 ## 验证
 
@@ -81,10 +71,9 @@ Torch 版本更新时须重新编译这三个 wheel，不能沿用旧版本环�
 ./scripts/release/verify_bundle.sh --install-prefix .release/installed-validation --gpu --gpu-device 0 cu126
 ```
 
-构建时自检使用宿主调用者的 UID/GID、断网和只读应用挂载；
-非 root 验收需要由非 root 用户运行构建或验收命令。成功安装不代表目标 GPU 已经通过验证。
-发布前还需完成真实数据示例，并检查默认 runtime 复用、归档导入、重复安装、失败恢复、
-目录迁移、升级和回滚。CUDA 真实数据验收继续使用同一安装目录，例如：
+构建自检在断网环境中运行，使用宿主机上调用者的 UID/GID，并以只读方式挂载应用。要验证非 root 用户能否安装和运行应用，请用非 root 用户执行构建或验收命令。
+
+安装成功后，还需在目标 GPU 上运行真实数据示例。发布前请检查默认 runtime 的复用、归档导入、重复安装、失败恢复、目录迁移、升级和回滚。以下 CUDA 验收命令继续使用上一节保留的安装目录。
 
 ```bash
 ./scripts/release/verify_kws_example.sh --install-prefix .release/installed-validation \
@@ -105,12 +94,11 @@ ONNX 验证入口读取与模型匹配的 `.npy` / `.npz` 校准样本目录。�
 ./scripts/release/build.sh --with-env cu126 --install-prefix .release/installed-validation
 ```
 
-本次需要 runtime 附件时，使用该命令替代日常构建命令，再执行前述验证。
-同名归档已存在时需加 `--replace`；不同内容的安装目录不会被覆盖，应换用新目录。
-省略变体时仅处理 CUDA 变体，`--with-env` 也不会隐式加入 CPU；交付 CPU 包及环境时执行
-`./scripts/release/build.sh --with-env cpu`。归档默认缓存于 `.release/runtime-images/<环境版本>/`：
-已有完整归档则校验复用，缺失则从本机版本标签自动导出。删除 `.release` 后也可重新执行，
-无需先手动导出镜像。Docker 中的环境镜像和构建缓存不会随 `.release` 删除；脚本不会重建已发布环境。
+如果本次交付需要附带 runtime，请用上面的命令代替日常构建命令，再执行前述验证。同名归档已存在时须加 `--replace`。若安装目录已有不同内容，请换用新目录。
+
+省略变体时，发布脚本会构建配置矩阵中的全部变体，包括 CPU。`--with-env` 决定是否为所选变体附带 runtime 归档。只交付 CPU 包和对应环境时，运行 `./scripts/release/build.sh --with-env cpu`。
+
+归档默认缓存在 `.release/runtime-images/<环境版本>/`。脚本会校验并复用完整归档，缺少归档时从本机带版本标签的镜像导出。删除 `.release` 不会删除 Docker 中的镜像和构建缓存。只要本机仍有匹配镜像，就能重新执行发布命令，无需手动导出。脚本不会重建已发布的环境。
 
 需要复用共享盘归档时，加上 `--runtime-env-dir /path/to/public-runtime-archives`。
 已有归档损坏时会报错，不会覆盖。目录尚不存在时，`--with-env` 可从本机已有的匹配 runtime
@@ -138,13 +126,11 @@ ONNX 验证入口读取与模型匹配的 `.npy` / `.npz` 校准样本目录。�
 归档通过硬链接或复制放入产品目录平级的 `<环境名>-<环境版本>/`；已有环境校验复用、
 按变体补齐，不覆盖其他变体或版本。不带此参数时已有环境目录保持原样。
 
-首次离线交付同时提供产品目录和对应环境目录；后续已安装相同环境的用户只需产品目录。
-在产品目录内解压所选应用包并运行包内 `install.sh`，安装器自动查找平级环境目录；
-也支持将解压后的应用目录与环境目录直接平级放置，或使用 `--runtime-image FILE` 显式指定归档。
-产品目录生成通用 README、应用归档及各自的 `.sha256`，不再生成外层 CHANGELOG、
-`release.json` 或聚合 `SHA256SUMS`。版本、变体和环境要求由每个应用包内的
-`manifest.json` 描述，使用说明和当前版本日志分别保存在包内 README、CHANGELOG 中，
-包内 `SHA256SUMS` 校验应用文件。所需公共环境的完整归档文件名也列在包内 README 中。
+首次离线交付时，请同时提供产品目录和对应的环境目录。用户已经安装相同环境后，再次交付只需提供产品目录。
+
+在产品目录中解压所选应用包，运行包内的 `install.sh`。安装器会在产品目录旁查找环境目录。也可以把解压后的应用目录和环境目录放在同一父目录下，或用 `--runtime-image FILE` 直接指定归档。
+
+产品目录包含通用 README、各变体的归档和对应的 `.sha256` 文件。外层不再生成 CHANGELOG、`release.json` 或聚合的 `SHA256SUMS`。每个包内的 `manifest.json` 列出版本、变体和环境要求。包内 README 列出完整的环境归档文件名和使用方法，CHANGELOG 记录当前版本的变化，`SHA256SUMS` 用于校验应用文件。
 
 分发或解压前，在应用归档所在目录检查对应的独立校验文件，将 `<VERSION>` 替换为
 本次产品版本：
@@ -165,12 +151,9 @@ sha256sum -c 'rx-met-v<VERSION>-cu126-linux-amd64.tar.gz.sha256'
 应用包通过版本标签要求公共环境，不绑定本地镜像 ID、构建脚本摘要或归档文件的 SHA256。
 镜像 ID 自动记录在构建资料中，供问题排查和编译缓存判断使用。
 
-环境归档实际 SHA256 保存在同名 `.sha256` 和导出元数据 `.json` 中。
-这两个文件均为可选辅助材料；安装器可只使用 Docker 镜像归档，
-不读取归档 `.json`，也不要求 `.sha256` 必须存在。应用包自身的 manifest 和包内校验清单仍需完整保留。
-安装器支持环境归档同名 `.sha256`（一行 SHA256 或标准 sha256sum 格式），以及归档同目录
-旧版 `SHA256SUMS` 中对应文件的记录。有校验记录时必须通过检查；没有记录时检查 gzip 完整性，
-由 Docker 加载并验证镜像内容。应用文件和已安装内容继续独立校验。
+环境归档的 SHA256 保存在同名 `.sha256` 和 `.json` 文件中。两者都是辅助文件。应用安装器不读取归档的 `.json`，也不要求一定提供 `.sha256`。应用包自身的 manifest 和校验清单则必须完整保留。
+
+安装器能读取同名 `.sha256` 中的一行 SHA256 或标准 `sha256sum` 记录，也能读取同目录旧版 `SHA256SUMS` 中该归档的记录。有校验记录时，归档必须通过校验。没有记录时，安装器先检查 gzip 完整性，再让 Docker 加载镜像并验证内容。应用文件和安装后的文件仍要分别校验。
 
 安装器验证本次实际导入镜像的环境名称、版本、runtime 角色、CUDA/CPU 变体和平台，
 再补齐公共版本标签。安装中的容器使用本次解析出的同一个本地镜像，避免标签变化影响单次安装。
@@ -215,22 +198,17 @@ sha256sum -c 'rx-met-v<VERSION>-cu126-linux-amd64.tar.gz.sha256'
 上述命令要求本机已准备好对应的 build/runtime 镜像。第二次构建保留 CPU 归档及其校验文件，
 追加三个 CUDA 归档；未带 `--with-env` 不会补齐 CUDA 环境附件。
 
-构建命令使用 `--replace` 时，仅替换本次所选变体的目标归档及其 `.sha256`。
-本次全部目标先在暂存区完成构建和安装验收，再发布到产品目录；构建或发布失败时保留或恢复原有产物。
-未选择的归档、已解压的应用目录及目录内其他内容保留，已有安装目录和公共环境不受此参数影响。
-成功发布时会重新生成外层 `README.md`，并清理旧版外层 `CHANGELOG.md`、`release.json`
-和聚合 `SHA256SUMS`；应用包内及已解压应用目录中的同名文件保留。
-已有归档缺少独立 `.sha256` 时会补齐；旧聚合清单中有对应校验值的，先核对再迁移，
-校验不匹配则停止发布并保留原目录。
+`--replace` 只替换本次选中的应用归档及其 `.sha256` 文件。脚本先在暂存区构建全部目标并验收安装结果，全部通过后才发布到产品目录。构建或发布失败时，脚本会保留或恢复原有产物。未选中的归档、已解压的应用目录、已有安装目录和公共环境都不受影响。
 
-应用包组装及未指定 `--install-prefix` 时的安装验收使用 `.release/staging/`，完成后自动清理。
-整批应用归档另在产品输出目录的父目录中暂存，成功后替换产品目录，正常完成或失败恢复后清理。
-产品目录发布和环境附件发布的互斥锁位于 `.release/locks/`，不写入交付目录。
-锁按输出目录的规范绝对路径区分，构建结束自动释放，锁文件保留以供后续复用。
-自定义输出目录时优先复用上层的 `.release/locks/`；否则在输出父目录建立 `.release/locks/`。
-路径包含 `export/` 时，这些发布锁放在其外层，嵌套的交付目录也不会包含发布锁文件。
-镜像归档导出还在归档缓存目录保留 `.<归档文件名>.lock`，用于防止同一归档被并发生成；
-直接把环境导出到交付目录时，该隐藏锁文件也会位于其中，不属于安装所需材料。
+发布成功后，脚本会重新生成产品目录的 `README.md`，并清理该目录中旧版的 `CHANGELOG.md`、`release.json` 和聚合 `SHA256SUMS`。应用包和已解压目录中的同名文件都会保留。
+
+如果已有归档缺少独立的 `.sha256`，脚本会补齐。旧聚合清单里已有校验值时，脚本会先核对再迁移。如果校验值不匹配，脚本会停止发布并保留原目录。
+
+脚本在 `.release/staging/` 中组装应用包。省略 `--install-prefix` 时，也在这里验收安装结果，完成后自动清理。整批应用归档则暂存在产品输出目录的父目录中，发布成功后再替换产品目录。无论正常完成还是失败后恢复，脚本都会清理暂存文件。
+
+发布产品目录和环境附件时，脚本在 `.release/locks/` 下按输出目录的规范绝对路径分别加锁。构建结束后自动释放锁，锁文件留待复用。使用自定义输出目录时，脚本优先复用上层的 `.release/locks/`，否则就在输出目录的父目录下创建它。如果路径中含有 `export/`，发布锁放在它的外层，嵌套的交付目录也不会包含发布锁文件。
+
+导出镜像归档还有另一把锁。导出脚本在归档缓存目录中保留 `.<归档文件名>.lock`，防止并发生成同一归档。如果直接导出到交付目录，这个隐藏文件也会出现在其中。安装时无需提供它。
 
 ## Wheel 命名
 

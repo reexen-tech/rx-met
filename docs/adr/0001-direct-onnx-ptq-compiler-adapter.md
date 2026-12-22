@@ -5,20 +5,15 @@
 
 ## 背景
 
-`src/aimet_torch/rx_export` 面向 `aimet_torch` QuantSim、单输入模型和特定 GRU
-导出规则。已有 ONNX 模型直接以 ONNX 图作为输入。复用 PyTorch 导出链会把 PyTorch
-节点命名、GRU 特化规则和 ONNX PTQ 耦合在一起。
+`src/aimet_torch/rx_export` 原本为 `aimet_torch` QuantSim、单输入模型和特定的 GRU 导出规则设计。已有 ONNX 模型可以直接从图中读取节点和张量。如果沿用 PyTorch 导出流程，ONNX PTQ 就必须同时处理 PyTorch 的节点命名和 GRU 专用规则。
 
-ONNX PTQ 还需要保留原模型的输入输出契约，并同时生成 Clean ONNX、AIMET 原始
-encodings 和编译器 encodings。
+当时的 ONNX PTQ 流程还要求保留原模型的输入输出约定，并同时生成 Clean ONNX、AIMET 原始编码和编译器编码。
 
 ## 决策
 
-已有 ONNX 模型使用独立的 `src/aimet_onnx/rx_ptq` 适配器。该适配器直接处理 ONNX
-图，并负责校准、Power-of-2 对齐、编译器格式转换和制品导出。
+为已有的 ONNX 模型单独实现适配器 `src/aimet_onnx/rx_ptq`。它直接读取 ONNX 图，负责校准、Power-of-2 对齐、转换编译器编码格式和导出文件。
 
-该功能保持当前 AIMET 2.17 原生运行库基线。升级 AIMET 或调整原生 ABI 应作为独立
-决策处理。
+这项决策沿用 AIMET 2.17 的原生运行库。是否升级 AIMET 或调整原生 ABI，另行讨论。
 
 ## 理由
 
@@ -28,9 +23,9 @@ encodings 和编译器 encodings。
 
 ## 考虑过的方案
 
-- 扩展 PyTorch 导出器：会把 PyTorch 节点命名、GRU 特化和 ONNX 直量化混在一起。
-- 同时升级 AIMET：会引入 Python/原生 ABI、构建和 encoding 行为变化，扩大变更范围。
-- 使用独立 ONNX 适配器：边界清晰，可以保留原始 ONNX 图契约。
+- 扩展 PyTorch 导出器会让直接量化 ONNX 的代码也要处理 PyTorch 节点命名和 GRU 专用规则。
+- 同时升级 AIMET 还会改变 Python 与原生库之间的 ABI、构建流程和编码行为，扩大本次改动的范围。
+- 独立的 ONNX 适配器可以直接处理原图，保留模型的输入输出约定。
 
 ## 影响与限制
 
