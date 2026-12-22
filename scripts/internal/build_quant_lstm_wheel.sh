@@ -46,6 +46,7 @@ mkdir -p "${OUT_DIR}"
 log "build wheel -> ${OUT_DIR}"
 export RX_MET_QUANT_LSTM_BUILD_DIR="${BUILD_DIR}"
 export RX_MET_ENABLE_CUDA="${ENABLE_CUDA}"
+export RX_MET_ONNXRUNTIME_ROOT="${RX_MET_ONNXRUNTIME_ROOT:-${ROOT}/docker/environment/third_party/onnxruntime}"
 if [[ -n "${CUDA_VARIANT:-}" ]]; then
     export RX_MET_QUANT_LSTM_VERSION="${RX_MET_VERSION:?RX_MET_VERSION is required}+${CUDA_VARIANT}"
 fi

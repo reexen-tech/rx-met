@@ -15,9 +15,7 @@ from aimet_torch.rx_export.export_onnx_json import export_onnx_json
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
 from aimet_torch.v2.nn import compute_encodings
 from aimet_torch.v2.quantsim import QuantizationSimModel
-from tests.support.paths import REPO_ROOT
-
-CONFIG = REPO_ROOT / 'examples/config/base_config.json'
+from tests.support.torch_export import ve_config
 
 
 class GeluModel(nn.Module):
@@ -37,6 +35,11 @@ class GeluModel(nn.Module):
 
 
 class QuantizableGeluTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.config = str(ve_config(tmp.name))
+
     def test_prepared_outputs_and_gradients_match_torch(self):
         for approximate in ('none', 'tanh'):
             for functional in (False, True, 'positional'):
@@ -63,7 +66,7 @@ class QuantizableGeluTest(unittest.TestCase):
                     x = torch.randn(2, 3, 4)
                     def new_sim():
                         return QuantizationSimModel(prepare_model(model), x, quant_scheme='tf',
-                                                    config_file=str(CONFIG))
+                                                    config_file=self.config)
                     sim = new_sim()
                     with torch.no_grad(), compute_encodings(sim.model):
                         sim.model(x)
@@ -114,7 +117,7 @@ class QuantizableGeluTest(unittest.TestCase):
                 torch.testing.assert_close(second(x), first(x), atol=0, rtol=0)
                 # Direct use of the expanded module also remains preparable.
                 root = prepare_model(QuantizableGELU(approximate).eval())
-                sim = QuantizationSimModel(root, x, quant_scheme='tf', config_file=str(CONFIG))
+                sim = QuantizationSimModel(root, x, quant_scheme='tf', config_file=self.config)
                 with torch.no_grad(), compute_encodings(sim.model):
                     sim.model(x)
                 with tempfile.TemporaryDirectory() as directory:
@@ -129,7 +132,7 @@ class QuantizableGeluTest(unittest.TestCase):
                 return self.gelu(x) + self.gelu(x * 10)
         x = torch.randn(2, 4)
         sim = QuantizationSimModel(prepare_model(Reused().eval()), x, quant_scheme='tf',
-                                  config_file=str(CONFIG))
+                                  config_file=self.config)
         with torch.no_grad(), compute_encodings(sim.model):
             sim.model(x)
         from aimet_torch.v2.nn.modules.custom import QuantizedErf

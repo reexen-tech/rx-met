@@ -35,13 +35,16 @@ assert torch.version.cuda == expected['cuda_version']
 from quant_lstm import QuantLSTM, _DEFAULT_CONFIG_PATH
 assert _DEFAULT_CONFIG_PATH.is_file(), _DEFAULT_CONFIG_PATH
 QuantLSTM(4, 8, batch_first=True)
+for guide in ('README.md', 'reference/api.md', 'getting-started.md', 'reference/quant_config.md'):
+    assert (root / 'docs' / guide).is_file(), guide
 from aimet_onnx.rx_ptq import DEFAULT_BASE_CONFIG, DEFAULT_NODE_OVERRIDE_CONFIG
 for path in (DEFAULT_BASE_CONFIG, DEFAULT_NODE_OVERRIDE_CONFIG):
     assert path.is_file(), path
     json.loads(path.read_text())
+    assert path.read_bytes() == (root / 'examples/config' / path.name).read_bytes(), path
 patterns = ('aimet_common/_libpymo*.so', 'aimet_common/libquant_info*.so',
             'aimet_common/libaimet_onnxrt_ops.so', 'gru_interface_binding*.so',
-            'lib/libgru_quant_shared.so', '_quant_lstm*.so')
+            'lib/libquant_gru_shared.so', '_quant_lstm*.so')
 for pattern in patterns:
     libraries = list((root / 'python').glob(pattern))
     assert libraries, pattern

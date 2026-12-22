@@ -32,12 +32,14 @@ class NativeOnnxGruTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="native-onnx-gru-")
         self.addCleanup(self.temporary.cleanup)
         self.path = Path(self.temporary.name)
+        self.base_config = self.path / "base.json"
+        self.base_config.write_text("{}")
         self.index = 0
 
     def sim(self, model, feed):
         self.index += 1
         return pipeline.create_onnx_ptq_sim(model, feed,
-            config_file=None,
+            base_config_file=self.base_config,
             providers=PROVIDERS, work_dir=self.path / str(self.index))
 
     def calibrate(self, sim, feed):

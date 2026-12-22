@@ -42,8 +42,6 @@ from aimet_torch.utils_rx import apply_power_of_2_workflow
 from scripts.validation.kws_ptq_worker import (
     BASE_CONFIG_FILE,
     NODE_OVERRIDE_CONFIG_FILE,
-    PERCENTILE_VALUE,
-    QUANT_SCHEME,
     calibrate_torch,
     evaluate_torch,
 )
@@ -325,8 +323,7 @@ def run(args):
     second = run_onnx_ptq(model_path=first_onnx, calibration_dir=feature_dir / "calib",
         validation_dir=feature_dir / "val", output_dir=args.output_dir / "onnx_ptq",
         filename_prefix="att_mh_rnn_kws", base_config_file=configs[0],
-        node_override_config_file=configs[1], quant_scheme=QUANT_SCHEME,
-        percentile_value=PERCENTILE_VALUE, providers=CUDA_PROVIDERS,
+        node_override_config_file=configs[1], providers=CUDA_PROVIDERS,
         on_evaluation=stage_outputs.__setitem__)
     onnx_ptq_outputs = stage_outputs["ptq"]
     ptq_comparison = compare_output_batches(torch_ptq_outputs, onnx_ptq_outputs)

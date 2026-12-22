@@ -16,7 +16,8 @@ except ImportError as exc:
     ) from exc
 
 here = os.path.abspath(os.path.dirname(__file__))
-SHARED_LIB_NAME = 'libgru_quant_shared.so'
+SHARED_LIB_TARGET = 'quant_gru_shared'
+SHARED_LIB_NAME = f'lib{SHARED_LIB_TARGET}.so'
 SOURCE_LIB = os.path.join(here, 'lib', SHARED_LIB_NAME)
 VERSION_FILE = os.path.join(here, '_version.py')
 ENABLE_CUDA = os.environ.get('RX_MET_ENABLE_CUDA', '1') != '0'
@@ -187,11 +188,12 @@ class BuildExtWithChecks(BuildExtension):
         super().run()
 
 
-onnx_root = os.environ.get('RX_MET_ONNXRUNTIME_ROOT', os.path.join(
-    here, '../../../docker/environment/third_party/onnxruntime'))
-onnx_headers = os.environ.get('QUANT_GRU_ONNXRUNTIME_INCLUDE', os.path.join(onnx_root, 'include'))
+onnx_headers = os.environ.get('QUANT_GRU_ONNXRUNTIME_INCLUDE')
+onnx_root = os.environ.get('RX_MET_ONNXRUNTIME_ROOT')
+if onnx_headers is None and onnx_root:
+    onnx_headers = os.path.join(onnx_root, 'include')
 onnx_extensions = []
-if os.path.isfile(os.path.join(onnx_headers, 'onnxruntime_cxx_api.h')):
+if onnx_headers and os.path.isfile(os.path.join(onnx_headers, 'onnxruntime_cxx_api.h')):
     onnx_extensions.append(CppExtension(
         name='quant_gru_onnx_runtime', sources=['lib/gru_onnx_runtime.cc'],
         include_dirs=[onnx_headers], extra_compile_args=['-std=c++17', '-O2'],
@@ -202,7 +204,7 @@ cpu_extension = CppExtension(
     sources=['lib/gru_interface_binding.cc'],
     include_dirs=[os.path.join(here, '../include')],
     define_macros=[('RX_MET_CPU_ONLY', '1')] + ACTIVATION_MACROS,
-    libraries=['gru_quant_shared'],
+    libraries=[SHARED_LIB_TARGET],
     library_dirs=[os.path.dirname(SOURCE_LIB)],
     extra_compile_args=['-std=c++17', '-O3', '-fopenmp', '-Wno-unused-variable'],
     extra_link_args=['-fopenmp', '-Wl,-rpath,$ORIGIN/lib'],
@@ -216,10 +218,10 @@ setup(
     ext_modules=([cpu_extension] if not ENABLE_CUDA else [
         CUDAExtension(
             name='gru_interface_binding',
-            sources=['lib/gru_interface_binding.cc'],
+            sources=['lib/gru_interface_binding.cc', 'lib/mixed.cu'],
             include_dirs=[os.path.join(here, '../include')],
             define_macros=ACTIVATION_MACROS,
-            libraries=['gru_quant_shared'],
+            libraries=[SHARED_LIB_TARGET, 'cublas'],
             library_dirs=[os.path.join(here, 'lib')],
             extra_compile_args={
                 'cxx': [

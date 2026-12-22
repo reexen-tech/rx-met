@@ -11,9 +11,10 @@
 | `environment/load.sh` | 校验并导入指定环境归档 |
 | `release/build.sh` | 构建应用包并离线安装自检；`--with-env` 可附带 runtime 归档 |
 | `release/verify_bundle.sh` | 验收安装目录，CPU 检查 PTQ，CUDA 通过 `--gpu` 启用 GPU 验证 |
+| `release/verify_kws_example.sh`、`release/verify_onnx_ptq_example.sh` | 在目标 GPU 上用真实数据[验证示例](../docs/development/release.md#验证)，必填 `--base-config`，按需传入 `--node-override-config` |
 
-完整顺序和参数见[应用包发布](../docs/Release_packaging.md)与
-[公共环境](../docs/Shared_environment.md)。
+完整顺序和参数见[应用包发布](../docs/development/release.md)与
+[公共环境](../docs/development/environment.md)。
 
 ## 模型制品验收
 
@@ -64,7 +65,8 @@ python3 scripts/validation/verify_examples_cpu_gpu.py --rnn-type gru \
   --output-dir output/gru_cpu_gpu_comparison
 ```
 
-脚本通过验证驱动调用量化库，在两种设备上运行 Torch PTQ，再用 CUDA 侧导出的同一份 ONNX
+对照工具直接调用量化库，固定使用仓库中的[基础配置](../examples/config/base_config.json)和[节点例外](../examples/config/node_override_config.json)。
+它先在两种设备上运行 Torch PTQ，再用 CUDA 侧导出的同一份 ONNX
 和同一组 MFCC 特征运行两次 ONNX PTQ。Torch 在各自设备提取 MFCC，ONNX 的两次运行共用
 CPU 提取的 MFCC。数据和前处理来自 `examples/common/kws_data.py`，模型和检查点定义来自
 `examples/common/kws_model.py`。

@@ -30,6 +30,18 @@ class OnnxConfigurationTest(unittest.TestCase):
         return pipeline.create_onnx_ptq_sim(model, {'x': np.ones((1, 4), dtype=np.float32)},
             config_file=self.fixture.config, quant_scheme='tf', work_dir=self.path / 'activations')
 
+    def test_ptq_entry_points_require_a_json1_file(self):
+        model = fixtures.make_graph()
+        for kwargs in ({}, {"base_config_file": None}, {"config_file": None},
+                       {"node_override_config_file": {}}, {"base_config_file": {}}):
+            with self.subTest(entry="create", kwargs=kwargs), self.assertRaisesRegex(TypeError, "base_config_file"):
+                pipeline.create_onnx_ptq_sim(model, self.feed, **kwargs)
+            with self.subTest(entry="run", kwargs=kwargs), self.assertRaisesRegex(TypeError, "base_config_file"):
+                pipeline.run_onnx_ptq(
+                    model_path=self.path / "model.onnx", calibration_dir=self.path / "calibration",
+                    output_dir=self.path / "output", filename_prefix="model", **kwargs,
+                )
+
     def test_named_config_arguments_and_legacy_aliases_create_the_same_grids(self):
         model = fixtures.make_graph()
         overrides = self.path / "node_override_config.json"
@@ -51,7 +63,8 @@ class OnnxConfigurationTest(unittest.TestCase):
 
         for pair in (
             {"base_config_file": self.config, "config_file": self.config},
-            {"node_override_config_file": overrides, "bitwidth_config_file": overrides},
+            {"base_config_file": self.config, "node_override_config_file": overrides,
+             "bitwidth_config_file": overrides},
         ):
             with self.subTest(arguments=tuple(pair)), self.assertRaisesRegex(TypeError, "Specify only one"):
                 pipeline.create_onnx_ptq_sim(model, self.feed, **pair)
@@ -153,20 +166,19 @@ class OnnxConfigurationTest(unittest.TestCase):
                 sim, _ = self.fixture.sim(bias=False)
                 self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, 4)
 
-    def test_unknown_json2_fields_warn_and_keep_valid_sibling_settings(self):
+    def test_unknown_json2_field_rejects_all_changes_but_retired_alias_warns(self):
         sim, _ = self.fixture.sim()
-        cases = [
-            ('layer_type_config', {'layer_type_config': {'QuantizedLinaer': {'input_bitwidth': 8}}}, {}),
-            ('weigth_bitwidth', {}, {'weigth_bitwidth': 16}),
-        ]
-        for field, extra, node in cases:
-            with self.subTest(field=field), self.assertLogs('rx_met.config', level='WARNING') as logs:
-                self.fixture.apply_config(sim, {**extra, 'layer_name_config': {
-                    'fc': {**node, 'output_bitwidth': 16},
-                }})
-                self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, 16)
-                self.assertEqual(sim.qc_quantize_op_dict['w'].bitwidth, 8)
-            self.assertIn(field, '\n'.join(logs.output))
+        with self.assertRaisesRegex(ValueError, "fc.weigth_bitwidth.*weight_bitwidth"):
+            self.fixture.apply_config(sim, {"layer_name_config": {
+                "fc": {"weigth_bitwidth": 16, "output_bitwidth": 16}}})
+        self.assertEqual(sim.qc_quantize_op_dict["y"].bitwidth, 8)
+        self.assertEqual(sim.qc_quantize_op_dict["w"].bitwidth, 8)
+        with self.assertLogs("rx_met.config", level="WARNING") as logs:
+            self.fixture.apply_config(sim, {"layer_type_config": {"QuantizedLinaer": {"input_bitwidth": 8}},
+                                            "layer_name_config": {"fc": {"output_bitwidth": 16}}})
+        self.assertIn("layer_type_config", "\n".join(logs.output))
+        self.assertEqual(sim.qc_quantize_op_dict["y"].bitwidth, 16)
+        self.assertEqual(sim.qc_quantize_op_dict["w"].bitwidth, 8)
 
     def test_invalid_json2_values_are_rejected_before_applying_valid_siblings(self):
         sim, _ = self.fixture.sim()

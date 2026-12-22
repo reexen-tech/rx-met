@@ -2,6 +2,8 @@
 分阶段量化工具函数
 支持按算子类型进行分阶段量化，包括保存和加载量化参数
 """
+import copy
+from types import SimpleNamespace
 import torch
 import json
 import os
@@ -9,7 +11,7 @@ from typing import Dict, List, Any, Optional, Tuple, Set
 from pathlib import Path
 
 
-from aimet_common.run_context import log_details, log_print as print, logged_operation
+from aimet_common.run_context import get_run, log_details, log_print as print, logged_operation
 
 def _matches_layer_types(module, included=None, excluded=None):
     names = {cls.__name__ for cls in type(module).mro()}
@@ -37,6 +39,8 @@ def save_quantizer_encodings(
     Returns:
         保存的量化参数字典
     """
+    from .rx_grids import verify_grids
+    verify_grids(sim_model)
     encodings_dict = {}
     saved_count = 0
     
@@ -117,7 +121,96 @@ def save_quantizer_encodings(
     return encodings_dict
 
 
-@logged_operation
+class _StageLoad:
+    """Validate detached quantizer slots before publishing any model changes."""
+
+    def __init__(self, model, recurrent, allow_overwrite):
+        self.model = model
+        self.allow_overwrite = allow_overwrite
+        self.modules = {}
+        self.slots = []
+        self.native = {}
+        self.loaded = set()
+        self.originals = {}
+        for name, module in model.named_modules():
+            view = SimpleNamespace()
+            self.modules[name] = view
+            for kind in ("input", "output", "param"):
+                attr = kind + "_quantizers"
+                slots = getattr(module, attr, None)
+                if slots is None:
+                    continue
+                indices = slots.keys() if hasattr(slots, "keys") else range(len(slots))
+                # A shared live object can appear under several checkpoint keys.
+                # Retain every value until the entire group has been checked.
+                pending = {i: slots[i] for i in indices}
+                setattr(view, attr, pending)
+                self.slots.append((name, kind, slots, pending))
+        for name, module, _ in recurrent:
+            # The native loader replaces encoding state, never model weights.
+            candidate = copy.deepcopy(module, {id(p): p for p in module.parameters()})
+            self.modules[name] = candidate
+            self.native[name] = module
+
+    def quantizer(self, name, kind, index):
+        slots = getattr(self.modules[name], kind + "_quantizers")
+        q = slots[index]
+        if q is not None and q not in self.originals:
+            slots[index] = copy.deepcopy(q)
+            self.originals[slots[index]] = q
+        return slots[index]
+
+    def lock(self, q):
+        _set_quantizer_allow_overwrite(q, self.allow_overwrite)
+        self.loaded.add(q)
+
+    def commit(self):
+        from aimet_common.rx_native_grids import locked
+        from .rx_grids import check_equal, frozen, share_grids, sync_native
+        if not self.loaded:
+            return
+        for name, original in self.native.items():
+            candidate = self.modules[name]
+            if candidate not in self.loaded:
+                # GRU deepcopy drops calibrated C++ state. Boundary synchronization
+                # reads that state and publishes replacements on the staged copy.
+                candidate.__dict__ = original.__dict__.copy()
+                continue
+            if locked(original) and not self.allow_overwrite:
+                def document(m):
+                    return m.export_quant_params_to_aimet_format({}, module_name=name, for_onnx=False)
+                if document(original) != document(candidate):
+                    raise ValueError(f"Conflicting locked native grids: {name} in model and checkpoint")
+        for name, kind, slots, pending in self.slots:
+            for i, q in pending.items():
+                old = slots[i]
+                if q in self.loaded and not self.allow_overwrite and frozen(old) and old.is_initialized():
+                    port = f"{name}.{kind}.{i}"
+                    check_equal(port + " in model", old, port + " in checkpoint", q)
+                if q not in self.loaded:
+                    pending[i] = old
+        # Native synchronization can also change a previously unloaded neighbor.
+        for src, i, dst, j in getattr(self.model, "_rx_edges", ()):
+            for name, kind, index, neighbor in ((src, "output", i, dst), (dst, "input", j, src)):
+                if neighbor in self.native and name not in self.native:
+                    slots = getattr(self.modules[name], kind + "_quantizers", {})
+                    if index in slots:
+                        self.quantizer(name, kind, index)
+        share_grids(self.model, modules=self.modules, loaded=self.loaded)
+        affected = sync_native(self.model, modules=self.modules, loaded=self.loaded)
+        for _, _, slots, pending in self.slots:
+            for i, q in pending.items():
+                if q not in self.loaded and q not in affected:
+                    q = self.originals.get(q, q)
+                if slots[i] is not q:
+                    slots[i] = q
+        for name, module in self.native.items():
+            candidate = self.modules[name]
+            if candidate in self.loaded or name in affected:
+                module.__dict__.update(candidate.__dict__)
+
+
+@logged_operation(step=("reload", "加载 PyTorch 量化编码"))
 def load_quantizer_encodings(
     sim_model,
     load_path: str,
@@ -125,7 +218,7 @@ def load_quantizer_encodings(
     exclude_layer_types: Optional[List[str]] = None,
     skip_if_not_found: bool = True,
     verbose: bool = True,
-    allow_overwrite: Optional[bool] = None,
+    allow_overwrite: Optional[bool] = False,
 ) -> Dict[str, Any]:
     """
     从 JSON 文件加载量化参数并应用到模型
@@ -139,8 +232,7 @@ def load_quantizer_encodings(
                            优先级高于 layer_types
         skip_if_not_found: 如果量化器不存在，是否跳过
         verbose: 是否打印详细信息
-        allow_overwrite: 加载后是否允许后续 compute_encodings 覆盖；
-                        设为 False 可锁定已加载量化器
+        allow_overwrite: 分轮加载默认锁定已有编码。True 允许重新校准，None 保留原锁定状态。
     
     Returns:
         加载统计信息
@@ -172,8 +264,10 @@ def load_quantizer_encodings(
     
     from aimet_torch.native_recurrent import named_native_recurrent
     recurrent_modules = list(named_native_recurrent(sim_model))
+    stage = _StageLoad(sim_model, recurrent_modules, allow_overwrite)
     native_recurrent_names = {name for name, _, _ in recurrent_modules}
     for name, module, op in recurrent_modules:
+        module = stage.modules[name]
         if not _matches_layer_types(module, layer_types, exclude_layer_types):
             continue
         target_name = getattr(module, 'aimet_onnx_name', None) or name
@@ -190,6 +284,7 @@ def load_quantizer_encodings(
             skipped_count += 1
             continue
         module.use_quantization = True
+        stage.loaded.add(module)
         if allow_overwrite is not None:
             module.set_quant_params_locked(not allow_overwrite)
         loaded_count += 1
@@ -234,7 +329,7 @@ def load_quantizer_encodings(
                 for idx, item in _iter_io_encoding_items(ports):
                     if idx >= len(quantizers) or quantizers[idx] is None or item is None:
                         continue
-                    q = quantizers[idx]
+                    q = stage.quantizer(mod_name, kind, idx)
                     path = f'activation_encodings.{mod_name}.{kind}.{idx}'
                     item = _activation_port_record(item, source_schema, path)
                     if item is None:
@@ -245,7 +340,7 @@ def load_quantizer_encodings(
                     except (ValueError, RuntimeError, TypeError) as exc:
                         raise ValueError(f'{path}: {exc}') from exc
                     if loaded:
-                        _set_quantizer_allow_overwrite(q, allow_overwrite)
+                        stage.lock(q)
                         loaded_count += 1
                         loaded_types.add(type(module).__name__)
                     else:
@@ -274,12 +369,12 @@ def load_quantizer_encodings(
             if param_name not in module.param_quantizers:
                 skipped_count += 1
                 continue
-            q = module.param_quantizers[param_name]
+            q = stage.quantizer(mod_name, 'param', param_name)
             if q is None:
                 skipped_count += 1
                 continue
             if _apply_aimet_encoding_to_quantizer(q, rmin, rmax, device, enc, verbose):
-                _set_quantizer_allow_overwrite(q, allow_overwrite)
+                stage.lock(q)
                 loaded_count += 1
                 loaded_types.add(type(module).__name__)
             else:
@@ -324,10 +419,10 @@ def load_quantizer_encodings(
         if encoding_info['quantizer_type'] == 'param':
             param_name = encoding_info['param_name']
             if hasattr(module, 'param_quantizers') and param_name in module.param_quantizers:
-                quantizer = module.param_quantizers[param_name]
+                quantizer = stage.quantizer(module_name, 'param', param_name)
                 if quantizer is not None:
                     _apply_encoding_to_quantizer(quantizer, encoding_info)
-                    _set_quantizer_allow_overwrite(quantizer, allow_overwrite)
+                    stage.lock(quantizer)
                     loaded_count += 1
                     loaded_types.add(module_type)
                     with log_details(verbose):
@@ -347,10 +442,10 @@ def load_quantizer_encodings(
             quantizers = getattr(module, f'{kind}_quantizers', [])
             quantizer_idx = encoding_info['quantizer_idx']
             if quantizer_idx < len(quantizers):
-                quantizer = quantizers[quantizer_idx]
+                quantizer = stage.quantizer(module_name, kind, quantizer_idx)
                 if quantizer is not None:
                     _apply_encoding_to_quantizer(quantizer, encoding_info)
-                    _set_quantizer_allow_overwrite(quantizer, allow_overwrite)
+                    stage.lock(quantizer)
                     loaded_count += 1
                     loaded_types.add(module_type)
                     with log_details(verbose):
@@ -378,6 +473,8 @@ def load_quantizer_encodings(
         if skipped_count > 0:
             print(f"   跳过数量: {skipped_count} 个")
     
+    stage.commit()
+    get_run().message(f"编码加载完成 | 加载 {loaded_count} 个量化器 | 跳过 {skipped_count} 个")
     return {
         'loaded': loaded_count,
         'skipped': skipped_count,
@@ -764,6 +861,16 @@ def _set_quantizer_allow_overwrite(quantizer, allow_overwrite: Optional[bool]) -
         quantizer.allow_overwrite(allow_overwrite)
     elif hasattr(quantizer, '_allow_overwrite'):
         quantizer._allow_overwrite = allow_overwrite
+    if not allow_overwrite:
+        if not hasattr(quantizer, "_rx_grad_before_lock"):
+            quantizer._rx_grad_before_lock = {name: p.requires_grad for name, p in quantizer.named_parameters()}
+        quantizer.requires_grad_(False)
+        for p in quantizer.parameters():
+            p.grad = None
+    elif hasattr(quantizer, "_rx_grad_before_lock"):
+        flags = quantizer.__dict__.pop("_rx_grad_before_lock")
+        for name, p in quantizer.named_parameters():
+            p.requires_grad_(flags.get(name, any(flags.values())))
 
 
 def _has_active_quantizers(module) -> bool:

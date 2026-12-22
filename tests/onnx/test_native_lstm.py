@@ -27,12 +27,14 @@ class NativeOnnxLstmTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="native-onnx-lstm-")
         self.addCleanup(self.temporary.cleanup)
         self.path = Path(self.temporary.name)
+        self.base_config = self.path / "base.json"
+        self.base_config.write_text("{}")
         self.index = 0
 
-    def sim(self, model, feed, *, config_file=None):
+    def sim(self, model, feed):
         self.index += 1
         return pipeline.create_onnx_ptq_sim(model, feed,
-            config_file=config_file,
+            base_config_file=self.base_config,
             providers=PROVIDERS, work_dir=self.path / str(self.index))
 
     def calibrate(self, sim, feed, config=None):
@@ -210,9 +212,8 @@ class NativeOnnxLstmTest(unittest.TestCase):
         model.graph.node.append(helper.make_node("Identity", ["cell"], ["cell_copy"], name="cell_copy"))
         model.graph.output.append(helper.make_tensor_value_info("cell_copy", TensorProto.FLOAT, [1, 2, 2]))
         config = {"LSTM_config": {"quant_config": {"operators": {"cell_state": {"bitwidth": 16}}}}}
-        path = self.path / "cell-state.json"
-        path.write_text(json.dumps(config))
-        sim = self.sim(model, feed, config_file=path)
+        self.base_config.write_text(json.dumps(config))
+        sim = self.sim(model, feed)
         # Test propagation through an unquantized view of the native state.
         sim.qc_quantize_op_dict["cell_copy"].enabled = False
         self.calibrate(sim, feed)

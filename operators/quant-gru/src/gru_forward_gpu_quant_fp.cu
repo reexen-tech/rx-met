@@ -40,6 +40,8 @@
 // 使用方式：在编译时定义 -DUSE_SYMMETRIC_QUANTIZATION
 // #define USE_SYMMETRIC_QUANTIZATION
 
+#include "linear_fp.cuh"
+
 namespace kernel {
 
 // ============================================================================
@@ -142,21 +144,11 @@ __device__ __forceinline__ float biasRescaleInline(float gemm_result, float bias
                                                    float inv_div_bias,  // 倒数（1.0f / div_bias）
                                                    float zp_out, QuantBitWidth output_bw,
                                                    uint8_t *keep_gradient = nullptr) {
-    // Step 1: GEMM结果减去零点补偿（已在GEMM空间）
-    float val = gemm_result;
-#ifndef USE_SYMMETRIC_QUANTIZATION
-    val -= W_sum_mul_zp;
+#ifdef USE_SYMMETRIC_QUANTIZATION
+    W_sum_mul_zp = zp_out = 0.f;
 #endif
-
-    // Step 2: bias从scale_bw空间转换到GEMM空间（使用倒数，乘法替代除法）
-    const float bias_term = round_f(bias * inv_div_bias);
-
-    // Step 3: GEMM结果和bias相加（都在GEMM空间），然后一起转换到weight_ih_linear空间
-    const float combined = val + bias_term;
-    float result = mul_round(combined, inv_div_gemm);
-#ifndef USE_SYMMETRIC_QUANTIZATION
-    result += zp_out;
-#endif
+    const float result = linearCode(gemm_result, W_sum_mul_zp, bias, inv_div_bias,
+                                    inv_div_gemm, zp_out);
 
     // 使用模板版本的 clamp_f，内部根据 Training 决定是否使用 mask
     return clamp_f<Training>(result, output_bw, keep_gradient);

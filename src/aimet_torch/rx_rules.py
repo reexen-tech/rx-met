@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -47,6 +48,21 @@ def _arguments(mod, args, kwargs):
 def trace_ports(model):
     """Observe dtypes and tensor shapes during construction-time forwards."""
     traced, shapes, handles = {}, {}, []
+    producers, edges, views = {}, set(), {}
+
+    def base(value):
+        # A full transpose/reshape preserves per-tensor values. Partial views
+        # and in-place changes cannot inherit the originating grid.
+        root = value._base
+        if root is not None and root.numel() == value.numel() and root.dtype == value.dtype:
+            return root
+        return value
+
+    def tensors(values):
+        for i, value in enumerate(values):
+            if isinstance(value, torch.Tensor) and value.is_floating_point():
+                yield i, value
+
     for name, mod in model.named_modules():
         if not (
             hasattr(mod, "input_quantizers") or getattr(mod, "owns_quantization", False)
@@ -56,6 +72,33 @@ def trace_ports(model):
         def capture(m, args, kwargs, output, name=name):
             outs = list(output) if isinstance(output, (tuple, list)) else [output]
             ins = _arguments(m, args, kwargs)
+            if not torch.jit.is_tracing():
+                # Track recurrent states separately from the public tuple's roles.
+                if getattr(m, "owns_quantization", False):
+                    if len(outs) == 2 and isinstance(outs[1], tuple):
+                        outs = [outs[0], *outs[1]]
+                    if len(ins) == 2 and isinstance(ins[1], tuple):
+                        ins = [ins[0], *ins[1]]
+                for i, value in tensors(ins):
+                    root = base(value)
+                    source = producers.get(id(root))
+                    if source and source[0]() is root and (root.is_inference() or source[1] == root._version):
+                        edge = (source[2], source[3], name, i)
+                        edges.add(edge)
+                        if source[4]() is not value:
+                            # A shared per-channel QDQ needs the same broadcast
+                            # shape and the same channel at each storage address.
+                            shape, strides, offset = source[5]
+                            axes = {axis for axis, (size, stride) in enumerate(zip(shape, strides))
+                                    if len(shape) == value.ndim and size == value.size(axis)
+                                    and stride == value.stride(axis) and offset == value.storage_offset()
+                                    and sorted(zip(shape, strides)) == sorted(zip(value.shape, value.stride()))}
+                            views.setdefault(edge, axes).intersection_update(axes)
+                for i, value in tensors(outs):
+                    root = base(value)
+                    version = None if root.is_inference() else root._version
+                    geometry = tuple(value.shape), value.stride(), value.storage_offset()
+                    producers[id(root)] = weakref.ref(root), version, name, i, weakref.ref(value), geometry
             new = (
                 [_floating(x) for x in ins],
                 [_floating(x) for x in outs],
@@ -78,7 +121,7 @@ def trace_ports(model):
 
         handles.append(mod.register_forward_hook(capture, with_kwargs=True))
     try:
-        yield traced, shapes
+        yield traced, shapes, edges, views
     finally:
         for handle in handles:
             handle.remove()
@@ -140,12 +183,25 @@ def _cast_outputs(mod, args, output):
     return output
 
 
+def registered_operator_types(*, builtins_only=False):
+    from aimet_torch.v2.nn import QuantizationMixin
+    from aimet_torch.v2.nn.fake_quant import _legacy_impl
+
+    return {_operator_type(cls) for registry in (QuantizationMixin, _legacy_impl.FakeQuantizationMixin)
+            for source, cls in registry.cls_to_qcls.items()
+            if not builtins_only or source.__module__.startswith(("torch.nn.", "aimet_torch."))}
+
+
 def _onnx_type(module):
-    for cls in type(module).__mro__:
+    return _operator_type(type(module))
+
+
+def _operator_type(module_type):
+    for cls in module_type.__mro__:
         names = map_torch_types_to_onnx.get(cls)
         if names:
             return names[0]
-    return type(module).__name__.removeprefix("Quantized")
+    return module_type.__name__.removeprefix("Quantized")
 
 
 def _make_grid(module, role, original, fields, default_bw, scheme=None, percentile=None,
@@ -252,7 +308,9 @@ def apply_rules(model, rules, *, verbose=False):
     traced = getattr(model, "_rx_port_roles", {})
     shapes = getattr(model, "_rx_port_shapes", {})
     native = {name: (mod, kind) for name, mod, kind in named_native_recurrent(model)}
+    builtins = registered_operator_types(builtins_only=True)
     changes, native_updates, policies, report = [], [], [], {}
+    bias_policies = []
     stats = dict(
         conv_count=0,
         linear_count=0,
@@ -287,9 +345,19 @@ def apply_rules(model, rules, *, verbose=False):
             "data" if i >= len(input_data) or input_data[i] else "control"
             for i in range(len(ins))
         ]
+        for index in getattr(mod, "_rx_parameter_inputs", ()):
+            roles[index] = "parameter"
         typ = _onnx_type(mod)
         fused = getattr(mod, "_rx_fused_ports", ())
-        node = rules.resolve(name, typ, roles, keys)
+        convolution = isinstance(mod, torch.nn.modules.conv._ConvNd)
+        group_type = None
+        if convolution:
+            group_type = "ConvTranspose" if mod.transposed else "Conv"
+        node = rules.resolve(
+            name, typ, roles, keys, builtin=typ in builtins, group_type=group_type,
+            groups=mod.groups if convolution else 1,
+            in_channels=mod.in_channels if convolution else None,
+        )
         for side, index in fused:
             validate_fused_port(name, side, index, node, rules.base_path)
         previous = getattr(mod, "_rx_applied_node_rules", None)
@@ -299,26 +367,38 @@ def apply_rules(model, rules, *, verbose=False):
         new_in, new_out, new_params = [], [], {}
         entry = {
             "type": typ,
+            "op_group": node.op_group,
             "match": node.match,
             "sources": node.sources,
             "inputs": [],
             "outputs": [],
             "params": {},
+            "excluded_ports": {},
         }
         fp_in, fp_out = [], []
         for side, slots, base, formats, policy, new in (
             ("input", ins, originals[0], node.inputs, fp_in, new_in),
             ("output", outs, originals[1], [node.output] * len(outs), fp_out, new_out),
         ):
-            flags = input_data if side == "input" else output_data
             for i in range(len(slots)):
-                data = i >= len(flags) or flags[i]
+                data = roles[i] == "data" if side == "input" else i >= len(output_data) or output_data[i]
                 f = formats[i] if data else {}
                 # Eval Dropout is an identity and has no node to own encodings on export.
                 identity_port = (
                     isinstance(mod, torch.nn.modules.dropout._DropoutNd)
                     and base[i] is None
                 )
+                reason = None
+                if (side, i) in fused:
+                    reason = "fused"
+                elif identity_port:
+                    reason = "identity"
+                elif not data:
+                    reason = roles[i] if side == "input" else "control"
+                elif name in traced and i >= len(input_data if side == "input" else output_data):
+                    reason = "absent"
+                if reason:
+                    entry["excluded_ports"][f"{side}.{i}"] = reason
                 previous_fields = (previous.inputs[i] if side == "input" else previous.output) if previous else None
                 grid, axis = None, None
                 if data and (side, i) not in fused and not identity_port:
@@ -357,6 +437,8 @@ def apply_rules(model, rules, *, verbose=False):
                         port["channel_axis"] = axis
                 entry[side + "s"].append(port)
         for role, f in node.params.items():
+            if ("param", role) in fused:
+                entry["excluded_ports"][f"param.{role}"] = "fused"
             grid = (
                 None
                 if ("param", role) in fused
@@ -373,6 +455,7 @@ def apply_rules(model, rules, *, verbose=False):
                                   dtype=("INT" if grid.signed else "UINT") + str(grid.bitwidth))
             entry["params"][role] = actual
         changes.append((mod, originals, node, new_in, new_out, new_params))
+        bias_policies.append((name, typ, node))
         policies.append((mod, fp_in, fp_out))
         report[name] = entry
         if node.disabled:
@@ -391,6 +474,7 @@ def apply_rules(model, rules, *, verbose=False):
         if stat:
             stats[stat + "_count"] += 1
     rules.finish()
+    rules.validate_bias_alignment(bias_policies)
     for mod, originals, node, ins, outs, params in changes:
         mod._rx_rule_origins = originals
         mod._rx_applied_node_rules = node

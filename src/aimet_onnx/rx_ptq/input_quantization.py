@@ -113,8 +113,12 @@ class InputQuantizationSim(QuantizationSimModel):
                     if name in raw_inputs:
                         runtime.input[index] = raw_inputs[name]
         pending = []
+        attribute_nodes = {name for name, _ in self._input_roles.attribute_ports}
         for node in original_nodes:
-            if not is_compute_op(node.op_type) or node.name in getattr(self, "_rx_native_recurrent", {}):
+            # Unfolded data inputs still need local grids on shared branches.
+            if not is_compute_op(node.op_type) and node.name not in attribute_nodes:
+                continue
+            if node.name in getattr(self, "_rx_native_recurrent", {}):
                 continue
             shared = None
             for index, name in enumerate(node.input):

@@ -45,6 +45,17 @@ class Affine(nn.Module):
         return x * self.weight.view(1, -1, 1, 1) + self.bias.view(1, -1, 1, 1)
 
 
+class CustomParameters(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.mean_weight = nn.Parameter(torch.tensor([.1, .2, .3]))
+        self.var_weight = nn.Parameter(torch.tensor([.5, .6, .7]))
+        self.bias1 = nn.Parameter(torch.tensor([.4, .5, .6]))
+
+    def forward(self, x):
+        return (x - self.mean_weight) * self.var_weight + self.bias1
+
+
 class SchemeModel(nn.Module):
     def __init__(self):
         super().__init__()
@@ -57,6 +68,49 @@ class SchemeModel(nn.Module):
 
 
 class FxParameterQuantizationTest(unittest.TestCase):
+    def test_unknown_parameter_owner_does_not_guess_roles(self):
+        from aimet_torch import rx_quant as api
+        from aimet_common.rx_report import operator_snapshot, _coverage
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "base.json"
+            path.write_text(json.dumps({
+                "defaults": {"params": {"weight": {"is_quantized": False},
+                                         "bias": {"is_quantized": False},
+                                         "var_weight": {"is_quantized": False}}},
+                "op_group": {"TE": {"is_quantized": True}, "VE": {"is_quantized": False}},
+            }))
+            x = torch.randn(2, 3)
+            prepared = prepare_model(nn.Sequential(CustomParameters()).eval())
+            with self.assertLogs("rx_met.config", level="WARNING") as log:
+                sim = api.QuantizationSimModel(prepared, x, base_config_file=path)
+            self.assertIn("无法判断 TE/VE", "\n".join(log.output))
+            message, = [s for s in log.output if "无法判断 TE/VE" in s and "bias1" in s]
+            hint = json.loads(message.split("示例：", 1)[1])
+            self.assertEqual(hint, {"layer_name_config": {"0": {"is_quantized": False}}})
+            owner = sim.model.get_submodule("0")
+            self.assertIsNone(owner.param_quantizers["var_weight"])
+            self.assertIsNotNone(owner.param_quantizers["mean_weight"])
+            self.assertIsNotNone(owner.param_quantizers["bias1"])
+            api.compute_encodings(sim, [x])
+            entries = operator_snapshot(sim)
+            entry = entries["0"]
+            self.assertEqual(entry["op_group"], "UNKNOWN")
+            self.assertEqual(entry["json2_key"], "0")
+            self.assertEqual(entry["status"], "PARTIAL")
+            self.assertEqual(entry["sources"]["params"]["bias1"]["is_quantized"], "frontend")
+            self.assertTrue(entry["params"]["bias1"]["is_quantized"])
+            coverage = _coverage(entries)
+            self.assertEqual(coverage["points"]["other_params"]["enabled"], 2)
+            self.assertEqual(coverage["points"]["other_params"]["disabled"], 1)
+            self.assertEqual(coverage["excluded"]["parameter"], 3)
+            api.apply_node_override_config(sim, {"layer_name_config": {
+                entry["json2_key"]: {"params": {"bias1": {"is_quantized": False}}}}}, verbose=False)
+            self.assertIsNone(owner.param_quantizers["bias1"])
+            self.assertIsNotNone(owner.param_quantizers["mean_weight"])
+            api.apply_node_override_config(sim, hint, verbose=False)
+            self.assertTrue(all(q is None for q in owner.param_quantizers.values()))
+
     def test_auto_created_parameters_follow_selected_scheme(self):
         cases = (
             ('tf', MinMaxEncodingAnalyzer),
@@ -127,12 +181,12 @@ class FxParameterQuantizationTest(unittest.TestCase):
                         if dtype == QuantizationDataType.float:
                             self.assertTrue(all(not p.requires_grad for p in q.parameters()))
 
-    def make_sim(self, quant_scheme='tf'):
+    def make_sim(self, quant_scheme='tf', config=CONFIG):
         torch.manual_seed(42)
         self.x = torch.randn(2, 3, 4, 4)
         self.fp = Model().eval()
         sim = QuantizationSimModel(prepare_model(copy.deepcopy(self.fp)), self.x,
-                                  quant_scheme=quant_scheme, config_file=str(CONFIG))
+                                  quant_scheme=quant_scheme, config_file=str(config))
         if quant_scheme == 'percentile':
             sim.set_percentile_value(99.99)
         with torch.no_grad(), compute_encodings(sim.model):
@@ -259,9 +313,13 @@ class FxParameterQuantizationTest(unittest.TestCase):
             torch.testing.assert_close(fresh.model(self.x), expected, rtol=0, atol=0)
 
     def test_export_preserves_parameter_encodings_and_reload(self):
-        sim = self.make_sim()
-        expected = sim.model(self.x).detach()
         with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 've.json'
+            recipe = json.loads(Path(CONFIG).read_text())
+            recipe['op_group']['VE']['is_quantized'] = True
+            config.write_text(json.dumps(recipe))
+            sim = self.make_sim(config=config)
+            expected = sim.model(self.x).detach()
             graph_path, encoding_path = export_onnx_json(sim, directory, 'bn', tuple(self.x.shape))
             graph = onnx.load(graph_path)
             self.assertNotIn('rx_met.parameter_calibration', {entry.key for entry in graph.metadata_props})
@@ -272,21 +330,23 @@ class FxParameterQuantizationTest(unittest.TestCase):
             for node in graph.graph.node:
                 if node.op_type in ('Mul', 'Add') and len(node.input) > 1 and node.input[1] in ['bn.weight', 'bn.bias']:
                     self.assertNotIn('1', enc['activation_encodings'][node.name]['input'])
-            fresh = self.make_sim()
+            fresh = self.make_sim(config=config)
             load_quantizer_encodings(fresh.model, encoding_path, skip_if_not_found=False,
                                      allow_overwrite=False, verbose=False)
             torch.testing.assert_close(fresh.model(self.x), expected, atol=1e-6, rtol=1e-5)
 
     def test_percentile_parameters_match_onnx_without_metadata_override(self):
         from aimet_onnx.rx_ptq import pipeline
+        from tests.support.torch_export import ve_config
 
-        sim = self.make_sim(quant_scheme='percentile')
         with tempfile.TemporaryDirectory() as directory:
+            config = ve_config(directory)
+            sim = self.make_sim(quant_scheme='percentile', config=config)
             onnx_path, _ = export_onnx_json(sim, directory, 'bn', tuple(self.x.shape))
             model = onnx.load(onnx_path)
             self.assertNotIn('rx_met.parameter_calibration', {entry.key for entry in model.metadata_props})
             feeds = {'input': self.x.numpy()}
-            other = pipeline.create_onnx_ptq_sim(model, feeds, config_file=str(CONFIG), quant_scheme='percentile')
+            other = pipeline.create_onnx_ptq_sim(model, feeds, config_file=str(config), quant_scheme='percentile')
             other.set_percentile_value(99.99)
             other.compute_encodings([feeds])
             for key in ('weight', 'bias'):
@@ -295,4 +355,4 @@ class FxParameterQuantizationTest(unittest.TestCase):
             pipeline.apply_power_of_2_workflow(other, align_bias_scale=False, verbose=False)
             artifacts = pipeline.export_onnx_json(other, model, Path(directory) / 'second', 'bn')
             pipeline.verify_onnx_ptq_artifacts(artifacts, feeds, other.session.run(None, feeds),
-                config_file=str(CONFIG), quant_scheme='percentile')
+                config_file=str(config), quant_scheme='percentile')

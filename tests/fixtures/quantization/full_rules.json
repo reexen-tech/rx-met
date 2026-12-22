@@ -1,0 +1,369 @@
+{
+  "description": "用于验证省略字段与显式 null 等价的测试配置。旧版基础配置的可继承字段全部展开。",
+  "defaults": {
+    "calibration": {
+      "common": "method 选择校准方法。percentile 按百分位截断极值，min_max 使用观测范围，tf 是 min_max 的别名，tf_enhanced 使用增强型统计。仅 percentile 使用 percentile_value，取值 50 到 100，默认 99.99。",
+      "method": "percentile",
+      "percentile_value": 99.99
+    },
+    "power_of_2": {
+      "common": "enabled 为 true 时将整数 scale 转为 2 的幂，false 时跳过。method 可选 cover_range（优先覆盖原范围）或 round（就近取整）。tolerance 仅用于 cover_range，填写非负有限数，0.02 表示 2% 容差。",
+      "enabled": true,
+      "method": "cover_range",
+      "tolerance": 0.02
+    },
+    "bias_alignment": {
+      "common": "enabled 为 true 时按最终输入与权重 scale 的乘积对齐普通层 bias，false 时保留独立网格。bitwidth 为对齐后的有符号位宽，可填 2 到 32 的整数。独立校准位宽由 params.bias.bitwidth 控制。",
+      "enabled": true,
+      "bitwidth": 32
+    },
+    "common": "全局默认值、算子类型规则和节点例外按字段依次覆盖。null 表示继承前一级规则。",
+    "activations": {
+      "common": "输入和输出分别设置。is_*_quantized 为 true 时启用整数量化，false 时由 unquantized_input_dtype 或 unquantized_output_dtype 选择浮点格式，可填 float32、float16 或 bfloat16。*_bitwidth 可填 2 到 32 的整数。*_signed、*_symmetric、*_per_channel_quantization 分别控制有符号、对称、逐通道量化，可填 true 或 false。*_channel_axis 指定逐通道的维度，-1 表示末维。",
+      "is_input_quantized": true,
+      "is_output_quantized": true,
+      "input_bitwidth": 8,
+      "output_bitwidth": 8,
+      "input_signed": true,
+      "output_signed": true,
+      "input_symmetric": true,
+      "output_symmetric": true,
+      "input_per_channel_quantization": false,
+      "output_per_channel_quantization": false,
+      "input_channel_axis": -1,
+      "output_channel_axis": -1,
+      "unquantized_input_dtype": "float32",
+      "unquantized_output_dtype": "float32"
+    },
+    "params": {
+      "weight": {
+        "common": "is_quantized 控制整数量化，signed 控制有符号整数，is_symmetric 控制对称量化，per_channel_quantization 控制逐通道量化。开关可填 true 或 false，bitwidth 可填 2 到 32 的整数。bias 同样适用。",
+        "is_quantized": true,
+        "bitwidth": 8,
+        "signed": true,
+        "is_symmetric": true,
+        "per_channel_quantization": true
+      },
+      "bias": {
+        "common": "按自身配置校准已启用的 bias。目标后端需要对齐到累加器网格时，可在校准后对齐到输入和权重 scale 的乘积。",
+        "is_quantized": true,
+        "bitwidth": 8,
+        "signed": true,
+        "is_symmetric": true,
+        "per_channel_quantization": true
+      }
+    }
+  },
+  "op_group": {
+    "common": "is_quantized 为 false 时默认关闭组内普通算子的输入、输出和参数量化，true 或 null 沿用 defaults。op_type 和 JSON2 可逐项覆盖。TE 包含普通卷积、MatMul 和 Gemm，深度卷积及其他普通算子归 VE。",
+    "TE": {"is_quantized": null},
+    "VE": {"is_quantized": null}
+  },
+  "op_type": {
+    "Add": {
+      "common": "输入位宽、符号、逐通道开关和通道轴可以按端口写成列表，null 保留该端口的继承值。普通激活逐通道用于模拟评估。",
+      "is_input_quantized": null,
+      "is_output_quantized": null,
+      "input_bitwidth": null,
+      "output_bitwidth": null,
+      "input_signed": null,
+      "output_signed": null,
+      "input_symmetric": null,
+      "output_symmetric": null,
+      "input_per_channel_quantization": null,
+      "output_per_channel_quantization": null,
+      "input_channel_axis": null,
+      "output_channel_axis": null,
+      "unquantized_input_dtype": null,
+      "unquantized_output_dtype": null
+    },
+    "Conv": {
+      "is_input_quantized": null,
+      "is_output_quantized": null,
+      "input_bitwidth": null,
+      "output_bitwidth": null,
+      "input_signed": null,
+      "output_signed": null,
+      "input_symmetric": null,
+      "output_symmetric": null,
+      "input_per_channel_quantization": null,
+      "output_per_channel_quantization": null,
+      "input_channel_axis": null,
+      "output_channel_axis": null,
+      "unquantized_input_dtype": null,
+      "unquantized_output_dtype": null,
+      "params": {
+        "weight": {
+          "is_quantized": null,
+          "bitwidth": null,
+          "signed": null,
+          "is_symmetric": null,
+          "per_channel_quantization": null
+        },
+        "bias": {
+          "is_quantized": null,
+          "bitwidth": null,
+          "signed": null,
+          "is_symmetric": null,
+          "per_channel_quantization": null
+        }
+      }
+    },
+    "BatchNormalization": {
+      "common": "这两个角色用于仍保留独立统计量网格的 ONNX BatchNormalization。null 继承同角色的全局设置，缺省时由前端决定。",
+      "params": {
+        "running_mean": {
+          "is_quantized": null,
+          "bitwidth": null,
+          "signed": null,
+          "is_symmetric": null,
+          "per_channel_quantization": null
+        },
+        "running_var": {
+          "is_quantized": null,
+          "bitwidth": null,
+          "signed": null,
+          "is_symmetric": null,
+          "per_channel_quantization": null
+        }
+      }
+    },
+    "Gemm": {
+      "common": "线性计算输出也用于 GRU 和 LSTM 的两条线性分支。",
+      "input_bitwidth": null,
+      "output_bitwidth": null,
+      "input_signed": null,
+      "output_signed": null,
+      "input_symmetric": null,
+      "output_symmetric": null
+    },
+    "Sigmoid": {
+      "common": "门控 Sigmoid 的输出范围为 0 到 1，默认使用无符号整数。",
+      "input_bitwidth": null,
+      "output_bitwidth": null,
+      "input_signed": null,
+      "output_signed": false,
+      "input_symmetric": null,
+      "output_symmetric": null
+    },
+    "Tanh": {
+      "common": "用于候选状态的激活，以及 LSTM 细胞状态的 Tanh 输出。",
+      "input_bitwidth": null,
+      "output_bitwidth": null,
+      "input_signed": null,
+      "output_signed": null,
+      "input_symmetric": null,
+      "output_symmetric": null
+    },
+    "Mul": {
+      "common": "输出规则也用于 GRU 的三个乘积。",
+      "input_bitwidth": null,
+      "output_bitwidth": null,
+      "input_signed": null,
+      "output_signed": null,
+      "input_symmetric": null,
+      "output_symmetric": null
+    }
+  },
+  "GRU_config": {
+    "common": "应用于所有 GRU 实例。quantization_config 设置整层启停和缩放策略，operator_config 设置各量化点。",
+    "quantization_config": {
+      "is_quantized": null,
+      "power_of_2": {
+        "common": "null 跟随 defaults.power_of_2，整网校准后统一转换。显式 enabled 控制原生校准时是否提前使用 Po2，不能关闭后续整网转换。method 可选 cover_range 或 round，tolerance 为非负有限数。",
+        "enabled": null,
+        "method": null,
+        "tolerance": null
+      }
+    },
+    "operator_config": {
+      "common": "null 继承对应算子的 op_type 和 defaults。signed 为 true 时使用有符号整数，false 时使用无符号整数。granularity 可选 per_tensor、per_gate 或 per_channel，null 按 per_channel_quantization 选择逐通道或逐张量。",
+      "input": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "output": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "weight_ih": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null,
+        "granularity": null
+      },
+      "weight_hh": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null,
+        "granularity": null
+      },
+      "bias": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null,
+        "granularity": null
+      },
+      "weight_ih_linear": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "weight_hh_linear": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "update_gate_input": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "update_gate_output": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "reset_gate_input": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "reset_gate_output": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "new_gate_input": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "new_gate_output": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "mul_reset_hidden": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "mul_old_contribution": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      },
+      "mul_new_contribution": {
+        "bitwidth": null,
+        "is_symmetric": null,
+        "signed": null
+      }
+    }
+  },
+  "LSTM_config": {
+    "common": "应用于所有 LSTM 实例。cell_state 是原生内部状态，可在 operator_config 中单独设置位宽。",
+    "quantization_config": {
+      "is_quantized": null,
+      "power_of_2": {
+        "common": "null 跟随 defaults.power_of_2，整网校准后统一转换。显式 enabled 控制原生校准时是否提前使用 Po2，不能关闭后续整网转换。method 可选 cover_range 或 round，tolerance 为非负有限数。",
+        "enabled": null,
+        "method": null,
+        "tolerance": null
+      }
+    },
+    "operator_config": {
+      "common": "null 继承对应算子的 op_type 和 defaults。signed 为 true 时使用有符号整数，false 时使用无符号整数。granularity 可选 per_tensor、per_gate 或 per_channel，null 按 per_channel_quantization 选择逐通道或逐张量。",
+      "input": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "output": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "cell_state": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "weight_ih": {
+        "bitwidth": null,
+        "granularity": null
+      },
+      "weight_hh": {
+        "bitwidth": null,
+        "granularity": null
+      },
+      "bias": {
+        "bitwidth": null,
+        "granularity": null
+      },
+      "weight_ih_linear": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "weight_hh_linear": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "input_gate_input": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "forget_gate_input": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "cell_gate_input": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "output_gate_input": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "input_gate_output": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "forget_gate_output": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "cell_gate_output": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "output_gate_output": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      },
+      "cell_tanh_output": {
+        "bitwidth": null,
+        "signed": null,
+        "is_symmetric": null
+      }
+    }
+  },
+  "supergroups": [
+    {
+      "common": "按图连线依次填写算子类型。命中后关闭组内相连端口的量化点，组边界按各端口规则处理。null 表示未设置模式。",
+      "op_list": null
+    }
+  ]
+}

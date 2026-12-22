@@ -25,8 +25,11 @@ def attach_simulation_metadata(model, sim, bindings, rules):
         "version": 1,
         "bindings": bindings,
         "rules": rules,
+        "effective_config": getattr(sim, "_rx_effective_config", None),
         "param_type": str(sim._param_type),
         "activation_type": str(sim._activation_type),
+        "quant_scheme": getattr(sim, "_rx_calibration_scheme", None),
+        "percentile_value": getattr(sim, "_percentile_value", None),
         "port_exclusions": export_port_exclusions(sim),
         "disabled_quantizers": overrides.get("disabled_quantizers", []),
     }
@@ -62,9 +65,14 @@ def _load_grid(name, quantizer, record):
             if params is None or params.channel_axis is None:
                 raise ValueError(f"{name}: no parameter channel axis for a per-channel grid")
             axis = record.get("axis", record.get("quantized_dimension"))
-            if axis is not None:
+            legacy_groups = params.output_groups > 1 and np.size(grid.scale) == params.tensor_shape[1]
+            if axis is not None or legacy_groups:
                 quantizer.tensor_quantizer_params = copy.copy(params)
+            if axis is not None:
                 quantizer.tensor_quantizer_params.channel_axis = axis
+            if legacy_groups:
+                quantizer.tensor_quantizer_params.output_groups = 1
+                quantizer.quant_info.blockSize = 0
         quantizer.enable_per_channel_quantization(kind == "PER_CHANNEL")
 
         scales, offsets = np.broadcast_arrays(grid.scale, grid.additive_offset(index_domain=True))

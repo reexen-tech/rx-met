@@ -126,6 +126,7 @@ def verify_native_po2(targets):
         entry = activations.get(name)
         validate_native_recurrent_encoding_coverage(
             entry, op.onnx_type, bidirectional=module.bidirectional, name=name,
+            expected_disabled=getattr(module, "_rx_disabled_points", ()),
         )
         directions = ("internal_ops", "internal_ops_reverse")[:2 if module.bidirectional else 1]
         parameters = document.get("param_encodings", {})
@@ -222,6 +223,7 @@ def recurrent_export_mode(sim_model, original_model, opset):
 
 def export_recurrent_encodings(model, onnx_path, encodings_path):
     """Merge native encodings and run operator-owned ONNX normalization."""
+    from aimet_common.compiler_graph_validation import validate_native_recurrent_encoding_coverage
     modules = list(named_native_recurrent(model))
     if not modules:
         return
@@ -234,6 +236,11 @@ def export_recurrent_encodings(model, onnx_path, encodings_path):
             raise RuntimeError(f"{op.module_type.__name__} is not calibrated: {name}")
         if module.use_quantization:
             module.export_quant_params_to_aimet_format(encodings, module_name=name)
+            validate_native_recurrent_encoding_coverage(
+                encodings["activation_encodings"][name], op.onnx_type,
+                bidirectional=module.bidirectional, name=name,
+                expected_disabled=getattr(module, "_rx_disabled_points", ()),
+            )
         elif name not in excluded_layers:
             excluded_layers.append(name)
         registrations[op.package] = op

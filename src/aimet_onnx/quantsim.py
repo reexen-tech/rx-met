@@ -323,6 +323,8 @@ def compute_encodings(sim: "QuantizationSimModel"):
         ...     for input in dataset:
         ...         _ = sim.session.run(None, {"input": input})
     """
+    if hasattr(sim, "_rx_quantization_rules"):
+        sim._rx_quantization_rules.log_check(sim)
     with contextlib.ExitStack() as stack:
         if getattr(sim, "_rx_rounding_active", False):
             from .rx_ptq.rules import set_float_rounding
@@ -357,6 +359,7 @@ def compute_encodings(sim: "QuantizationSimModel"):
             ):
                 qc_op.compute_encodings()
             qc_op.op_mode = OpMode.quantizeDequantize
+
 
 
 # pylint: disable=missing-class-docstring, too-many-arguments, too-many-locals, too-many-instance-attributes
@@ -398,7 +401,9 @@ class QuantizationSimModel:
         from aimet_common.rx_config import AimetConfigPath, QuantizationRules, resolve_json1_path
 
         rules = (None if isinstance(config_file, AimetConfigPath)
-                 else QuantizationRules(resolve_json1_path(config_file)))
+                 else QuantizationRules(resolve_json1_path(config_file), operator_types=(
+                     n.op_type for n in (model.graph if isinstance(model, ModelProto) else model.graph()).node
+                 )))
         if isinstance(quant_scheme, str):
             quant_scheme = QuantScheme.from_str(quant_scheme)
 
@@ -492,6 +497,11 @@ class QuantizationSimModel:
             quantsim_configurator = self._add_configuration_(graph_file)
         self._hw_version = quantsim_configurator._get_hw_version()
         self._rx_fused_ports = quantsim_configurator.fused_ports
+        self._rx_shared_activation_conflicts = {
+            name for name, q in self.qc_quantize_op_dict.items()
+            if q in quantsim_configurator.shared_activation_conflicts
+        }
+        self._rx_port_defaults = quantsim_configurator.activation_port_defaults
         self._supported_kernels = quantsim_configurator.get_supported_kernels()
         self._op_to_supported_kernel = (
             quantsim_configurator.get_op_to_supported_kernels()
@@ -880,6 +890,12 @@ class QuantizationSimModel:
             channel_axis, block_axis = self._get_quantization_axes(op)
             tensor_quantizer_params.channel_axis = channel_axis
             tensor_quantizer_params.block_axis = block_axis
+            if op.type == "ConvTranspose" and len(param_shape) >= 3:
+                node = op.get_module()
+                groups = next((a.i for a in node.attribute if a.name == "group"), 1)
+                if groups <= 0 or param_shape[0] % groups:
+                    raise ValueError(f"{param_name}: invalid ConvTranspose group={groups} for {param_shape}")
+                tensor_quantizer_params.output_groups = groups
 
         return tensor_quantizer_params
 

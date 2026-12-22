@@ -117,6 +117,26 @@ class PublicRulesTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"JSON2\.layer_name_config\.unused.*" + message):
                     QuantizationRules(None, {"layer_name_config": {"unused": rule}})
 
+    def test_workflow_options_validate_json_values(self):
+        rules = QuantizationRules({
+            "calibration": {"scheme": "percentile", "percentile_value": 97},
+            "power_of_2": {"method": "round", "tolerance": 0.0},
+            "bias_alignment": {"bitwidth": 24},
+        })
+        self.assertEqual(rules.calibration, {"scheme": "percentile", "percentile_value": 97})
+        self.assertEqual(rules.power_of_2, {"method": "round", "tolerance": 0.0})
+        self.assertEqual(rules.bias_alignment, {"bitwidth": 24})
+        for section, field, value in (
+            ("calibration", "scheme", "unknown"),
+            ("calibration", "percentile_value", 42),
+            ("power_of_2", "method", "unknown"),
+            ("power_of_2", "tolerance", -0.1),
+            ("bias_alignment", "bitwidth", 33),
+        ):
+            with self.subTest(section=section, field=field), self.assertRaisesRegex(
+                    ValueError, rf"JSON1\.{section}\.{field}"):
+                QuantizationRules({section: {field: value}})
+
     def test_null_floating_dtype_inherits_the_global_setting(self):
         rules = QuantizationRules({
             "defaults": {"activations": {"unquantized_input_dtype": "bfloat16"}},
@@ -125,27 +145,24 @@ class PublicRulesTest(unittest.TestCase):
         node = rules.resolve("conv", "Conv", ["data"])
         self.assertEqual(node.inputs[0]["unquantized_dtype"], "bfloat16")
 
-    def test_warning_retains_sibling_and_skips_empty_exact(self):
-        with self.assertLogs("rx_met.config", "WARNING") as log:
-            rules = QuantizationRules(
-                {
-                    "defaults": {"activations": {"input_bitwidth": 8}},
-                    "op_type": {"Add": {"input_bitwdith": 13, "output_bitwidth": 16}},
-                },
-                {
-                    "layer_name_config": {
-                        "add0": {"typo": None},
-                        "add*": {"input_bitwidth": 4},
-                    }
-                },
-            )
-            node = rules.resolve("add0", "Add", ["data", "data"])
+    def test_typos_are_errors_and_empty_exact_rules_still_fall_back(self):
+        base = {"defaults": {"activations": {"input_bitwidth": 8}},
+                "op_type": {"Add": {"input_bitwdith": 13, "output_bitwidth": 16}}}
+        with self.assertRaisesRegex(ValueError, "Add.input_bitwdith.*input_bitwidth"):
+            QuantizationRules(base)
+        del base["op_type"]["Add"]["input_bitwdith"]
+        nodes = {"layer_name_config": {"add0": {"typo": None}, "add*": {"input_bitwidth": 4}}}
+        with self.assertRaisesRegex(ValueError, "add0.typo"):
+            QuantizationRules(base, nodes)
+        nodes["layer_name_config"]["add0"] = {}
+        rules = QuantizationRules(base, nodes)
+        node = rules.resolve("add0", "Add", ["data", "data"])
         self.assertEqual(node.match, "add*")
         self.assertEqual([v["bitwidth"] for v in node.inputs], [4, 4])
         self.assertEqual(node.output["bitwidth"], 16)
-        self.assertIn("defaults.activations.input_bitwidth = 8", "\n".join(log.output))
+        self.assertEqual(rules.resolve("other", "Add", ["data"]).inputs[0]["bitwidth"], 8)
 
-    def test_null_templates_and_ignored_typo_do_not_hide_invalid_width(self):
+    def test_null_templates_and_invalid_kernel_settings(self):
         rules = QuantizationRules(
             {
                 "defaults": {
@@ -161,19 +178,11 @@ class PublicRulesTest(unittest.TestCase):
         )
         self.assertNotIn("supported_kernels", rules.backend["defaults"])
         self.assertEqual(rules.backend["supergroups"], [])
-        with (
-            self.assertLogs("rx_met.config"),
-            self.assertRaisesRegex(ValueError, "bitwidth"),
-        ):
-            QuantizationRules(
-                {
-                    "defaults": {
-                        "supported_kernels": [
-                            {"activation": {"dytpe": "int", "bitwidth": 0}}
-                        ]
-                    }
-                }
-            )
+        for spec, error in (({"dytpe": "int", "bitwidth": 0}, "dytpe.*dtype"),
+                            ({"dtype": "int", "bitwidth": 0}, "bitwidth")):
+            with self.assertRaisesRegex(ValueError, error):
+                QuantizationRules({"defaults": {"supported_kernels": [{"activation": spec}]}})
+
 
     def test_retired_strict_symmetric_warns_without_changing_the_grid(self):
         with self.assertLogs("rx_met.config", "WARNING") as log:
@@ -276,21 +285,15 @@ class PublicRulesTest(unittest.TestCase):
                 "quantization_config": {"use_quantization": False},
             }})
 
-    def test_native_unknown_exact_falls_back_to_valid_pattern(self):
-        with self.assertLogs("rx_met.config"):
-            rules = QuantizationRules(
-                None,
-                {
-                    "layer_name_config": {
-                        "rnn0": {"opertor_config": {}},
-                        "rnn*": {"operator_config": {"h": {"bitwidth": 16}}},
-                    }
-                },
-            )
-            self.assertEqual(
-                rules.recurrent.for_node("GRU", "rnn0"),
-                {"operator_config": {"output": {"bitwidth": 16}}},
-            )
+    def test_native_unknown_field_rejected_before_matching(self):
+        nodes = {"layer_name_config": {
+            "rnn0": {"opertor_config": {}}, "rnn*": {"operator_config": {"h": {"bitwidth": 16}}}
+        }}
+        with self.assertRaisesRegex(ValueError, "opertor_config.*operator_config"):
+            QuantizationRules(None, nodes)
+        nodes["layer_name_config"]["rnn0"] = {"operator_config": {}}
+        self.assertEqual(QuantizationRules(None, nodes).recurrent.for_node("GRU", "rnn0"),
+                         {"operator_config": {"output": {"bitwidth": 16}}})
 
     def test_omitted_second_file_matches_empty_second_file(self):
         rules = QuantizationRules(
@@ -300,6 +303,19 @@ class PublicRulesTest(unittest.TestCase):
         self.assertEqual(
             baseline, rules.with_nodes({}).resolve("x", "Add", ["data", "data"])
         )
+
+    def test_registered_types_and_custom_graph_types_are_recognized(self):
+        rules = QuantizationRules({"op_type": {"VendorActivation": {"output_bitwidth": 12}}},
+                                  operator_types={"VendorActivation"})
+        self.assertEqual(rules.with_nodes({}).resolve("act", "VendorActivation", ["data"]).output["bitwidth"], 12)
+        with self.assertRaisesRegex(ValueError, "op_type.Ad1d.*Add"):
+            QuantizationRules({"op_type": {"Ad1d": {}}})
+
+    def test_native_typos_fail_even_when_name_is_unmatched(self):
+        for field, config in (("bitwdith", {"output": {"bitwdith": 8}}),
+                              ("cell_stte", {"cell_stte": {"bitwidth": 16}})):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, f"missing.*{field}"):
+                QuantizationRules(None, {"layer_name_config": {"missing": {"operator_config": config}}})
 
     def test_duplicate_keys_are_rejected_before_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -33,6 +33,12 @@ def validate_quantizer_state(sim, *, allow_pending_bias: bool = False) -> None:
     ]
     if missing:
         raise RuntimeError("Required quantizers are missing or disabled: " + ", ".join(sorted(missing)))
+    for (node, index), tensor in getattr(sim, "_rx_required_input_grids", {}).items():
+        if tensor not in quantizers or not quantizers[tensor].enabled:
+            raise RuntimeError(
+                f"{node}.input[{index}] 要求量化，但网格 {tensor} 缺失或已关闭。"
+                "请检查输入量化配置及上游输出网格。"
+            )
     for name, quantizer in quantizers.items():
         if not quantizer.enabled or quantizer.data_type != QuantizationDataType.int:
             continue

@@ -3,7 +3,25 @@
 本文是 `QuantLSTM` 用户配置、校准状态和量化参数交换格式的参考。量化公式与
 Round/Clamp 位置以[量化执行规格](quantized-execution-spec.md)为准。
 
-## 1. 配置来源与优先级
+## rx-met 的 JSON1 和 JSON2
+
+使用 rx-met 整数 QuantSim 时，LSTM 默认参与量化。通常可以省略 `LSTM_config`。输入、输出和内部算子按 `defaults`、对应 `op_type`、原生点、JSON2 命名规则依次覆盖。TE、VE 开关只控制普通算子。两组权重和 bias 固定有符号对称，支持 `bitwidth` 和 `granularity`（`per_tensor`、`per_gate`、`per_channel`）。
+
+`cell_state` 默认读取 `defaults.activations.output_bitwidth`、`output_signed` 和 `output_symmetric`。只继承格式，状态 scale 和零点由独立统计生成。初始状态和所有时间步共用状态网格。下面将状态改为有符号 16 位，其他点继续继承。
+
+```json
+{
+  "LSTM_config": {
+    "operator_config": {
+      "cell_state": {"bitwidth": 16, "signed": true, "is_symmetric": true}
+    }
+  }
+}
+```
+
+采用 `defaults.power_of_2` 可在整网校准后统一转换。可选的 `LSTM_config.quantization_config.power_of_2` 也使用 `enabled`、`method`、`tolerance`，仅控制原生校准阶段。旧整层开关 `quantization_config.is_quantized` 和 `use_quantization` 仍兼容。单独加载 rx-met JSON1 使用 `load_bitwidth_config()`。
+
+## 1. 原生构造函数的配置来源与优先级
 
 运行时配置具有两种 JSON 表示：
 
@@ -30,13 +48,7 @@ Python 不补充默认值。`QuantLSTM` 构造函数把 override 原文交给 C+
 - override 省略某个字段时，该字段使用默认文件中的值。
 - 示例显式传入的字段只影响该实例，不改变仓库默认文件。
 
-`load_bitwidth_config()` 读取模型配置中的 `LSTM_config`，其中
-`quantization_config` 设置启停和缩放策略，`operator_config` 按点位设置属性。
-例如，设置 `quantization_config.use_quantization` 为 `true` 并将
-`operator_config.cell_state.bitwidth` 设为 16，可启用该层量化并提高 cell state 位宽。
-LSTM 接口会为底层 override 填写版本。旧的外层 `use_quantization` 和 `quant_config`
-仍可由该入口读取，并提示迁移。下面的 schema 用于构造函数的 `quant_config`
-和独立的 `load_quant_config()`。
+以下 schema 适用于 `quant_config` 和 `load_quant_config()`。其原生字段 `is_unsigned` 与公开 JSON1 的 `signed` 取值相反。`scale_mode` 的 `affine` 和 `pot2` 对应原生 Po2 开关关闭和开启，`po2_method`、`po2_tolerance` 对应公开 `power_of_2` 下的同名策略。原生参数文件继续使用原格式。
 
 ## 2. 顶层字段
 
@@ -61,9 +73,8 @@ LSTM 接口会为底层 override 填写版本。旧的外层 `use_quantization` 
 未知字段、重复 JSON key、`null`、错误类型和非法枚举会直接失败。resolver 不忽略
 无法识别的配置。
 
-新建实例使用 affine 网格。独立算子通过
-`module.enable_po2(method="cover_range", tolerance=0.02)` 选择 Po2 策略；
-整模型通过 rx-met 的 `apply_power_of_2_workflow()` 统一控制。
+新建实例使用 affine 网格。通过
+`module.enable_po2(method="cover_range", tolerance=0.02)` 选择 Po2 策略。
 
 `cover_range` 通常将 scale 向上取到最近的 2 的整数次幂；范围距离最近幂次的
 相对误差严格小于 `tolerance` 时改用最近舍入。容差必须是有限非负数，`0` 关闭该分支。
@@ -268,8 +279,8 @@ restored.use_quantization = True
 量化参数文件不包含模型主权重。跨进程恢复时，从同次保存的 `state_dict` 加载权重；
 完整保存和重载示例见[算子 README](../README.md#保存与重载)。
 
-算子独立的原生检查点使用 schema v1。下列字段不写入 rx-met 提供给编译器的
-encodings；rx-met 的导出和回读格式见 [通用循环算子集成接口](aimet_integration.md)。
+原生检查点使用 schema v1。部署编码的导出和回读格式见
+[集成接口与编码参考](aimet_integration.md)。
 
 - 单向 schema：`schemas/lstm_pytorch_quant_params.schema.json`。
 - 双向 schema：`schemas/lstm_pytorch_bidirectional_quant_params.schema.json`。

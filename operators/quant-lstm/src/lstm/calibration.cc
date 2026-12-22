@@ -170,12 +170,14 @@ void LstmCalibrationCollector::collect(const LstmShape& shape, const LstmFloatWe
                                              collect_histograms_, histogram_bin_count_);
     batch_collector.observeOperator(QuantOperator::Input, input, steps * batch * input_size);
 
-    std::vector<float> zero_hidden;
     std::vector<float> zero_cell;
-    const float* initial_hidden_values = stateOrZeros(initial_hidden, &zero_hidden, state_count);
     const float* initial_cell_values = stateOrZeros(initial_cell, &zero_cell, state_count);
-    batch_collector.observeOperator(QuantOperator::Output, initial_hidden_values, state_count);
-    batch_collector.observeOperator(QuantOperator::CellState, initial_cell_values, state_count);
+    if (initial_hidden) {
+        batch_collector.observeOperator(QuantOperator::Output, initial_hidden, state_count);
+    }
+    if (initial_cell) {
+        batch_collector.observeOperator(QuantOperator::CellState, initial_cell, state_count);
+    }
     batch_collector.observeOperator(QuantOperator::Output, trace.hidden_outputs.data(),
                                     trace.hidden_outputs.size());
     batch_collector.observeOperator(QuantOperator::CellState, trace.cell_states.data(),

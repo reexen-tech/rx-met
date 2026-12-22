@@ -5,7 +5,7 @@
 
 ## 1. 文档目的与边界
 
-本文从浮点 LSTM 定义出发，推导量化 Linear、四门、Cell 更新和 Hidden 更新的完整公式，并与第 15 节固定的 `quant-gru` 版本逐项对照。
+本文从浮点 LSTM 定义出发，推导量化 Linear、四门、Cell 更新和 Hidden 更新的完整公式。
 
 本文冻结的是“应该逼近哪个量化数学结果”，不提前冻结 FP32 载体和 int32 载体的具体指令实现。两种载体必须共享量化点、zero-point 语义和融合计算图，但允许使用不同的 rescale 和激活实现：
 
@@ -59,7 +59,7 @@ Q_y(v, S_src) = Clamp(R(v, S_src -> S_y) + Z_y, BW_y)
 
 Granularity 元数据仍随参数导入导出，用于审计 `4H` 向量的来源，但不是运行时广播开关。不同 gate/channel 的 scale/zp 允许恰好相等，正确性由统计来源、索引映射和展开规则验证，不能用“数值是否不同”推断粒度。
 
-外部 GRU-compatible 参数文件同样只保存完整 `4H` standard `scale/zero_point` 数组：per-tensor 的全部元素位级相同，per-gate 的每个长度 `H` 门段位级相同，per-channel 保留逐 channel 值。`enc_type` 与完整数组共同导入导出，但不存在 1/4 元素 compact 数值副本；导入只验证映射不再广播。Bias disabled 时对应字段缺失。
+原生参数文件保存完整的 `4H` standard `scale/zero_point` 数组。per-tensor 的全部元素位级相同，per-gate 的每个长度 `H` 门段位级相同，per-channel 保留逐 channel 值。导入验证 `enc_type` 与完整数组的映射。关闭 bias 时省略对应字段。
 
 权重和 bias 强制使用 signed symmetric 量化：
 
@@ -101,7 +101,7 @@ Z_signed_asymmetric = Clamp(
 
 因此 signed asymmetric 与 signed symmetric 共享完整整数范围，区别在 scale 和 zero point 的校准公式。退化范围先执行第 2.3.1 节，POT2 模式随后以转换后的 standard scale 重算 zero point。
 
-基础 profile 沿用 GRU 的域感知设置：三个 sigmoid gate output（`input_gate_output`、`forget_gate_output`、`output_gate_output`）默认 `is_unsigned=true,is_symmetric=true`；`input`、`output`、`cell_state`、两路 Linear 输出、四个 gate input、`cell_gate_output` 和 `cell_tanh_output` 默认 `is_unsigned=false,is_symmetric=true`。
+基础 profile 按张量取值域设置符号。三个 sigmoid gate output（`input_gate_output`、`forget_gate_output`、`output_gate_output`）默认 `is_unsigned=true,is_symmetric=true`。`input`、`output`、`cell_state`、两路 Linear 输出、四个 gate input、`cell_gate_output` 和 `cell_tanh_output` 默认 `is_unsigned=false,is_symmetric=true`。
 
 上述设置是 JSON 缺省值，不是执行公式中的硬编码。除 weight/bias 的强制 signed symmetric 约束外，每个真实量化点都独立读取 JSON 中的 `bitwidth`、`is_unsigned` 和 `is_symmetric`，并据此确定整数范围、校准 scale/zp 和最终 Clamp。显式配置必须覆盖基础 profile；配置字段不能仅被解析或导出而不参与 forward。
 
@@ -112,7 +112,7 @@ qmin_unsigned(b) = 0
 qmax_unsigned(b) = 2^b - 1
 ```
 
-`is_unsigned=true,is_symmetric=true` 沿用 GRU 的 zero-anchored 语义，而不是围绕零点两侧对称：
+`is_unsigned=true,is_symmetric=true` 将无符号量化网格的下界锚定在实数零点。
 
 ```text
 r_hi = max(r_max, 0)
@@ -292,7 +292,7 @@ Z = Clamp(
 
 此后边界 quant/dequant、激活、导入导出均使用该 POT2 standard scale 和重算后的 zero point；算术 rescale ratio 通过 shift 执行。接近幂次范围时的 round 分支允许在配置的范围容差内略微缩小覆盖范围，因此严格报告必须包含饱和率。
 
-因此 LSTM 不复制第 15 节 GRU 比较基线的混合行为：Affine 边界不能使用单个 tensor scale 经 `toFixedScale()` 后的 effective scale，同时又在 FP pointwise 中使用 continuous ratio。
+Affine 边界与 FP pointwise 使用同一组 standard scale。FP pointwise 从这些 scale 直接计算 continuous ratio。
 
 ### 2.5 统一银行家舍入接口
 
@@ -478,7 +478,7 @@ q_Lx[c] = Clamp(
 )
 ```
 
-这个顺序对应 GRU FP 载体主路径：bias 先进入 GEMM 域，GEMM 与 bias 相加后只做一次到 Linear 输出域的最终 rescale。
+bias 先进入 GEMM 域。GEMM 与 bias 相加后只做一次到 Linear 输出域的最终 rescale。
 
 ### 5.2 循环 Linear
 
@@ -652,7 +652,7 @@ q_c_new = Clamp(
 - 不分别 Round 两路 contribution 后再相加。
 - 不为 contribution 增加独立的 zero point、Clamp 或 JSON 配置。
 
-GRU 风格的操作数预对齐方案和两路分别 rescale 方案仅保留为离线精度对照，不作为生产执行公式。
+离线精度对照保留操作数预对齐和两路分别 rescale 两种方案。
 
 ### 7.5 最终冻结的 CPU 整数编码
 
@@ -762,107 +762,9 @@ q_output_gate_output * q_cell_tanh_output
   -> q_h_new
 ```
 
-## 10. GRU 优化后融合公式
+## 10. 两种载体如何实现同一数学图
 
-### 10.1 GRU 浮点公式
-
-```text
-u = sigmoid(Lx_u + Lh_u)
-r = sigmoid(Lx_r + Lh_r)
-n = tanh(Lx_n + r * Lh_n)
-h_new = u * h_old + (1-u) * n
-```
-
-### 10.2 Update/Reset gate
-
-Update 和 Reset gate 与 LSTM 普通门输入同构：
-
-```text
-q_gate_input = Clamp(
-    R(d_Lx, S_Lx -> S_gate_input)
-  + R(d_Lh, S_Lh -> S_gate_input)
-  + Z_gate_input,
-    BW_gate_input
-)
-
-q_gate_output = Quantize(sigmoid(Dequantize(q_gate_input)))
-```
-
-### 10.3 Candidate 中的乘法融合
-
-旧实现曾对 `r*Lh_n` 单独量化和 Clamp。commit `7c4b304` 删除了这个中间量化边界，改为从乘积尺度直接对齐到 candidate 输入：
-
-```text
-d_n_input =
-    R(d_Lx_n, S_Lx -> S_n_input)
-  + R(d_r * d_Lh_n,
-      S_r * S_Lh -> S_n_input)
-
-q_n_input = Clamp(d_n_input + Z_n_input, BW_n_input)
-q_n       = Quantize(tanh(Dequantize(q_n_input)))
-```
-
-这里的 `r*Lh_n` 与 LSTM 的 `o*tanh(c)` 都属于单路乘积直接对齐目标张量，可以直接复用相同的融合原则。
-
-### 10.4 Hidden contribution 的共同尺度融合
-
-GRU hidden 更新为：
-
-```text
-h_new = u*h_old + (1-u)*n
-```
-
-commit `4db3a3d` 先将 `n` 对齐到 `h` 网格：
-
-```text
-d_n_h = R(d_n, S_n -> S_h)
-```
-
-令常数 1 在 update gate 中心化网格中的表示为：
-
-```text
-d_one_u = Round(1 / S_u)
-d_one_minus_u = d_one_u - d_u
-```
-
-此时两路乘积具有相同尺度 `S_u*S_h`：
-
-```text
-old_contribution = d_u             * d_h_old
-new_contribution = d_one_minus_u   * d_n_h
-combined         = old_contribution + new_contribution
-
-q_h_new = Clamp(
-    R(combined, S_u * S_h -> S_h) + Z_h,
-    BW_h
-)
-```
-
-优化前会分别量化、Clamp 两路 contribution，再对齐到 `h`；优化后先在宽域相加，最后只做一次到 `h` 的 rescale 和 Clamp。
-
-非对称量化时必须直接使用上面的中心化定义。`quant_one` 若保存为完整量化值，则应先转换为中心化值；`quant_one-q_u` 本身已经消除了 zero point，不能再次无条件减 `Z_u`。第 15 节 GRU 比较基线中的非对称条件分支需要按这一规则审计，不能由该历史实现推断当前 GRU 的行为。
-
-## 11. LSTM 与 GRU 融合关系
-
-| 项目 | GRU | LSTM | 结论 |
-|---|---|---|---|
-| Linear | `3H` GEMM + bias | `4H` GEMM + bias | 公式和 cuBLAS 调度可直接泛化 |
-| 普通门输入 | `Lx+Lh` | 四个门均为 `Lx+Lh` | 可直接复用对齐、相加、Clamp 顺序 |
-| Candidate | `Lx_n+r*Lh_n` | `Lx_g+Lh_g` | LSTM 更简单，不含 reset 乘法 |
-| 单路乘法 | `r*Lh_n` 直达 candidate 输入 | `o*tanh(c)` 直达 output | 直接使用乘法融合原则 |
-| 两路状态更新 | `u*h+(1-u)*n` | `f*c+i*g` | 都应删除 contribution 量化点 |
-| 两路系数 | `u` 与 `1-u` 天然同网格 | `f` 与 `i` 相互独立 | GRU 共同尺度变换不能原样复制 |
-| 状态范围 | `h`、`n` 通常均在 `[-1,1]` | `c` 可无界，`g` 在 `[-1,1]` | `g -> c` 预对齐可能损失明显精度 |
-| 输出状态 | hidden 直接是最终输出 | Cell 后还有 `tanh(c)` 与 output gate | LSTM 多一个激活和乘法误差来源 |
-
-由此得到两条结论：
-
-1. “删除乘法中间量化点、宽域融合、最终量化一次”可以从 GRU 直接继承。
-2. “先把一个状态操作数对齐到另一个状态网格”不能从 GRU 直接照搬到 LSTM，必须通过 Cell 专项实验选择执行变换。
-
-## 12. 两种载体如何实现同一数学图
-
-### 12.1 FP32 载体主路径
+### 10.1 FP32 载体主路径
 
 ```text
 量化值存储：float，数值为 Round/Clamp 后的整数
@@ -879,7 +781,7 @@ generation-key 缓存只复用已经按本节公式量化的 W/R/bias 和 weight
 量化点、舍入或 Clamp。key 变化后重新执行相同量化边界；cache hit 与 miss 的
 checkpoint 必须逐值一致。host 签名和缓存判定属于 setup，不改变 CUDA 设备计算图。
 
-### 12.2 CPU int32 reference
+### 10.2 CPU int32 reference
 
 ```text
 量化值存储：int32_t
@@ -892,7 +794,7 @@ Rescale：POT2 shift 或 integer multiplier+shift
 
 整数 PWL LUT 是明确待办项，只在启动可选纯整数部署阶段后实现。未来 LUT 版本必须增加独立的 execution model、Golden 和激活近似误差报告，不能原地改变首版 `cpu_int32` Golden 的语义。
 
-### 12.3 共享与分离边界
+### 10.3 共享与分离边界
 
 必须共享：
 
@@ -908,7 +810,7 @@ Rescale：POT2 shift 或 integer multiplier+shift
 - GEMM 的载体精度和性能实现。
 - 后续 `cpu_int32_lut` execution model 相对真实激活的近似误差；首版不包含该分支。
 
-### 12.4 QAT backward 的浮点代理公式
+### 10.4 QAT backward 的浮点代理公式
 
 浮点 backward 对每个时间步从后向前计算。将 output、最终 h/c 和下一时间步的梯度
 合并为 `dh`、`dc` 后，固定使用：
@@ -961,9 +863,9 @@ q-carrier master 和四个最少 trace 的反量化在 C++ binding 内完成；P
 autograd 只传递 saved tensors、mask 和上游梯度。上述顺序由 mask-aware CUDA
 pointwise、cuBLAS GEMM、bias reduction 和最终 master-mask kernel 实现。
 
-## 13. 配置约束
+## 11. 配置约束
 
-JSON 只允许配置第 4 节列出的真实量化点。以下 GRU 风格字段不得出现在 LSTM schema 中：
+JSON 只允许配置第 4 节列出的真实量化点。以下乘法中间值由执行内核计算，无独立量化参数。
 
 ```text
 mul_forget_cell
@@ -988,7 +890,7 @@ input_contribution
 
 两套 schema 的所有对象都使用 `additionalProperties:false`；未知 operator、遗留 `mul_*`、不适用字段、`null`、重复 key、错误类型、越界位宽和非法枚举在 forward 前失败。Canonical writer 固定字段顺序和枚举拼写，resolved config 再次解析和序列化必须字节一致。精度报告记录完整 resolved config 及其内容摘要，保证稀疏输入最终执行了什么可以审计。
 
-Affine JSON 和参数导入导出只暴露校准得到的 standard scale；POT2 模式暴露转换后的 standard scale。公共 GRU-compatible JSON 使用 number/number array；Python 边界 adapter 转换出的私有 canonical C++ bundle 使用最短可往返 FP32 字符串做位模式审计。M+shift/POT2 执行参数在 finalize/编译阶段从 standard scale ratio 集中派生，不能反向覆盖外部 scale。
+Affine 导出保存校准得到的 standard scale，Po2 导出保存转换后的 standard scale。公共 JSON 使用 number 或 number array。Python adapter 生成的内部 C++ bundle 使用最短可往返 FP32 字符串做位模式审计。M+shift/Po2 执行参数在 finalize 或编译阶段从 standard scale ratio 派生。
 
 Golden vector 已确认采用分层核心覆盖：第一层验证公共量化原语，第二层验证单时间步 Linear、四门和 Cell/Hidden 融合，第三层以 `T=3, B=1` 小尺寸验证短递推。用例必须定向覆盖 8/16 bit、Affine/POT2、正负 half-tie、饱和、非零 zero point、悬殊 scale、贡献抵消/同号累加和非零 `h_0/c_0`，关键维度使用最小成对组合而不是全量笛卡尔积。首版 CPU FP 与 CPU int32 载体 reference 都使用原始 sigmoid/tanh，并分别产生对应载体的预期；差异来自载体累加和 rescale，而不是 LUT 近似。
 
@@ -1004,7 +906,7 @@ Golden 中所有张量都使用显式 `dtype`、`shape` 和 row-major 一维 `da
 
 Golden 只使用一个入库的版本化 JSON schema。根对象以 `kind=primitive|cell|recurrent` 作为判别字段，通过 `$defs` 与 `oneOf` 约束各类 payload，并统一拒绝未知字段。生成器必须直接加载该 schema，在任何 C++ 代码生成前拒绝无效版本、缺失字段以及目录与 `kind` 不一致的用例；不能在生成器中复制另一套字段白名单。
 
-## 14. 验证条件与实现对应
+## 12. 验证条件与实现对应
 
 公式实现由以下证据共同保护：
 
@@ -1026,18 +928,3 @@ Golden 只使用一个入库的版本化 JSON schema。根对象以 `kind=primit
 量化点误差、逐时间步误差和饱和率。非退化输出 cosine 不得低于 `0.999`；L2 norm
 使用 FP64 和 `epsilon=1e-12`。双边 norm 均不超过 epsilon 时 cosine 记为 `N/A`，
 并依靠 exact、MAE 和 MSE 验收；只有一边不超过时直接失败。
-
-## 15. GRU 比较依据
-
-本文第 10 至 11 节的融合思路参考 quant-gru commit `9c25d14`，但 LSTM 的 Cell
-双比例融合和状态范围按本项目规格独立定义：
-
-- [FP32 q-carrier forward](https://github.com/CX9898/quant-gru/blob/9c25d14/src/gru_forward_gpu_quant_fp.cu)
-  提供门控、真实激活、融合 contribution 和 cuBLAS 前向的比较基线。
-- [整数辅助原语](https://github.com/CX9898/quant-gru/blob/9c25d14/include/quantize_ops_helper.h)
-  提供整数 rescale 与 LUT 的比较基线；quant-lstm 只采用符合本规格的整数原语，
-  尚未采用 LUT。
-- [commit `7c4b304`](https://github.com/CX9898/quant-gru/commit/7c4b304) 删除
-  `r*Lh_n` 的独立量化边界。
-- [commit `4db3a3d`](https://github.com/CX9898/quant-gru/commit/4db3a3d) 将两路
-  hidden contribution 在宽域合并后统一 rescale。

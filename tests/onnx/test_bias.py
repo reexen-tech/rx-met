@@ -15,6 +15,31 @@ from tests.support.onnx import make_graph
 
 
 class OnnxBiasTest(unittest.TestCase):
+    def test_grouped_transpose_scales_are_group_major_and_survive_reload(self):
+        weights = np.array([[1, 2], [-1, -2], [4, 8], [-4, -8]], np.float32)[:, :, None]
+        model = helper.make_model(helper.make_graph([
+            helper.make_node("ConvTranspose", ["x", "weight", "bias"], ["y"], group=2, name="up")
+        ], "grouped", [helper.make_tensor_value_info("x", 1, [1, 4, 2])],
+            [helper.make_tensor_value_info("y", 1, [1, 4, 2])],
+            [numpy_helper.from_array(weights, "weight"),
+             numpy_helper.from_array(np.ones(4, np.float32), "bias")]),
+            opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+        feed = {"x": np.linspace(-1, 1, 8, dtype=np.float32).reshape(1, 4, 2)}
+        for method in ("tf", "percentile"):
+            with self.subTest(method=method):
+                sim = pipeline.create_onnx_ptq_sim(model, feed, base_config_file=self.config,
+                                                   quant_scheme=method, work_dir=self.path / method)
+                sim.compute_encodings([feed])
+                align_onnx_bias_scale(sim)
+                grids = sim.qc_quantize_op_dict
+                scales = np.array([enc.delta for enc in grids["weight"].get_encodings()])
+                np.testing.assert_allclose(scales / scales[0], [1, 2, 4, 8], rtol=.001)
+                np.testing.assert_allclose([enc.delta for enc in grids["bias"].get_encodings()],
+                                           scales * grids["x"].get_encodings()[0].delta, rtol=1e-6)
+                art = pipeline.export_onnx_json(sim, model, self.path / method, "up")
+                restored = pipeline.load_onnx_ptq_artifacts(art, feed)
+                np.testing.assert_array_equal(restored.session.run(None, feed)[0], sim.session.run(None, feed)[0])
+
     def setUp(self):
         self.fixture = fixtures.OnnxFixture(self)
         self.path = self.fixture.path
@@ -50,6 +75,48 @@ class OnnxBiasTest(unittest.TestCase):
         self.assertFalse(sim.qc_quantize_op_dict['b'].enabled)
         self.assertTrue(sim.qc_quantize_op_dict['b2'].enabled)
 
+    def test_alignment_reports_all_ineligible_biases_without_changes(self):
+        sim, _ = self.fixture.sim(second_layer=True)
+        with self.assertRaises(ValueError) as failed:
+            self.fixture.apply_config(sim, {'layer_name_config': {
+                'fc': {'is_input_quantized': False},
+                'fc2': {'params': {'weight': {'is_quantized': False}}},
+            }})
+        self.assertIn('fc (Gemm)', str(failed.exception))
+        self.assertIn('fc2 (Gemm)', str(failed.exception))
+        self.assertIn('layer_name_config', str(failed.exception))
+        # Later mutations still need the live-grid preflight.
+        sim.compute_encodings([self.feed])
+        from aimet_onnx.rx_ptq.input_quantization import input_quantizer
+        q = input_quantizer(sim, sim.connected_graph.get_all_ops()['fc'], 0)
+        self.assertTrue(q.enabled)
+        q.enabled = False
+        sim.qc_quantize_op_dict['w2'].reset_encoding_stats()
+        weight_scale = [enc.delta for enc in sim.qc_quantize_op_dict['w'].get_encodings()]
+        for call in (align_onnx_bias_scale, apply_power_of_2_workflow):
+            with self.subTest(call=call.__name__), self.assertRaises(ValueError) as raised:
+                call(sim)
+            message = str(raised.exception)
+            self.assertIn('fc (b): 输入量化已关闭或缺少可用量化器', message)
+            self.assertIn('fc2 (b2): 权重量化器已启用，尚未校准', message)
+            self.assertIn(str(self.config), message)
+            self.assertIn('op_type.<算子类型>.params.bias.is_quantized', message)
+        self.assertEqual([enc.delta for enc in sim.qc_quantize_op_dict['w'].get_encodings()], weight_scale)
+        for name in ('b', 'b2'):
+            self.assertTrue(sim.qc_quantize_op_dict[name].enabled)
+            self.assertEqual(sim.qc_quantize_op_dict[name].bitwidth, 8)
+
+    def test_alignment_can_derive_bias_encoding_from_input_and_weight(self):
+        sim, _ = self.fixture.sim()
+        sim.compute_encodings([self.feed])
+        bias = sim.qc_quantize_op_dict['b']
+        bias.reset_encoding_stats()
+        self.assertTrue(bias.enabled)
+        self.assertFalse(bias.is_initialized())
+        self.assertEqual(align_onnx_bias_scale(sim)['modified'], 1)
+        self.assertTrue(bias.is_initialized())
+        self.assertEqual(bias.bitwidth, 32)
+
     def test_json1_disabled_bias_is_preserved_through_export(self):
         config = json.loads(self.config.read_text())
         config['defaults']['params']['bias']['is_quantized'] = 'False'
@@ -66,7 +133,7 @@ class OnnxBiasTest(unittest.TestCase):
     def test_bias16_overflow_is_rejected_without_reenabling_bias(self):
         sim, _ = self.fixture.sim()
         self.fixture.calibrate(sim)
-        with self.assertRaisesRegex(ValueError, 'bias is not representable'):
+        with self.assertRaisesRegex(ValueError, 'bias 超出.*可表示范围'):
             align_onnx_bias_scale(sim, bias_bitwidth=16)
         self.assertFalse(sim.qc_quantize_op_dict['b'].enabled)
 
@@ -77,7 +144,7 @@ class OnnxBiasTest(unittest.TestCase):
         bias2.CopyFrom(numpy_helper.from_array(np.full((2,), 1e12, dtype=np.float32), 'b2'))
         q = sim.qc_quantize_op_dict['b']
         old_width = q.bitwidth
-        with self.assertRaisesRegex(ValueError, 'b2: bias is not representable'):
+        with self.assertRaisesRegex(ValueError, 'b2 的 bias 超出.*可表示范围'):
             align_onnx_bias_scale(sim, bias_bitwidth=32)
         self.assertEqual(q.bitwidth, old_width)
         self.assertFalse(q.enabled)
@@ -106,6 +173,10 @@ class OnnxBiasTest(unittest.TestCase):
             pipeline.export_onnx_json(sim, model, self.path / 'pending', 'model')
 
     def test_no_po2_node_report_distinguishes_requested_and_aligned_bias(self):
+        config = json.loads(self.config.read_text())
+        config["calibration"] = {"scheme": "min_max"}
+        config["bias_alignment"] = {"bitwidth": 24}
+        self.config.write_text(json.dumps(config))
         source = self.path / "source.onnx"
         onnx.save(make_graph(), source)
         calibration = self.path / "bias-inputs"
@@ -118,20 +189,22 @@ class OnnxBiasTest(unittest.TestCase):
         artifacts = pipeline.run_onnx_ptq(
             model_path=source, calibration_dir=calibration, output_dir=self.path / "result",
             filename_prefix="bias", base_config_file=self.config,
-            node_override_config_file=overrides, quant_scheme="min_max", enable_po2=False,
+            node_override_config_file=overrides, enable_po2=False,
         )
         metadata = json.loads(artifacts["metadata"].read_text())
         self.assertEqual(metadata["base_config_file"], str(self.config.resolve()))
         self.assertEqual(metadata["node_override_config_file"], str(overrides))
         self.assertEqual(metadata["config_file"], metadata["base_config_file"])
         self.assertEqual(metadata["bitwidth_config_file"], metadata["node_override_config_file"])
+        self.assertEqual(metadata["quant_scheme"], "min_max")
+        self.assertEqual(metadata["bias_bitwidth"], 24)
         report = metadata["quantization_report"]["fc"]["params"]["bias"]
         actual = json.loads(artifacts["encodings"].read_text())["param_encodings"]["b"]
         self.assertEqual(report["requested"]["bitwidth"], 8)
         self.assertFalse(report["requested"]["signed"])
         self.assertFalse(report["requested"]["is_symmetric"])
         self.assertEqual((report["bitwidth"], report["signed"], report["is_symmetric"]),
-                         (32, True, True))
+                         (24, True, True))
         self.assertEqual((report["dtype"], report["is_symmetric"]),
                          (actual["dtype"], actual["is_symmetric"] == "True"))
 
@@ -210,7 +283,7 @@ class OnnxBiasGranularityTest(unittest.TestCase):
 
     def test_per_tensor_bias_does_not_silently_change_to_per_channel(self):
         sim, _ = self.sim(2, bias_per_channel=False)
-        with self.assertRaisesRegex(ValueError, 'bias.*per-tensor|per-tensor.*bias'):
+        with self.assertRaisesRegex(ValueError, r'逐张量 bias.*params\.bias\.per_channel_quantization'):
             apply_power_of_2_workflow(sim, verbose=False)
         self.assertFalse(sim.qc_quantize_op_dict['b'].quant_info.usePerChannelMode)
 
@@ -224,7 +297,7 @@ class CommonBiasValidationTest(unittest.TestCase):
             with self.subTest(scale=scale), self.assertRaises(ValueError):
                 compute_aligned_bias_range(scale, 1, 32)
         for bias in (32768, -32769, np.nan, np.inf, 1e12):
-            with self.subTest(bias=bias), self.assertRaisesRegex(ValueError, 'representable'):
+            with self.subTest(bias=bias), self.assertRaisesRegex(ValueError, '可表示范围'):
                 validate_bias_values([bias], [1], 16)
 
     def test_incompatible_channel_counts_are_rejected(self):

@@ -1,17 +1,22 @@
 # 参与贡献
 
-本文档说明 rx-met 的公开开发、验证和提交要求。完整运行环境以固定 runtime 与匹配的应用包为准；
-本地开发构建和测试本次修改涉及的模块。
+安装现成应用包请看[安装与首次运行](docs/getting-started.md)。本地开发时，构建并测试本次修改涉及的模块。完整运行环境由固定版本的 runtime 和配套应用包提供。
 
-使用现成应用包阅读[用户使用指南](docs/User_guide.md)。维护者先按
-[公共环境](docs/Shared_environment.md)准备编译与运行依赖，再按
-[应用包发布](docs/Release_packaging.md)构建、验收和交付。
+## 开发与发布
+
+| 任务 | 参考 |
+| --- | --- |
+| 了解各模块怎样传递模型和量化参数 | [架构](docs/explanation/architecture.md) · [架构决策](docs/explanation/architecture.md#13-架构决策) · [Python 包](src/README.md) |
+| 构建公共环境和原生库 | [环境版本与复用](docs/development/environment.md) · [AIMET 原生库](docs/development/native.md) |
+| 修改 GRU 或 LSTM 的实现 | [集成与验证](docs/development/recurrent.md) · [独立算子](operators/README.md) · [LSTM 执行规格](operators/quant-lstm/docs/README.md) |
+| 核对导出文件，运行回归测试 | [脚本与 CPU/GPU 对照](scripts/README.md) · [测试入口](tests/README.md) |
+| 构建并交付应用包 | [发布流程](docs/development/release.md) · [安装模板维护约定](packaging/README.md) · [版本记录](CHANGELOG.md) |
 
 ## 开发环境
 
 - 项目 wheel 支持 Linux x86_64 上的 CPython 3.10 至 3.12，具体变体使用的版本见
   [`docker/variants.json`](docker/variants.json)。
-- 本地构建原生扩展时，按 [AIMET](docs/AIMET_ONNX_NATIVE.md)、
+- 本地构建原生扩展时，按 [AIMET](docs/development/native.md)、
   [QuantGRU](operators/quant-gru/README.md)、[QuantLSTM](operators/quant-lstm/docs/installation.md)
   的说明准备 C++、Python 和 ORT 构建依赖；编译 CUDA 变体还需匹配的 CUDA 工具链。
 - 完整 GPU 验证要求 NVIDIA Driver、NVIDIA Container Toolkit 和与目标变体兼容的
@@ -19,7 +24,7 @@
 - 依赖配置和文档修改可以在没有 GPU 的环境中检查。
 
 项目使用 PEP 517 构建入口。本地构建 rx-met wheel 前，先按
-[AIMET 原生构建说明](docs/AIMET_ONNX_NATIVE.md) 生成当前 Python ABI 对应的原生库，
+[AIMET 原生构建说明](docs/development/native.md) 生成当前 Python ABI 对应的原生库，
 再执行 `python3 -m pip wheel . --no-deps`。wheel 构建会检查原生库是否齐全，
 不会自动编译缺失的 AIMET 库；完整发布构建通过发布脚本完成三个项目 wheel 的编译和组装。
 
@@ -58,7 +63,7 @@ python3 -m tests common release
 
 | 修改范围 | 验证入口 |
 | --- | --- |
-| AIMET 原生运行库 | `docs/AIMET_ONNX_NATIVE.md` 中的构建和冒烟测试 |
+| AIMET 原生运行库 | `docs/development/native.md` 中的构建和冒烟测试 |
 | QuantGRU | `operators/quant-gru/README.md` 和 `operators/quant-gru/script/run_all_test.sh` |
 | QuantLSTM 集成 | `python3 -m tests recurrent -v`（CUDA 环境） |
 | 依赖矩阵或锁文件 | `python3 scripts/dependencies.py check` |
@@ -71,8 +76,11 @@ python3 -m tests common release
 ## 文档和版本记录
 
 - 用户可见行为变化时，更新 `README.md` 或 `docs/` 中对应的用户文档。
-- 配置字段变化时，更新 `docs/Quant_config.md` 和示例配置说明。
-- 构建、依赖或发布流程变化时，更新 `docs/Release_packaging.md`。
+- 每项用户任务指定一个主入口，写全前提、操作、结果和验证方法。读者无需打开其他页面即可完成主流程。相关原理、可选分支和其他任务可用链接补充。
+- 整模型调用或返回值变化时，更新 [Python API](docs/reference/api.md) 与[最小示例](docs/getting-started.md#运行最小示例)。
+- 字段、优先级、算子类型映射和示例写在同一篇 [JSON 配置](docs/reference/quant_config.md)中。同步核对 `examples/config/` 的两份 JSON。
+- 新增随包页面时，更新[用户索引](docs/README.md)及 `scripts/release/artifacts.py` 的 `BUNDLE_DOCS`，确保离线用户能打开所有相对链接。维护者文档从本页的[开发与发布](#开发与发布)进入。
+- 构建、依赖或发布流程变化时，更新 `docs/development/release.md`。
 - 非显然的架构决策使用 `docs/adr/` 记录背景、决策、影响和备选方案。
 - 面向下一个版本的重要变化写入根目录 `CHANGELOG.md` 的 `[Unreleased]`（不存在时新建）。QuantGRU、QuantLSTM 的集成变更也统一记录在这里，算子目录不维护独立版本日志。
 - 发布前将已纳入本次产物的 Unreleased 条目并入 `VERSION` 对应的版本，按最终行为合并重复或已被替代的记录；发布脚本从根目录 CHANGELOG 提取当前版本内容，应用包不包含其他版本或 Unreleased。
@@ -82,10 +90,10 @@ python3 -m tests common release
 ## 公共环境与应用包
 
 公共环境和产品使用独立版本。环境定义修改、镜像兼容性及复用规则统一见
-[公共环境的版本与复用](docs/Shared_environment.md#版本与复用)，头文件来源见
-[构建材料](docs/Shared_environment.md#构建材料)。业务原生源码按产品职责维护。
+[公共环境的版本与复用](docs/development/environment.md#版本与复用)，头文件来源见
+[构建材料](docs/development/environment.md#构建材料)。业务原生源码按产品职责维护。
 发布相关修改需验证安装器、环境类型检查、归档完整性和当前版本日志，并执行真实离线安装与只读挂载验收。
-完整构建、验收和交付顺序见[应用包发布](docs/Release_packaging.md)。
+完整构建、验收和交付顺序见[应用包发布](docs/development/release.md)。
 
 ## 提交说明
 

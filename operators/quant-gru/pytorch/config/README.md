@@ -6,94 +6,65 @@
 
 ## 配置层次
 
-`GRU_config.quantization_config` 设置整层开关 `use_quantization` 和缩放策略。
-`scale_mode` 取 `"affine"` 或 `"pot2"`，Po2 策略由 `po2_method` 和 `po2_tolerance` 配置。
-`GRU_config.operator_config` 设置各量化点的位宽、对称性和粒度。旧 `default_config` 可读取并提示迁移。
+使用 rx-met 整数 QuantSim 时，GRU 默认参与量化，可以省略整个 `GRU_config`。JSON1 的 `defaults.activations` 和 `defaults.params` 提供默认属性，`op_type.Gemm`、`Sigmoid`、`Tanh`、`Mul` 按内部算子的实际端口覆盖。显式 `operator_config` 优先于类型规则，JSON2 命名节点优先级最高。普通算子的 TE、VE 开关不关闭原生量化点。
 
-以下片段展示配置结构，完整配置以同目录 JSON 为准：
+下面的 JSON1 把更新门输出设为无符号 8 位，输入权重使用逐通道网格。
 
 ```json
 {
   "GRU_config": {
-    "quantization_config": {
-      "use_quantization": true
-    },
     "operator_config": {
-      "input": {
-        "bitwidth": 8,
-        "is_symmetric": true,
-        "is_unsigned": false
-      },
-      "weight_ih": {
-        "bitwidth": 8,
-        "is_symmetric": true,
-        "is_unsigned": false,
-        "quantization_granularity": "PER_CHANNEL"
-      }
+      "update_gate_output": {"bitwidth": 8, "signed": false},
+      "weight_ih": {"bitwidth": 8, "granularity": "per_channel"}
     }
   }
 }
 ```
 
-配置使用标准 JSON。`description` 和 `comment` 字段保存说明文字。
-
 ## 整层配置
+
+只需整网 Po2 时设置 `defaults.power_of_2`。需要原生校准阶段的例外时，才在 `GRU_config.quantization_config` 填写下列字段。
 
 | 字段 | 配置值与行为 |
 | --- | --- |
-| `use_quantization` | 设为 `true` 开启量化，设为 `false` 关闭量化 |
-| `scale_mode` | `"affine"` 使用仿射 scale，`"pot2"` 使用 Po2 scale |
-| `po2_method` | Po2 scale 的取整策略，可用 `"cover_range"` 或 `"round"` |
-| `po2_tolerance` | `cover_range` 判断是否接近 2 的幂的相对容差 |
+| `power_of_2.enabled` | `true` 在原生校准阶段使用 Po2，`false` 使用仿射网格。两种情况下仍会执行已启用的整网转换 |
+| `power_of_2.method` | `cover_range` 或 `round` |
+| `power_of_2.tolerance` | 有限非负数，仅 `cover_range` 使用 |
+| `is_quantized` | 兼容整层开关，显式 `false` 使该层走浮点路径 |
 
-新建 QuantGRU 默认关闭量化，使用 affine scale。
-配置文件省略整层字段时，对应属性沿用实例当前值。
+单独构造 QuantGRU 默认关闭量化。随附的独立算子配置显式开启量化。使用 rx-met 的完整 JSON1 时，`load_bitwidth_config()` 会加载继承值。没有整网转换步骤时，继承的 Po2 直接在校准时应用。
 
-同目录完整 JSON 设置 `use_quantization: true`。旧 `default_config` 中的
-`disable_quantization` 取反后对应 `use_quantization`，`use_po2_scale` 或
-`use_pot2_scale` 为 `true` 时对应 `"pot2"`，为 `false` 时对应 `"affine"`。
-校准后转换 Po2 的调用方式和时机见[模块 README](../../README.md#量化流程)。
+旧 `use_quantization` 与 `is_quantized` 同义。旧 `scale_mode` 的 `pot2`、`affine` 对应 `power_of_2.enabled` 的 `true`、`false`。旧 `po2_method` 和 `po2_tolerance` 分别对应块内 `method` 和 `tolerance`。旧 `default_config.disable_quantization` 取反后对应整层开关。Python 属性仍叫 `use_quantization`。
 
 ## 算子配置字段
 
-| 字段 | 含义 | 已列出算子省略属性时的取值 |
-| --- | --- | --- |
-| `bitwidth` | 整数量化位宽，范围为 1 至 32 | `8` |
-| `is_symmetric` | `true` 使用对称标定；`false` 按范围计算零点，零点可以为 0 | `true` |
-| `is_unsigned` | `true` 使用无符号范围，`false` 使用有符号范围 | 两个 sigmoid 门输出取 `true`，其余算子取 `false` |
-| `quantization_granularity` | 权重、偏置的 scale 粒度 | `PER_CHANNEL` |
+| 字段 | 含义 |
+| --- | --- |
+| `bitwidth` | 整数量化位宽，范围为 1 至 32，实际限制见下文 |
+| `is_symmetric` | `true` 使用对称标定。权重和偏置必须使用对称标定 |
+| `signed` | `true` 采用 INT，`false` 采用 UINT，与旧字段 `is_unsigned` 取值相反 |
+| `granularity` | 仅权重和 bias，接受 `per_tensor`、`per_gate`、`per_channel`，旧 `quantization_granularity` 仍接受对应大写值 |
 
-独立调用 `load_bitwidth_config()` 时采用以下规则。接入 RX 时，节点省略的字段逐项继承类型规则和实例初值。
-
-- 省略整个算子条目时，实例保留该算子的当前配置。
-- 算子条目存在时，加载器按上表补齐省略的属性。
-- 新建实例的初始配置来自 C++ `OperatorQuantConfig`，具体值见下一节。
-- 所有量化点初始均为对称量化；新建实例省略算子条目或 `is_symmetric` 时均使用 `true`。
-  激活量化点仍可显式设置 `is_symmetric=false`。
-- 同目录完整 JSON 显式设置各算子的 `is_symmetric=true`，两个 sigmoid 门输出设置
-  `is_unsigned=true`。
-
-权重和偏置要求 `is_symmetric=true`。32 位量化使用 INT32 整数范围。校准和执行的
-有效范围还受存储类型、累加宽度和模型数值分布约束。
+新建算子使用下表中的原生初值。单独加载稀疏原生配置时，缺失的整个条目保留实例设置，已列出的点使用显式属性和加载器缺省值。使用 rx-met JSON1 时，省略的可继承属性与 `null` 等效。32 位量化使用 INT32 范围，实际可用位宽还受存储类型、累加宽度和模型数值分布约束。
 
 ## 算子名称与初始配置
 
 以下表格描述新建实例在加载 JSON 之前的配置。所有条目的初始位宽均为 8。
 
-| JSON 算子名称 | 用途 | `is_symmetric` | `is_unsigned` |
+| JSON 算子名称 | 用途 | `is_symmetric` | `signed` |
 | --- | --- | --- | --- |
-| `input` | 当前输入序列 | `true` | `false` |
-| `output` | 每个时间步的隐藏状态 | `true` | `false` |
-| `weight_ih`、`weight_hh` | 输入权重、循环权重 | `true` | `false` |
-| `bias_ih`、`bias_hh` | 输入偏置、循环偏置 | `true` | `false` |
-| `weight_ih_linear`、`weight_hh_linear` | 两路矩阵乘与偏置相加结果 | `true` | `false` |
-| `update_gate_input`、`reset_gate_input` | sigmoid 输入 | `true` | `false` |
-| `update_gate_output`、`reset_gate_output` | sigmoid 输出 | `true` | `true` |
-| `new_gate_input` | tanh 输入 | `true` | `false` |
-| `new_gate_output` | tanh 输出 | `true` | `false` |
-| `mul_reset_hidden` | 重置门与隐藏线性结果的乘积 | `true` | `false` |
-| `mul_old_contribution` | 更新门与旧隐藏状态的乘积 | `true` | `false` |
-| `mul_new_contribution` | 候选状态对新隐藏状态的贡献 | `true` | `false` |
+| `input` | 当前输入序列 | `true` | `true` |
+| `output` | 每个时间步的隐藏状态 | `true` | `true` |
+| `weight_ih`、`weight_hh` | 输入权重、循环权重 | `true` | `true` |
+| `bias_ih`、`bias_hh` | 输入偏置、循环偏置 | `true` | `true` |
+| `weight_ih_linear`、`weight_hh_linear` | 两路矩阵乘与偏置相加结果 | `true` | `true` |
+| `update_gate_input`、`reset_gate_input` | sigmoid 输入 | `true` | `true` |
+| `update_gate_output`、`reset_gate_output` | sigmoid 输出 | `true` | `false` |
+| `new_gate_input` | tanh 输入 | `true` | `true` |
+| `new_gate_output` | tanh 输出 | `true` | `true` |
+| `mul_reset_hidden` | 重置门与隐藏线性结果的乘积 | `true` | `true` |
+| `mul_old_contribution` | 更新门与旧隐藏状态的乘积 | `true` | `true` |
+| `mul_new_contribution` | 候选状态对新隐藏状态的贡献 | `true` | `true` |
 
 三个 `mul_*` 条目仍用于配置、校准与参数表示。执行内核将这些乘积直接对齐到目标
 量化空间，计算关系见[量化计算流程](../../docs/GRU量化计算流程.md)。
@@ -102,9 +73,9 @@
 
 | 粒度 | scale 共享范围 |
 | --- | --- |
-| `PER_TENSOR` | 整个参数张量 |
-| `PER_GATE` | 每个门，合计三个 scale |
-| `PER_CHANNEL` | 每个门的每个输出通道，合计 `3 * hidden_size` 个 scale |
+| `per_tensor` | 整个参数张量 |
+| `per_gate` | 每个门，合计三个 scale |
+| `per_channel` | 每个门的每个输出通道，合计 `3 * hidden_size` 个 scale |
 
 ## Scale 与整数范围
 

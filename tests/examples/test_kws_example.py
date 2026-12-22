@@ -17,15 +17,34 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from examples import quick_start_kws as kws
+from aimet_torch.rx_quant import apply_node_override_config
 from aimet_torch.v2.nn import QuantizationMixin
 from aimet_torch.v2.quantization.affine import QuantizeDequantize
 from aimet_torch.v2.quantization.base import QuantizerBase
+from tests.examples import BASE_CONFIG_FILE, NODE_OVERRIDE_CONFIG_FILE
 from tests.support.encodings import (
     assert_public_encoding_document, assert_recurrent_encoding_schema,
 )
 
 
 class KwsExampleConfigurationTest(unittest.TestCase):
+    def test_base_config_is_required_even_with_node_overrides(self):
+        with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+            kws.parse_args(['--node-override-config', 'nodes.json'])
+        self.assertIn('--base-config', errors.getvalue())
+
+    def test_invalid_config_is_rejected_before_training_or_checkpoint_loading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            invalid = root / 'bad.json'
+            invalid.write_text('{')
+            for mode in ([], ['--device', 'cpu', '--ptq-only', '--fp-checkpoint', 'unused.pth']):
+                for path, error in ((root / 'missing.json', FileNotFoundError), (invalid, ValueError)):
+                    for configs in (['--base-config', str(path)],
+                                    ['--base-config', str(BASE_CONFIG_FILE), '--node-override-config', str(path)]):
+                        with self.subTest(mode=mode, configs=configs), self.assertRaisesRegex(error, path.name):
+                            kws.main(['--output-dir', directory, *mode, *configs])
+
     def test_accuracy_summary_omits_skipped_po2(self):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             kws.print_accuracy_summary(.7, .6, None, .65, .65)
@@ -34,18 +53,20 @@ class KwsExampleConfigurationTest(unittest.TestCase):
 
     def test_ptq_only_accepts_shared_checkpoint_and_cpu_feeds(self):
         args = kws.parse_args([
+            '--base-config', 'base.json',
             '--device', 'cpu', '--ptq-only', '--fp-checkpoint', '/models/gru.pth',
             '--calib-dir', '/data/calib', '--validation-dir', '/data/val',
             '--calib-limit', '2', '--validation-limit', '3',
         ])
         self.assertEqual(args.device, 'cpu')
         self.assertTrue(args.ptq_only)
+        self.assertIsNone(args.node_overrides)
         self.assertEqual(args.fp_checkpoint, Path('/models/gru.pth'))
         self.assertEqual(args.calib_dir, Path('/data/calib'))
         self.assertEqual(args.calib_limit, 2)
         self.assertEqual(args.validation_limit, 3)
         with self.assertRaises(SystemExit):
-            kws.parse_args(['--device', 'cpu'])
+            kws.parse_args(['--device', 'cpu', '--base-config', 'base.json'])
 
     def test_defaults_and_cli_ignore_example_environment_variables(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
@@ -59,12 +80,13 @@ class KwsExampleConfigurationTest(unittest.TestCase):
                 os.chdir(root)
                 namespace = runpy.run_path(kws.__file__, run_name='kws_output_test')
                 for rnn_type in ('gru', 'lstm'):
-                    args = namespace['parse_args'](['--rnn_type', rnn_type])
+                    args = namespace['parse_args'](['--rnn_type', rnn_type, '--base-config', 'base.json'])
                     self.assertEqual(args.output_dir / args.rnn_type,
                                      root / 'output/quick_start_kws' / rnn_type)
                     self.assertEqual(args.data_dir, Path('/datasets/speech_commands_v0.02'))
                     self.assertIsNone(args.fp_checkpoint)
                 args = namespace['parse_args']([
+                    '--base-config', 'base.json',
                     '--data-dir', str(root / 'cli-data'),
                     '--output-dir', str(root / 'cli-output'),
                     '--fp-checkpoint', str(root / 'cli-model.pth'),
@@ -73,7 +95,7 @@ class KwsExampleConfigurationTest(unittest.TestCase):
                 self.assertEqual(args.output_dir, root / 'cli-output')
                 self.assertEqual(args.fp_checkpoint, root / 'cli-model.pth')
                 with self.assertRaises(SystemExit):
-                    namespace['parse_args'](['--device', 'cpu', '--ptq-only'])
+                    namespace['parse_args'](['--device', 'cpu', '--ptq-only', '--base-config', 'base.json'])
             finally:
                 os.chdir(original_cwd)
 
@@ -130,7 +152,7 @@ class KwsConvPrecisionTest(unittest.TestCase):
             return model, block
 
         model, block = make()
-        kws.apply_node_override_config(model, kws.NODE_OVERRIDE_CONFIG_FILE, verbose=False)
+        apply_node_override_config(model, NODE_OVERRIDE_CONFIG_FILE, verbose=False)
         self.assertEqual(block.conv.param_quantizers['weight'].bitwidth, 8)
         self.assertEqual(block.conv.param_quantizers['bias'].bitwidth, 16)
         self.assertEqual(block.conv.output_quantizers[0].bitwidth, 16)
@@ -201,6 +223,8 @@ class KwsExampleWorkflowTest(unittest.TestCase):
                      patch.object(kws, '_new_model', side_effect=new_model), \
                      contextlib.redirect_stdout(io.StringIO()):
                     kws.main(['--rnn_type', rnn_type, '--output-dir', directory,
+                              '--base-config', str(BASE_CONFIG_FILE),
+                              '--node-override-config', str(NODE_OVERRIDE_CONFIG_FILE),
                               '--fp-checkpoint', str(Path(directory) / rnn_type / 'model_fp_kws.pth')])
                     root = Path(directory) / rnn_type
                     if timestamp_output:

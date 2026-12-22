@@ -14,7 +14,7 @@
 
 发布包的 `CHANGELOG.md` 从仓库根目录提取当前版本内容。公共 runtime 可由本地镜像、
 平级的公共环境目录 或配置的固定 HTTPS 地址提供。构建流程见
-[发布说明](../docs/Release_packaging.md)。
+[发布说明](../docs/development/release.md)。
 
 ## 修改授权
 

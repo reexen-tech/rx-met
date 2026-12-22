@@ -6,6 +6,7 @@ from pathlib import Path
 import unittest
 import numpy as np
 import onnx
+from onnx import numpy_helper
 from aimet_onnx.rx_ptq import load_onnx_ptq_artifacts, pipeline
 from aimet_onnx.rx_ptq.po2 import apply_power_of_2_workflow
 from aimet_onnx.rx_ptq.input_quantization import input_quantizer
@@ -134,11 +135,34 @@ class OnnxArtifactsTest(unittest.TestCase):
                 np.testing.assert_array_equal(pipeline.run_onnx_feed(restored, self.feed)[0],
                                               stages[final_stage][0][0])
 
-    def test_pipeline_requires_bias_alignment_before_loading_model(self):
-        with self.assertRaisesRegex(ValueError, 'requires align_bias_scale=True'):
-            pipeline.run_onnx_ptq(model_path=self.path / 'missing.onnx',
-                calibration_dir=self.path / 'missing-calib', output_dir=self.path / 'rejected',
-                filename_prefix='model', align_bias_scale=False, enable_po2=False)
+    def test_pipeline_calibrates_bias_without_requiring_accumulator_alignment(self):
+        model = make_graph()
+        model.graph.initializer[-1].CopyFrom(numpy_helper.from_array(
+            np.array([0., .125], dtype=np.float32), 'b'))
+        model_path = self.path / 'independent-bias.onnx'
+        onnx.save(model, model_path)
+        calibration_dir = self.path / 'independent-bias-feeds'
+        calibration_dir.mkdir()
+        np.save(calibration_dir / 'sample.npy', self.feed['x'])
+        nodes = {'layer_name_config': {'fc': {
+            'is_input_quantized': False, 'params': {'weight': {'is_quantized': False}},
+        }}}
+        for scheme in ('tf', 'percentile'):
+            with self.subTest(scheme=scheme):
+                result = pipeline.run_onnx_ptq(model_path=model_path, calibration_dir=calibration_dir,
+                    output_dir=self.path / scheme, filename_prefix='model',
+                    config_file=str(self.config), node_override_config_file=nodes,
+                    quant_scheme=scheme, align_bias_scale=False, enable_po2=False)
+                params = json.loads(result['encodings'].read_text())['param_encodings']
+                self.assertEqual(set(params), {'b'})
+                self.assertEqual(params['b']['bitwidth'], 8)
+                scales = np.asarray(params['b']['scale'])
+                self.assertTrue(np.isfinite(scales).all() and (scales > 0).all())
+                metadata = json.loads(result['metadata'].read_text())
+                self.assertFalse(metadata['align_bias_scale'])
+                self.assertIsNone(metadata['bias_align'])
+                self.assertTrue(all(item['max_abs'] == 0 for item in
+                    metadata['restored_quantized_vs_pre_export']))
 
     def test_pipeline_preserves_explicitly_disabled_bias_with_or_without_po2(self):
         config = json.loads(self.config.read_text())
@@ -171,6 +195,25 @@ class OnnxArtifactsTest(unittest.TestCase):
         path.write_text(json.dumps(payload))
         with self.assertRaisesRegex(RuntimeError, 'compiler encodings?'):
             self.fixture.verify(artifacts, expected)
+
+    def test_reload_recovers_effective_calibration_settings(self):
+        config = json.loads(self.config.read_text())
+        config['calibration'] = {'scheme': 'percentile', 'percentile_value': 93}
+        self.config.write_text(json.dumps(config))
+        source = make_graph()
+        original = pipeline.create_onnx_ptq_sim(
+            source, self.feed, base_config_file=self.config, percentile_value=96,
+        )
+        self.assertEqual(original._percentile_value, 96)
+        original.compute_encodings([self.feed])
+        artifacts = pipeline.export_onnx_json(original, source, self.path / 'calibration', 'model')
+        restored = load_onnx_ptq_artifacts(artifacts, self.feed)
+        self.assertEqual(restored._rx_calibration_scheme, 'percentile')
+        self.assertEqual(restored._percentile_value, 96)
+        np.testing.assert_array_equal(
+            restored.session.run(None, self.feed)[0],
+            original.session.run(None, self.feed)[0],
+        )
 
     def _shape_artifacts(self):
         fixture = fixtures.OnnxGraphFixture(self)

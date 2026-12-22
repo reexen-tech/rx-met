@@ -19,15 +19,15 @@ if(DEFINED ENV{RX_MET_ENABLE_CUDA} AND "$ENV{RX_MET_ENABLE_CUDA}" STREQUAL "0")
     set(RX_MET_ENABLE_CUDA OFF)
 endif()
 if(NOT RX_MET_ENABLE_CUDA)
-    add_library(gru_quant_shared SHARED
+    add_library(quant_gru_shared SHARED
         src/gru_host.cc src/gru_forward_cpu.cc src/gru_forward_cpu_quant.cc src/quantize_lut.cc)
-    target_compile_features(gru_quant_shared PUBLIC cxx_std_17)
-    target_compile_definitions(gru_quant_shared PUBLIC RX_MET_CPU_ONLY=1
+    target_compile_features(quant_gru_shared PUBLIC cxx_std_17)
+    target_compile_definitions(quant_gru_shared PUBLIC RX_MET_CPU_ONLY=1
         $<$<BOOL:${USE_REAL_ACTIVATION}>:USE_REAL_ACTIVATION>)
-    target_include_directories(gru_quant_shared PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-    set_target_properties(gru_quant_shared PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(quant_gru_shared PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    set_target_properties(quant_gru_shared PROPERTIES POSITION_INDEPENDENT_CODE ON)
     find_package(OpenMP REQUIRED)
-    target_link_libraries(gru_quant_shared PUBLIC OpenMP::OpenMP_CXX)
+    target_link_libraries(quant_gru_shared PUBLIC OpenMP::OpenMP_CXX)
     return()
 endif()
 enable_language(CUDA)
@@ -72,16 +72,16 @@ find_package(OpenMP REQUIRED)
 # ------------------------------
 # 编译静态库和动态库
 # ------------------------------
-#add_library(gru_quant_static STATIC ${SRC_FILES})
-add_library(gru_quant_shared SHARED ${SRC_FILES})
-target_compile_definitions(gru_quant_shared PUBLIC
+#add_library(quant_gru_static STATIC ${SRC_FILES})
+add_library(quant_gru_shared SHARED ${SRC_FILES})
+target_compile_definitions(quant_gru_shared PUBLIC
     $<$<BOOL:${USE_REAL_ACTIVATION}>:USE_REAL_ACTIVATION>)
 
 # 输出目录
-#set_target_properties(gru_quant_static PROPERTIES
+#set_target_properties(quant_gru_static PROPERTIES
 #        ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/pytorch/lib
 #)
-set_target_properties(gru_quant_shared PROPERTIES
+set_target_properties(quant_gru_shared PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/pytorch/lib
         POSITION_INDEPENDENT_CODE ON
 )
@@ -92,13 +92,13 @@ set_target_properties(gru_quant_shared PROPERTIES
 # 代价：增加一个 device link 步骤，编译稍慢
 # 当前项目：所有 __device__ 都是 inline，不需要开启
 # ------------------------------
-# set_target_properties(gru_quant_shared PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+# set_target_properties(quant_gru_shared PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 
 # ------------------------------
 # Windows 特定配置
 # ------------------------------
 if(WIN32)
-    set_target_properties(gru_quant_shared PROPERTIES
+    set_target_properties(quant_gru_shared PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/pytorch/lib  # Windows DLL 输出目录
             WINDOWS_EXPORT_ALL_SYMBOLS ON  # 自动导出所有符号，生成 .lib 导入库
     )
@@ -114,18 +114,18 @@ endif()
 add_executable(gru_example "${CMAKE_SOURCE_DIR}/example/gru.cc")
 
 # 让可执行程序链接共享库
-target_link_libraries(gru_example PRIVATE gru_quant_shared)
+target_link_libraries(gru_example PRIVATE quant_gru_shared)
 
 # ------------------------------
 # 包含目录
 # ------------------------------
-#target_include_directories(gru_quant_static PUBLIC ${INCLUDE_DIR})
-target_include_directories(gru_quant_shared PUBLIC ${INCLUDE_DIR})
+#target_include_directories(quant_gru_static PUBLIC ${INCLUDE_DIR})
+target_include_directories(quant_gru_shared PUBLIC ${INCLUDE_DIR})
 target_include_directories(gru_example PRIVATE ${INCLUDE_DIR})
 
 # Torch / Python3 include (如果你需要调用 Torch API)
 # find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
-# target_include_directories(gru_quant_shared PRIVATE ${Python3_INCLUDE_DIRS})
+# target_include_directories(quant_gru_shared PRIVATE ${Python3_INCLUDE_DIRS})
 
 # ------------------------------
 # eigen库
@@ -136,6 +136,6 @@ target_include_directories(gru_example PRIVATE ${INCLUDE_DIR})
 # ------------------------------
 # 链接库
 # ------------------------------
-#target_link_libraries(gru_quant_static PUBLIC CUDA::cublas CUDA::cudart OpenMP::OpenMP_CXX)
-target_link_libraries(gru_quant_shared PUBLIC CUDA::cublas CUDA::cudart OpenMP::OpenMP_CXX)
+#target_link_libraries(quant_gru_static PUBLIC CUDA::cublas CUDA::cudart OpenMP::OpenMP_CXX)
+target_link_libraries(quant_gru_shared PUBLIC CUDA::cublas CUDA::cudart OpenMP::OpenMP_CXX)
 target_link_libraries(gru_example PRIVATE CUDA::cublas CUDA::cudart OpenMP::OpenMP_CXX)

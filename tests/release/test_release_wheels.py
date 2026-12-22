@@ -14,7 +14,7 @@ SPEC.loader.exec_module(artifacts)
 VERSION = '1.1.0+cpu'
 RESOURCES = {
     'rx-met': 'aimet_onnx/rx_ptq/config/node_override_config.json',
-    'quant-gru': 'lib/libgru_quant_shared.so',
+    'quant-gru': 'lib/libquant_gru_shared.so',
     'quant-lstm': 'quant_lstm_resources/lstm_quant_default_v1.json',
 }
 
@@ -87,6 +87,13 @@ class ReleaseWheelsTest(unittest.TestCase):
     def test_rejects_missing_package_resources(self):
         self.write_wheel('quant-lstm', include_resource=False)
         with self.assertRaisesRegex(RuntimeError, 'wheel'):
+            self.inspect()
+
+    def test_rejects_additional_public_profiles(self):
+        wheel, = self.directory.glob('rx_met-*.whl')
+        with zipfile.ZipFile(wheel, 'a') as archive:
+            archive.writestr('aimet_onnx/rx_ptq/config/extra.json', b'{}')
+        with self.assertRaisesRegex(RuntimeError, 'extra.json'):
             self.inspect()
 
     def test_rejects_missing_project_wheel(self):

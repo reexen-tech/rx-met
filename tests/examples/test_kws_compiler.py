@@ -24,6 +24,7 @@ from aimet_torch.v2.nn import compute_encodings
 from aimet_torch.v2.quantization.base import QuantizerBase
 from aimet_torch.v2.quantsim import QuantizationSimModel
 from examples import quick_start_kws as kws
+from tests.examples import BASE_CONFIG_FILE, NODE_OVERRIDE_CONFIG_FILE
 from tests.support.kws_artifacts import validate_ada200_artifacts
 from tests.support.kws_reference_model import (
     ReferenceAttMHRNN,
@@ -74,9 +75,9 @@ class KwsCompilerGraphTest(unittest.TestCase):
         model = kws.prepare_model(self.model()).to(self.device).eval()
         inputs = torch.linspace(-2., 2., 49 * 20, device=self.device).reshape(1, 49, 20)
         sim = QuantizationSimModel(model, inputs, quant_scheme='tf',
-                                   config_file=str(kws.BASE_CONFIG_FILE),
+                                   config_file=str(BASE_CONFIG_FILE),
                                    default_output_bw=8, default_param_bw=8)
-        apply_node_override_config(sim.model, kws.NODE_OVERRIDE_CONFIG_FILE, verbose=False)
+        apply_node_override_config(sim.model, NODE_OVERRIDE_CONFIG_FILE, verbose=False)
         kws.configure_attention_quantizers(sim.model)
         if calibrate:
             with compute_encodings(sim.model):
@@ -87,14 +88,13 @@ class KwsCompilerGraphTest(unittest.TestCase):
 
     def test_cli_keeps_original_outputs_and_accepts_legacy_checkpoint(self):
         args = kws.parse_args(['--device', 'cpu', '--ptq-only',
+                               '--base-config', str(BASE_CONFIG_FILE),
                                '--fp-checkpoint', '/models/original.pth'])
         self.assertTrue(args.ptq_only)
         self.assertEqual(args.fp_checkpoint, Path('/models/original.pth'))
-        self.assertEqual(args.base_config, kws.BASE_CONFIG_FILE)
-        self.assertEqual(args.node_overrides, kws.NODE_OVERRIDE_CONFIG_FILE)
-        self.assertTrue(args.node_overrides.is_file())
+        self.assertEqual(args.base_config, BASE_CONFIG_FILE)
+        self.assertIsNone(args.node_overrides)
         self.assertEqual(args.output_dir, kws.OUTPUT_DIR)
-        self.assertEqual(kws.NODE_OVERRIDE_CONFIG_FILE.name, 'node_override_config.json')
         for base_flag, node_flag in (('--base-config', '--node-override-config'),
                                      ('--config-file', '--quant-config')):
             configs = kws.parse_args(['--ptq-only', '--fp-checkpoint', '/models/original.pth',
@@ -102,7 +102,7 @@ class KwsCompilerGraphTest(unittest.TestCase):
             self.assertEqual((configs.base_config, configs.node_overrides),
                              (Path('base.json'), Path('nodes.json')))
         with self.assertRaises(SystemExit):
-            kws.parse_args(['--device', 'cpu'])
+            kws.parse_args(['--device', 'cpu', '--base-config', 'base.json'])
 
     def test_original_checkpoints_preserve_all_weights_and_float_outputs(self):
         waveform = torch.randn(2, kws.TARGET_LEN, device=self.device) * .02
@@ -206,7 +206,9 @@ class KwsCompilerGraphTest(unittest.TestCase):
              patch.object(kws, '_new_model', side_effect=self.model), \
              patch.object(kws, 'train_floating_point', wraps=kws.train_floating_point) as train, \
              patch.object(kws, 'qat_finetune', wraps=kws.qat_finetune) as qat:
-            kws.main(['--rnn_type', 'gru', '--output-dir', str(output_root)])
+            kws.main(['--rnn_type', 'gru', '--output-dir', str(output_root),
+                      '--base-config', str(BASE_CONFIG_FILE),
+                      '--node-override-config', str(NODE_OVERRIDE_CONFIG_FILE)])
         train.assert_called_once()
         qat.assert_called_once()
         execution = output_root / 'gru'

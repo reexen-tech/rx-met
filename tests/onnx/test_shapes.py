@@ -8,7 +8,9 @@ import unittest
 import numpy as np
 import onnx
 from onnx import helper, numpy_helper, TensorProto
-from aimet_common.onnx_shapes import complete_onnx_shapes, save_onnx_with_shapes, validate_onnx_shapes
+from aimet_common.onnx_shapes import (
+    complete_onnx_shapes, repair_intermediate_shapes, save_onnx_with_shapes, validate_onnx_shapes,
+)
 from aimet_onnx.rx_ptq import pipeline
 
 from tests.support import onnx as fixtures
@@ -25,6 +27,57 @@ def simple_graph(batch=1):
 
 
 class OnnxShapeTest(unittest.TestCase):
+    def test_chained_stale_annotations_do_not_change_graph_or_endpoint_contracts(self):
+        def info(name, shape):
+            return helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+
+        graph = helper.make_graph([
+            helper.make_node('MatMul', ['x', 'w'], ['product'], name='project'),
+            helper.make_node('Reshape', ['product', 'target'], ['flat'], name='flatten'),
+            helper.make_node('Squeeze', ['flat'], ['y'], name='squeeze'),
+        ], 'embedding', [info('x', [2, 1, 3]), info('w', [2, 3, 4])], [info('y', [8])],
+            [numpy_helper.from_array(np.array([1, -1], np.int64), 'target')],
+            value_info=[info('product', []), info('flat', [1, 1])])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 11)], ir_version=8)
+        original = model.SerializeToString()
+        prepared, changes = repair_intermediate_shapes(model)
+        self.assertEqual(changes, {'product': ([], [2, 1, 4]), 'flat': ([1, 1], [1, 8])})
+        for repaired in (prepared, complete_onnx_shapes(model)):
+            shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
+                      for v in repaired.graph.value_info}
+            self.assertEqual(shapes['product'], [2, 1, 4])
+            self.assertEqual(shapes['flat'], [1, 8])
+            for field in ('input', 'output', 'initializer', 'node'):
+                self.assertEqual(list(getattr(repaired.graph, field)), list(getattr(graph, field)))
+            onnx.checker.check_model(repaired, full_check=True)
+        self.assertEqual(model.SerializeToString(), original)
+        model.graph.output[0].type.tensor_type.shape.dim[0].dim_value = 7
+        with self.assertRaisesRegex(RuntimeError, 'squeeze|Squeeze'):
+            complete_onnx_shapes(model)
+
+    def test_dimension_conflict_alone_is_repaired(self):
+        model = simple_graph()
+        model.graph.value_info.append(helper.make_tensor_value_info('middle', TensorProto.FLOAT, [1, 1]))
+        repaired, _ = repair_intermediate_shapes(model)
+        self.assertEqual(repaired.graph.value_info[0].type.tensor_type.shape.dim[1].dim_value, 2)
+        self.assertEqual(model.graph.value_info[0].type.tensor_type.shape.dim[1].dim_value, 1)
+
+    def test_stale_scalar_intermediate_is_reinferred_without_changing_endpoints(self):
+        model = helper.make_model(helper.make_graph([
+            helper.make_node("Identity", ["x"], ["temp"]),
+            helper.make_node("Relu", ["temp"], ["y"]),
+        ], "shapes", [helper.make_tensor_value_info("x", 1, [2, 3])],
+            [helper.make_tensor_value_info("y", 1, [2, 3])],
+            value_info=[helper.make_tensor_value_info("temp", 1, [])]))
+        repaired, _ = repair_intermediate_shapes(model)
+        self.assertEqual([d.dim_value for d in repaired.graph.value_info[0].type.tensor_type.shape.dim], [2, 3])
+        result = complete_onnx_shapes(model)
+        self.assertEqual([d.dim_value for d in result.graph.value_info[0].type.tensor_type.shape.dim], [2, 3])
+        self.assertFalse(model.graph.value_info[0].type.tensor_type.shape.dim)
+        model.graph.output[0].type.tensor_type.shape.dim[0].dim_value = 4
+        with self.assertRaises(RuntimeError):
+            complete_onnx_shapes(model)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='onnx-shapes-')
         self.addCleanup(self.temporary.cleanup)
@@ -168,6 +221,21 @@ class OnnxShapeTest(unittest.TestCase):
 
 
 class OnnxShapeArtifactTest(unittest.TestCase):
+    def test_sim_repairs_stale_intermediate_before_calibration_and_reload(self):
+        fixture = fixtures.OnnxFixture(self)
+        model = fixtures.make_graph(second_layer=True)
+        model.graph.value_info.append(helper.make_tensor_value_info('mid', TensorProto.FLOAT, [1, 1]))
+        original = model.SerializeToString()
+        sim = pipeline.create_onnx_ptq_sim(model, fixture.feed, base_config_file=fixture.config,
+                                           quant_scheme='tf', work_dir=fixture.path / 'sim')
+        self.assertEqual(sim._rx_activation_shapes['mid'], (1, 2))
+        self.assertEqual(model.SerializeToString(), original)
+        fixture.calibrate(sim)
+        pipeline.apply_power_of_2_workflow(sim, verbose=False)
+        expected = pipeline.run_onnx_feed(sim, fixture.feed)
+        artifacts = pipeline.export_onnx_json(sim, model, fixture.path / 'export', 'model')
+        fixture.verify(artifacts, expected)
+
     def test_export_persists_shapes_and_reload_rejects_deleted_annotations(self):
         fixture = fixtures.OnnxFixture(self)
         sim, model = fixture.sim(second_layer=True)

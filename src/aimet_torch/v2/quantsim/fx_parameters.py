@@ -53,6 +53,8 @@ def bind_parameter_quantizers(model):
                 for index, arg in enumerate(node.args):
                     if (isinstance(arg, torch.fx.Node) and arg in parameter_values
                             and index < len(quantizers)):
+                        # Keep later activation rules from recreating a second QDQ here.
+                        module._rx_parameter_inputs = getattr(module, '_rx_parameter_inputs', set()) | {index}
                         quantizers[index] = None
         graph_module.graph.lint()
         graph_module.recompile()

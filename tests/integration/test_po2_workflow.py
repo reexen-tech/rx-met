@@ -357,13 +357,19 @@ class PowerOfTwoWorkflowTest(unittest.TestCase):
             def forward(self, x):
                 return self.add(x=2., y=x)
 
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        config = Path(temp.name) / "add.json"
+        recipe = json.loads(Path(BASE_CONFIG).read_text())
+        recipe["op_type"]["Add"] = {"is_input_quantized": True, "is_output_quantized": True}
+        config.write_text(json.dumps(recipe))
         for device in self.devices:
             for model_type in (ScalarFirst, KeywordScalarFirst):
                 with self.subTest(device=device, model=model_type.__name__):
                     x = torch.linspace(-1.3, 1.7, 8, device=device).reshape(2, 4)
                     prepared = prepare_model(model_type().to(device).eval())
                     sim = QuantizationSimModel(prepared, x, quant_scheme='tf',
-                                               config_file=str(BASE_CONFIG))
+                                               config_file=str(config))
                     with self.assertRaisesRegex(RuntimeError, 'calibrat|initializ'):
                         apply_power_of_2_workflow(sim.model, verbose=False)
                     with compute_encodings(sim.model):
@@ -610,6 +616,40 @@ class BiasedLayer(nn.Module):
 
     def forward(self,x):
         return self.layer(x)
+
+
+class BiasAlignmentDiagnosticsTest(unittest.TestCase):
+    def test_reports_missing_and_uncalibrated_grids_before_replacing_biases(self):
+        x = torch.tensor([[.1, -.1, .5, -1.]])
+        model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4), nn.Linear(4, 2)).eval()
+        sim = QuantizationSimModel(prepare_model(model), x, quant_scheme='tf',
+                                    config_file=str(BASE_CONFIG))
+        first, second, third = (sim.model.get_submodule(str(index)) for index in range(3))
+        uncalibrated = copy.deepcopy(third.param_quantizers['weight'])
+        with torch.no_grad(), compute_encodings(sim.model):
+            sim.model(x)
+        second.input_quantizers[0] = None
+        third.param_quantizers['weight'] = uncalibrated
+        bias = first.param_quantizers['bias']
+        weight = first.param_quantizers['weight']
+        weight_scale = weight.get_scale().detach().clone()
+
+        calls = (
+            lambda: align_bias_scale(sim.model, verbose=False),
+            lambda: apply_power_of_2_workflow(sim.model, align_bias_scale=True, verbose=False),
+        )
+        for call in calls:
+            with self.assertRaises(ValueError) as raised:
+                call()
+            message = str(raised.exception)
+            self.assertIn('1: 输入量化已关闭或缺少可用量化器', message)
+            self.assertIn('2: 权重量化器已启用，尚未校准', message)
+            self.assertIn(str(BASE_CONFIG), message)
+            self.assertIn('op_type.<算子类型>.params.bias.is_quantized', message)
+        self.assertIs(first.param_quantizers['weight'], weight)
+        torch.testing.assert_close(weight.get_scale(), weight_scale, rtol=0, atol=0)
+        self.assertIs(first.param_quantizers['bias'], bias)
+        self.assertEqual(bias.bitwidth, 8)
 
 
 @unittest.skipUnless(torch.cuda.is_available(),'CUDA is required')

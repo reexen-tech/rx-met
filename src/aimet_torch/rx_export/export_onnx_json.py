@@ -26,7 +26,8 @@ import numpy as np
 import torch
 from aimet_common.compiler_encoding_coverage import attach_compiler_encoding_coverage
 from aimet_common.compiler_encodings import finalize_compiler_encodings
-from aimet_common.run_context import logged_export, log_print as print
+from aimet_common.rx_config import quantization_config_hint
+from aimet_common.run_context import log_details, logged_export, log_print as print
 from .custom_gru_onnx import (
     ensure_custom_gru_op_registered,
     replace_optimized_gru_modules,
@@ -105,14 +106,16 @@ def _postprocess_with_retry(
         )
 
     try:
-        _postprocess_and_verify("first")
+        with log_details(False):
+            _postprocess_and_verify("first")
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ 第一次后处理失败：{e}，尝试再次后处理…")
-        _postprocess_and_verify("second")
+        with log_details(False):
+            _postprocess_and_verify("second")
 
 
 # ---------- Public API ----------
-@logged_export('export_dir', task='torch_export')
+@logged_export('export_dir', task='torch_export', report_artifacts=True)
 def export_onnx_json(
     sim,
     export_dir: str,
@@ -139,7 +142,11 @@ def export_onnx_json(
         for side in ("input", "output"):
             for index, quantizer in enumerate(getattr(module, f"{side}_quantizers", ())):
                 if getattr(quantizer, "shape", ()):
-                    raise ValueError(f"RX compiler export does not support ordinary per-channel activation grids ({name}.{side}[{index}])")
+                    raise ValueError(
+                        f"{name}.{side}[{index}] 使用逐通道激活量化。编译器导出需要逐张量激活网格（compiler 不支持 per-channel activation）。"
+                        f"请在{quantization_config_hint(sim.model)}中将对应算子的 "
+                        f"{side}_per_channel_quantization 设为 false，并重新校准。"
+                    )
     os.makedirs(export_dir, exist_ok=True)
     export_inputs = _prepare_export_inputs(dummy_input_shape)
     export_dummy_input = export_inputs[0] if len(export_inputs) == 1 else export_inputs
@@ -220,16 +227,27 @@ def export_onnx_json(
         export_recurrent_encodings(sim.model, onnx_path, enc_out_path)
         restore_parameter_names(onnx_path, original_model, expected_encodings)
         finalize_static_matmul_encodings(onnx_path, enc_out_path, sim.model, expected_encodings)
-        validate_exported_artifacts(
+        # Only an explicitly floating input may consume distinct native
+        # direction grids without an independent integer encoding.
+        float_inputs = set()
+        for name, module in sim.model.named_modules():
+            rules = getattr(module, "_rx_applied_node_rules", None)
+            if rules is None:
+                continue
+            inputs = getattr(module, "input_quantizers", ())
+            for index, (settings, quantizer) in enumerate(zip(rules.inputs, inputs)):
+                if settings.get("is_quantized") is False and quantizer is None:
+                    float_inputs.add((name, index))
+        float_consumers = validate_exported_artifacts(
             onnx_path, enc_out_path, expected_encodings,
             scalar_inputs=scalar_inputs, reference_graph=reference_graph,
-            disabled_recurrent=disabled_recurrent,
+            disabled_recurrent=disabled_recurrent, float_inputs=float_inputs,
         )
 
         final_onnx = os.path.join(export_dir, os.path.basename(onnx_path))
         final_encodings = os.path.join(export_dir, os.path.basename(enc_out_path))
         stored = onnx.load(onnx_path, load_external_data=False)
-        attach_compiler_encoding_coverage(stored, expected_encodings)
+        attach_compiler_encoding_coverage(stored, expected_encodings, float_consumers=float_consumers)
         onnx.save_model(stored, onnx_path)
         external_data = onnx.external_data_helper
         locations = {external_data.ExternalDataInfo(tensor).location
@@ -245,4 +263,6 @@ def export_onnx_json(
             source.replace(destination)
         os.replace(onnx_path, final_onnx)
         os.replace(enc_out_path, final_encodings)
+        from aimet_common.rx_report import log_quantization_report
+        log_quantization_report(sim, "export")
         return final_onnx, final_encodings

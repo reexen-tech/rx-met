@@ -75,24 +75,32 @@ class TorchConfigurationTest(unittest.TestCase):
                     rules["ReduceMean"] = {"is_output_quantized": "False"}
                 sim = QuantizationSimModel(
                     Reduction().eval(), self.x, quant_scheme="tf",
-                    config_file=self.config(op_type=rules),
+                    config_file=self.config(op_type=rules, op_group={"VE": {"is_quantized": True}}),
                 )
                 self.assertEqual(sim.model.reduce.output_quantizers[0] is None, disable_reduction)
                 sim.compute_encodings(lambda model: model(self.x))
                 self.assertTrue(torch.isfinite(sim.model(self.x)).all())
 
-    def test_unknown_operator_names_and_unsupported_supergroups_warn_and_continue(self):
-        for name in ("Meen", "mean", "Convv"):
+    def test_unknown_types_stop_and_known_absent_types_warn(self):
+        for name in ("Meen", "mean", "Convv", "Ad1d"):
             with self.subTest(op_type=name):
-                with self.assertLogs("rx_met.config", level="WARNING") as logs:
-                    sim = QuantizationSimModel(
+                with self.assertRaisesRegex(ValueError, f"op_type.{name}.*未知算子类型"):
+                    QuantizationSimModel(
                         nn.Sequential(nn.Linear(4, 2)).eval(), self.x, quant_scheme="tf",
                         config_file=self.config(op_type={
                             name: {"is_output_quantized": "False"}, "Gemm": {"output_bitwidth": 16}}),
                     )
-                self.assertIn(f"op_type.{name}", "\n".join(logs.output))
-                self.assertEqual(sim.model[0].output_quantizers[0].bitwidth, 16)
-        for name in ("Mean", "If", "Convv"):
+        with self.assertLogs("rx_met.config", level="WARNING") as logs:
+            sim = QuantizationSimModel(
+                nn.Sequential(nn.Linear(4, 2)).eval(), self.x, quant_scheme="tf",
+                config_file=self.config(op_type={"Add": {"input_bitwidth": 8}, "Gemm": {"output_bitwidth": 16}}),
+            )
+        self.assertIn("op_type.Add", "\n".join(logs.output))
+        self.assertEqual(sim.model[0].output_quantizers[0].bitwidth, 16)
+        with self.assertRaisesRegex(ValueError, "Convv.*Conv"):
+            QuantizationSimModel(nn.Sequential(nn.Linear(4, 2)).eval(), self.x, quant_scheme="tf",
+                                 config_file=self.config(supergroups=[{"op_list": ["Convv", "Relu"]}]))
+        for name in ("Mean", "If"):
             with self.subTest(supergroup=name):
                 with self.assertLogs("rx_met.config", level="WARNING") as logs:
                     sim = QuantizationSimModel(

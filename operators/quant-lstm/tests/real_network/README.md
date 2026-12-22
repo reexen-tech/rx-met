@@ -48,7 +48,7 @@ MFCC 仅以训练集均值和标准差归一化。全量验收默认重新提取
 ## 3. 运行
 
 先构建 CUDA 扩展，确保 Python 可导入 torch、torchaudio 和 `_quant_lstm`，并准备官方数据集。
-从算子根目录（rx-met 中为 `operators/quant-lstm/`）运行：
+从算子根目录运行以下命令。
 
 ```bash
 # 快速 profile（四种子，预训练 50 轮 + 微调 20 轮）

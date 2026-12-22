@@ -6,6 +6,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION="$(tr -d '[:space:]' < "${ROOT}/VERSION")"
 source "$ROOT/scripts/lib/installed_bundle.sh"
 DATASET_DIR=""
+BASE_CONFIG=""
+NODE_OVERRIDE_CONFIG=""
 OUTPUT_ROOT="${RX_MET_KWS_VALIDATION_OUTPUT:-${ROOT}/.release/example-validation/v${VERSION}/quick_start_kws}"
 GPU_DEVICE="${RX_MET_VERIFY_GPU_DEVICE:-0}"
 RNN_TYPE="both"
@@ -17,12 +19,14 @@ die() { printf '[verify_kws_example] ERROR: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<EOF
 用法:
-  ./scripts/release/verify_kws_example.sh --dataset-dir DIR [选项] [cu118|cu126|cu130 ...]
+  ./scripts/release/verify_kws_example.sh --dataset-dir DIR --base-config FILE [选项] [cu118|cu126|cu130 ...]
 
 必填参数:
   --dataset-dir DIR      Speech Commands v0.02 解压后的数据集目录
+  --base-config FILE     宿主机上的基础量化配置
 
 可选参数:
+  --node-override-config FILE  宿主机上的节点例外，省略时只用基础配置
   --install-prefix DIR  应用安装根目录（默认 .release/installed）
   --output-dir DIR       输出根目录
                          默认: ${OUTPUT_ROOT}
@@ -47,6 +51,14 @@ while (($#)); do
     case "$1" in
         --dataset-dir|--speech-commands-dir)
             DATASET_DIR="$(require_value "$1" "${2:-}")"
+            shift 2
+            ;;
+        --base-config|--config-file)
+            BASE_CONFIG="$(require_value "$1" "${2:-}")"
+            shift 2
+            ;;
+        --node-override-config|--quant-config)
+            NODE_OVERRIDE_CONFIG="$(require_value "$1" "${2:-}")"
             shift 2
             ;;
         --install-prefix)
@@ -78,6 +90,7 @@ while (($#)); do
 done
 
 [[ -n "${DATASET_DIR}" ]] || die "必须传入 --dataset-dir"
+rx_met_example_configs "$BASE_CONFIG" "$NODE_OVERRIDE_CONFIG"
 [[ -n "${GPU_DEVICE}" ]] || die "--gpu-device 不能为空"
 case "${RNN_TYPE}" in
     both) RNN_TYPES=(gru lstm) ;;
@@ -126,6 +139,7 @@ for target in "${TARGETS[@]}"; do
             --shm-size=2g \
             --user "${user_id}:${group_id}" \
             --group-add "${dataset_group_id}" \
+            "${RX_MET_CONFIG_MOUNTS[@]}" \
             -e HOME=/tmp -e OMP_NUM_THREADS=8 -e MKL_NUM_THREADS=8 \
             -e PYTHONPATH=/opt/rx-met/python \
             -e PYTHONDONTWRITEBYTECODE=1 \
@@ -135,7 +149,8 @@ for target in "${TARGETS[@]}"; do
             -v "${DATASET_DIR}:/datasets/speech_commands:ro" \
             -v "${target_output}:/output" \
             "${image}" \
-            python3 - "${rnn_type}" <<'PYTHON' 2>&1 | tee "${target_output}/${rnn_type}/verify.log"
+            python3 - "${rnn_type}" "${RX_MET_CONFIG_ARGS[@]}" <<'PYTHON' 2>&1 | tee "${target_output}/${rnn_type}/verify.log"
+import argparse
 import json
 from pathlib import Path
 import runpy
@@ -143,13 +158,15 @@ import sys
 
 import onnx
 from aimet_common.compiler_artifacts import validate_compiler_artifacts
+from aimet_common.rx_config import QuantizationRules
 
 rnn_type = sys.argv[1]
+config_args = sys.argv[2:]
 entry = "/opt/rx-met/examples/quick_start_kws.py"
 root = Path("/output") / rnn_type
 previous_records = set(root.glob("*/run.json"))
 sys.argv = [entry, "--rnn_type", rnn_type,
-            "--data-dir", "/datasets/speech_commands", "--output-dir", "/output"]
+            "--data-dir", "/datasets/speech_commands", "--output-dir", "/output", *config_args]
 runpy.run_path(entry, run_name="__main__")
 record_path, = set(root.glob("*/run.json")) - previous_records
 execution = record_path.parent
@@ -159,6 +176,12 @@ model = onnx.load(output / "att_mh_rnn_kws.onnx")
 onnx.checker.check_model(model)
 nodes = [node for node in model.graph.node if node.op_type in ("GRU", "LSTM")]
 assert len(nodes) == 2 and all(node.op_type == rnn_type.upper() for node in nodes)
+if rnn_type == "lstm":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base-config", required=True)
+    parser.add_argument("--node-override-config")
+    config = parser.parse_args(config_args)
+    rules = QuantizationRules(config.base_config, config.node_override_config)
 encoding_path = output / "att_mh_rnn_kws.json"
 validate_compiler_artifacts(output / "att_mh_rnn_kws.onnx", encoding_path)
 encodings = json.loads(encoding_path.read_text())
@@ -179,7 +202,11 @@ for node in nodes:
                    for field in ("scale", "zero_point", "real_min", "real_max"))
     if rnn_type == "lstm":
         assert "quant_lstm_encodings" not in encodings
-        assert layer["internal_ops"]["cell_state"]["output"][0]["dtype"] == "INT16"
+        recipe = rules.recurrent.for_node("LSTM", node.name)
+        cell = recipe.get("operator_config", {}).get("cell_state", {})
+        if "bitwidth" in cell:
+            dtype = ("UINT" if cell.get("is_unsigned") else "INT") + str(cell["bitwidth"])
+            assert layer["internal_ops"]["cell_state"]["output"][0]["dtype"] == dtype, node.name
         assert "model_info" not in layer and "execution_metadata" not in layer
 assert (execution / "checkpoints/att_mh_rnn_kws_qat.pth").is_file()
 print(f"KWS {rnn_type.upper()} 模型、编码及完整示例验证通过")

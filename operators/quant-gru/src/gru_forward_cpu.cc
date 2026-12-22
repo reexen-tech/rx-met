@@ -124,8 +124,8 @@ void forwardWithCalibrationCPU(int steps, int batch, int input, int hidden,
     observe(DATA, COUNT, ranges ? &ranges->min_##RANGE##_ : nullptr, \
             ranges ? &ranges->max_##RANGE##_ : nullptr, hist ? &hist->HIST : nullptr)
     OBSERVE(x, static_cast<size_t>(steps) * batch * input, x, x_hist);
-    // Preserve the existing stateless calibration contract: do not sample h0.
-    OBSERVE(h + nh, count, h, h_hist);
+    // Only user-provided initial states are observations.
+    OBSERVE(h0 ? h : h + nh, h0 ? count + nh : count, h, h_hist);
     OBSERVE(wx.data(), wx.size(), Wx, Wx_hist);
     OBSERVE(rh.data(), rh.size(), Rh, Rh_hist);
     OBSERVE(z_pre.data(), count, update_gate_input, update_gate_input_hist);

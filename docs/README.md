@@ -1,45 +1,39 @@
-# 项目文档
+# rx-met 用户文档
 
-使用现成应用包时，从“安装与模型量化”选择任务。应用包提供 AIMET、QuantGRU 和 QuantLSTM，
-安装后即可使用对应算子。修改源码、构建环境或交付制品时，参阅维护者文档。
+**[安装并导出第一个模型](getting-started.md)** · **[Python API](reference/api.md)** · **[量化 JSON 配置](reference/quant_config.md)** · [目录结构](#目录结构)
 
-## 安装与模型量化
+已进入容器？用[最小示例](getting-started.md#运行最小示例)检查环境，无需下载模型或数据。想调整位宽，可以直接运行[配置示例](reference/quant_config.md#基础配置)，核对哪条规则生效。
 
-| 任务 | 文档 |
+## 接入模型
+
+| 手头的模型或数据 | 阅读入口 |
 | --- | --- |
-| 选择 CPU/CUDA 环境、安装应用、启动容器 | [用户使用指南](User_guide.md) |
-| 准备数据并运行已有示例 | [KWS 与 ONNX 示例](../examples/README.md) |
-| 接入自己的模型 | [PyTorch PTQ/QAT](PyTorch_quantization.md) 或 [已有 ONNX 的 PTQ](ONNX_PTQ_COMPILER.md) |
-| 调整位宽、校准策略和循环层设置 | [量化配置参考](Quant_config.md) |
-| 导出部署制品、保存和恢复量化模型 | [导出与恢复参考](Export_and_reload.md) |
-| 查找输出、日志和配置快照 | [运行目录与日志](Runtime_outputs.md) |
+| Speech Commands 数据、KWS 检查点或随包示例 | [运行示例](../examples/README.md) |
+| PyTorch 模型和浮点权重 | [校准、PTQ、QAT 和分阶段训练](guides/pytorch.md) |
+| 含 GRU 或 LSTM 的 PyTorch 模型 | [替换循环层并加载权重](guides/recurrent.md) |
+| 已有 ONNX 和校准样本 | [用 Python API 配置、校准、导出和重载](guides/onnx.md) |
 
-## 模块与接口
+## 核对结果
 
-| 模块 | 说明与参考 |
+| 要解决的问题 | 阅读入口 |
 | --- | --- |
-| `aimet_torch` | [PyTorch 模型量化](PyTorch_quantization.md)、[配置](Quant_config.md)、[导出与恢复](Export_and_reload.md) |
-| `aimet_onnx` | [ONNX PTQ、输入要求、编码格式和限制](ONNX_PTQ_COMPILER.md) |
-| QuantGRU / QuantLSTM 在整模型中的协作 | [循环算子接入](QuantLSTM_integration.md) |
-| 独立 QuantGRU 算子 | [算子接口、配置和构建](../operators/quant-gru/README.md) |
-| 独立 QuantLSTM 算子 | [使用入口](../operators/quant-lstm/README.md)、[配置、导出与执行规格](../operators/quant-lstm/docs/README.md) |
-| `aimet_common`、原生库及模块关系 | [系统架构](architecture.md)、[Python 包目录](../src/README.md)、[原生运行库](AIMET_ONNX_NATIVE.md) |
+| 配置生效了吗？哪里能查到报错？ | [运行目录与逐算子报告](reference/runtime.md) |
+| 部署要交付哪些文件？怎样从检查点恢复训练？ | [导出与恢复](reference/export.md) |
+| 编译器怎么读取和校验量化参数？ | [编译器编码规范](reference/compiler.md) |
+| 为什么全连接层只量化一次输出？分支怎样共享输入？ | [ONNX 图处理](explanation/onnx.md) |
+| 相邻层如何共享量化网格？循环层如何处理状态与偏置？ | [量化原理](explanation/quantization.md) |
 
-## 维护者文档
+## 目录结构
 
-按开发与交付顺序阅读：
+```text
+docs/
+├── README.md          按任务查找文档
+├── getting-started.md 安装、首次运行和常见问题
+├── guides/            接入 PyTorch、ONNX 模型，替换 GRU 和 LSTM
+├── reference/         查 Python API、JSON 配置、运行记录、导出与编码格式
+├── explanation/       理解量化原理、ONNX 图处理和系统架构
+├── development/       构建环境与原生库、维护循环层、发布应用包
+└── adr/               查阅架构决策、备选方案和取舍依据
+```
 
-1. [参与贡献](../CONTRIBUTING.md)：开发环境、修改范围、测试和提交要求。
-2. [公共运行环境](Shared_environment.md)：环境版本、兼容复用、构建和离线归档。
-3. [AIMET ONNX 原生运行库](AIMET_ONNX_NATIVE.md)：原生源码、ABI、构建与冒烟测试。
-4. [应用包构建与发布](Release_packaging.md)：应用构建、安装验收和离线交付。
-5. [测试说明](../tests/README.md)：自动化回归、设备条件与真实数据验收。
-
-## 架构与历史
-
-- [系统架构](./architecture.md) 说明模块接口、量化数据流、制品关系和发布架构。
-- [架构决策](adr/)保存设计背景、取舍与影响；历史决策按其记录的背景阅读，当前操作以用户指南和接口参考为准。
-- [LSTM 技术文档](../operators/quant-lstm/docs/README.md#维护者文档)包含执行规格、公式推导和性能验证条件。
-- [版本记录](../CHANGELOG.md)记录公开版本和待发布变更。
-
-用户可见行为发生变化时应更新对应指南。实现取舍发生变化时应补充或修订 ADR。
+应用包包含本页、安装指南、`guides/`、`reference/` 以及 `explanation/` 中的量化原理和 ONNX 图处理说明。系统架构（`explanation/architecture.md`）、`development/` 和 `adr/` 仅在源码仓库中提供，开发入口见仓库根目录的 `CONTRIBUTING.md`。

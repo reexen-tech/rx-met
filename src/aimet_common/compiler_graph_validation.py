@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 
 import onnx
 
-from aimet_common.compiler_encoding_coverage import validate_declared_encoding_coverage
+from aimet_common.compiler_encoding_coverage import float_recurrent_consumers, validate_declared_encoding_coverage
 from aimet_common.quantization_grid import integer_bounds
 from aimet_common.quantsim_config.compute_ops import is_compute_op, is_grid_preserving_op
 
@@ -54,6 +54,8 @@ def native_recurrent_output_grids(node, entry, output_index):
     that a bidirectional ONNX tensor has a single per-tensor grid.
     """
     key = ("cell_state" if output_index == 2 else "output") if node.op_type == "LSTM" else "add_final_hidden"
+    if key not in entry["internal_ops"]:
+        return ()
     forward = entry["internal_ops"][key]["output"][0]
     reverse = entry.get("internal_ops_reverse")
     return (forward, reverse[key]["output"][0]) if reverse is not None else (forward,)
@@ -62,7 +64,7 @@ def native_recurrent_output_grids(node, entry, output_index):
 def common_native_recurrent_output_grid(node, entry, output_index):
     """Return one scalar grid only when it represents every native direction."""
     records = native_recurrent_output_grids(node, entry, output_index)
-    return records[0] if all(_grid(record) == _grid(records[0]) for record in records[1:]) else None
+    return records[0] if records and all(_grid(record) == _grid(records[0]) for record in records[1:]) else None
 
 
 def _tensor_types(model):
@@ -114,7 +116,22 @@ def _control_roles(model):
     return ports, control_only
 
 
-def validate_native_recurrent_encoding_coverage(entry, kind, *, bidirectional, name):
+def omitted_recurrent_points(entry, kind):
+    """Infer optional FP32 boundaries from the forward direction's records."""
+    internal = entry.get("internal_ops")
+    if not isinstance(internal, dict):
+        return frozenset()
+    known = _GRU_INTERNAL if kind == "GRU" else _LSTM_INTERNAL
+    optional = {key for key in known if "_gate_" in key}
+    if kind == "LSTM":
+        optional.update(("cell_state", "cell_tanh_output"))
+    missing = optional.difference(internal)
+    if entry.get("output") == {}:
+        missing.add("output")
+    return frozenset(missing)
+
+
+def validate_native_recurrent_encoding_coverage(entry, kind, *, bidirectional, name, expected_disabled=None):
     """Validate native encoding coverage without requiring an exported ONNX graph."""
     if kind not in ("GRU", "LSTM"):
         raise ValueError(f"{name}: unsupported native encoding kind {kind!r}")
@@ -128,6 +145,19 @@ def validate_native_recurrent_encoding_coverage(entry, kind, *, bidirectional, n
     if has_reverse != (directions == 2):
         raise ValueError(f"{name}: native internal_ops_reverse does not match ONNX direction")
     required = _GRU_INTERNAL if kind == "GRU" else _LSTM_INTERNAL
+    disabled = omitted_recurrent_points(entry, kind)
+    if expected_disabled is not None and disabled != frozenset(expected_disabled):
+        raise ValueError(f"{name}: encoding coverage differs from configured {kind} points: "
+                         f"{sorted(disabled.symmetric_difference(expected_disabled))}")
+    if disabled:
+        required = required.difference(disabled)
+        if "output" in disabled:
+            required = required.union({"linear_hh_input"})
+        if kind == "GRU":
+            required = required.difference({"sub_one_minus_update", "mul_reset_hidden",
+                                            "mul_old_contribution", "mul_new_contribution"})
+            if "output" in disabled:
+                required = required.difference({"add_final_hidden"})
     for field in ("internal_ops", "internal_ops_reverse")[:directions]:
         internal = entry.get(field)
         if not isinstance(internal, dict) or set(internal) != required:
@@ -141,6 +171,10 @@ def validate_native_recurrent_encoding_coverage(entry, kind, *, bidirectional, n
                     or not isinstance(value["output"][0], dict)):
                 raise ValueError(f"{name}.{field}.{operation}: expected one internal output record")
     for kind_io in ("input", "output"):
+        if kind_io in disabled:
+            if entry.get(kind_io) != {}:
+                raise ValueError(f"{name}: disabled {kind_io} must have no encoding")
+            continue
         if not isinstance(entry.get(kind_io), dict) or set(entry[kind_io]) != {"0"}:
             raise ValueError(f"{name}.{kind_io}: native compatibility summary requires only port 0")
 
@@ -156,10 +190,10 @@ def _validate_native(node, entry, parameters, initializers):
     validate_native_recurrent_encoding_coverage(
         entry, kind, bidirectional=directions == 2, name=name,
     )
-    hidden_output = native_recurrent_output_grids(node, entry, 0)[0]
-    if _grid(entry["output"]["0"]) != _grid(hidden_output):
+    hidden_output = native_recurrent_output_grids(node, entry, 0)
+    if hidden_output and _grid(entry["output"]["0"]) != _grid(hidden_output[0]):
         raise ValueError(f"{name}: output summary grid differs from forward internal output")
-    if kind == "LSTM" and _grid(entry["input"]["0"]) != _grid(entry["internal_ops"]["input"]["output"][0]):
+    if kind == "LSTM" and entry["input"] and _grid(entry["input"]["0"]) != _grid(entry["internal_ops"]["input"]["output"][0]):
         raise ValueError(f"{name}: input summary grid differs from forward internal input")
     hidden = attrs.get("hidden_size")
     if type(hidden) is not int or hidden < 1:
@@ -215,6 +249,7 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
         if kind == "PER_TENSOR":
             count = 1
         elif kind == "PER_CHANNEL":
+            group_counts = set()
             if len(shape) == 1:
                 axes = {0}
             else:
@@ -234,6 +269,10 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
                     if axis is None:
                         raise ValueError(f"{name}: unsupported PER_CHANNEL axis for initializer shape {shape} at "
                                          f"{node.name} ({node.op_type}).input[{index}]")
+                    groups = attrs.get("group", 1) if node.op_type == "ConvTranspose" else 1
+                    if groups <= 0 or shape[0] % groups:
+                        raise ValueError(f"{name}: invalid group={groups} for initializer shape {shape}")
+                    group_counts.add(groups)
                     axes.add(axis)
                 if not axes:
                     raise ValueError(f"{name}: unsupported PER_CHANNEL axis for initializer shape {shape} ({context})")
@@ -249,7 +288,12 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
                             or axis % len(shape) != channel_axis):
                         raise ValueError(f"{name}.{field}: expected PER_CHANNEL axis {channel_axis} "
                                          f"for initializer shape {shape} ({context}), got {axis!r}")
+            if len(group_counts) > 1:
+                raise ValueError(f"{name}: incompatible group counts for shared initializer ({context})")
             count = shape[channel_axis]
+            # Earlier artifacts shared a scale per column across groups.
+            if not isinstance(record.get("scale"), list) or len(record["scale"]) != count:
+                count *= next(iter(group_counts), 1)
         else:
             raise ValueError(f"{name}: unsupported ordinary parameter granularity {kind!r}; "
                              f"initializer shape {shape}, consumers: {context}")
@@ -263,7 +307,7 @@ def _validate_parameter_channels(model, parameters, initializers, reference_grap
 
 
 def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
-                                     require_complete=False, scalar_inputs=()):
+                                     require_complete=False, scalar_inputs=(), float_consumers=None):
     """Reject declarations that do not describe the actual clean ONNX graph.
 
     ``reference_graph`` permits names eliminated by Torch simplification; real
@@ -352,6 +396,9 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
             if tensor:
                 consumers[tensor].append((node, index))
     mixed_outputs = []
+    used_float_consumers = set()
+    if float_consumers is None:
+        float_consumers = float_recurrent_consumers(model)
     for node in model.graph.node:
         if node.op_type not in ("GRU", "LSTM") or node.domain not in ("", "ai.onnx"):
             continue
@@ -368,6 +415,8 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
             if not tensor or common_native_recurrent_output_grid(node, entry, output_index) is not None:
                 continue
             grids = native_recurrent_output_grids(node, entry, output_index)
+            if not grids:
+                continue
             mixed_outputs.append((tensor, node.name, output_index, grids))
     visited = set()
     while mixed_outputs:
@@ -380,6 +429,11 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
                 continue
             consumer_entry = activations.get(consumer.name, {})
             independent_input = _port(consumer_entry, "input", input_index)
+            if (consumer.name, input_index) in float_consumers:
+                if independent_input is not None:
+                    raise ValueError(f"{consumer.name}.input[{input_index}]: encoding on a floating-point input")
+                used_float_consumers.add((consumer.name, input_index))
+                continue
             if is_grid_preserving_op(consumer.op_type) and input_index == 0 and independent_input is None:
                 # Data movement preserves the compound directional ownership.
                 # Only an explicit output record starts a new tensor-wide QDQ
@@ -411,3 +465,4 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
                         and tensor not in scalar_constants
                         and _port(entry, "input", index) is None):
                     raise ValueError(f"{node.name}.input[{index}]: missing compiler quantization grid")
+    return used_float_consumers

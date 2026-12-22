@@ -101,6 +101,8 @@ def print_quantizer_info(model, title="量化器信息", verbose=True):
             info['module_name'], info['quantizer_type'] = name.rsplit('.', 1)
             quantizer_info.append(info)
     
+    if not verbose:
+        return quantizer_info
     with log_details(verbose):
         print("\n" + "="*80)
         print(f"{title}")
@@ -250,7 +252,13 @@ def apply_power_of_2_quantization(model, method: str = "round", tolerance: float
     total_quantizers = 0
     modified_quantizers = 0
     
+    seen = set()
     for name, quantizer in named_generic_quantizers(model):
+        if id(quantizer) in seen:
+            continue
+        seen.add(id(quantizer))
+        if not all(quantizer._is_overwrite_allowed.values()):
+            continue
         if quantizer.is_initialized():
             total_quantizers += 1
             if modify_quantizer_to_power_of_2(quantizer, name, method, tolerance, verbose):
@@ -342,7 +350,7 @@ def modify_quantizer_to_power_of_2(quantizer, quantizer_name: str, method: str =
             # 重塑回原始形状
             new_scale = new_scale_flat.view(old_scale.shape)
             
-            with log_details(verbose):
+            if verbose:
                 # 判断 scale 是增大还是减小（取代表值）
                 old_scale_repr = old_scale.mean().item()
                 new_scale_repr = new_scale.mean().item()
@@ -376,7 +384,7 @@ def modify_quantizer_to_power_of_2(quantizer, quantizer_name: str, method: str =
             
             new_scale = torch.tensor(new_scale_val, dtype=old_scale.dtype)
             
-            with log_details(verbose):
+            if verbose:
                 # 判断 scale 是增大还是减小
                 old_scale_val_orig = old_scale.item()
                 scale_direction = "↑" if new_scale_val > old_scale_val_orig else "↓"
@@ -426,7 +434,7 @@ def modify_quantizer_to_power_of_2(quantizer, quantizer_name: str, method: str =
                     with log_details(verbose):
                         print(f"  ⚠️  无法修改 min/max: {str(e)}")
         
-        with log_details(verbose):
+        if verbose:
             # 验证修改后的参数
             verify_scale = quantizer.get_scale()
             verify_min = quantizer.get_min()

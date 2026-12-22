@@ -249,6 +249,7 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
             unless otherwise specified in the config file. (Default: 8)
         in_place (bool, optional): If True, then the given model is modified in-place into a quantized model. (Default: `False`)
         config_file (str or Path, optional): Path to the JSON1 rules file. `None` uses the RX defaults.
+        node_override_config_file (str, Path or dict, optional): JSON2 rules merged before validation.
         default_data_type (QuantizationDataType, optional): Default data type to use for quantizing all
             inputs, outputs and parameters unless otherwise specified in the config file.
             Possible options are QuantizationDataType.int and QuantizationDataType.float.
@@ -269,10 +270,24 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         in_place: bool = False,
         config_file: Optional[Union[str, os.PathLike[str]]] = None,
         default_data_type: QuantizationDataType = QuantizationDataType.int,
+        *,
+        node_override_config_file=None,
+        _rx_whole_model=False,
+        percentile_value=None,
     ):
-        from aimet_common.rx_config import QuantizationRules, resolve_json1_path
+        from aimet_common.rx_config import QuantizationRules, effective_config, resolve_json1_path
 
-        rx_rules = QuantizationRules(resolve_json1_path(config_file))
+        from aimet_torch.rx_rules import _onnx_type
+
+        rx_rules = QuantizationRules(resolve_json1_path(config_file), node_override_config_file,
+                                     operator_types=(_onnx_type(m) for m in model.modules()))
+        if _rx_whole_model:
+            self._rx_calibration = dict(quant_scheme=quant_scheme, percentile_value=percentile_value)
+            calibration = effective_config(rx_rules, **self._rx_calibration)["calibration"]
+            quant_scheme = calibration["method"]
+            percentile_value = calibration["percentile_value"]
+        if quant_scheme is None:
+            quant_scheme = rx_rules.calibration.get("scheme")
         if not quant_scheme:
             old_default = QuantScheme.post_training_tf_enhanced
             new_default = QuantScheme.min_max
@@ -462,9 +477,11 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
                 default_data_type=default_data_type,
             )
 
+        from aimet_common.run_context import get_run
+        if node_override_config_file is not None:
+            get_run(self).snapshot_config(node_override_config_file, "config_file")
         if static_matmul_rewrites:
             # 将角色和形状映射写入同次 SDK 运行记录，用户无需从新图猜测原端口含义。
-            from aimet_common.run_context import get_run
             get_run(self).snapshot_config(
                 {'version': 1, 'operators': static_matmul_rewrites}, 'static_matmul')
 
@@ -523,8 +540,13 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         self.model._rx_constructor_widths = (default_output_bw, default_param_bw)
         self.model._rx_quant_scheme = quant_scheme
         self.model._rx_percentile_value = self._percentile_value
-        self.model._rx_port_roles, self.model._rx_port_shapes = ports
+        (self.model._rx_port_roles, self.model._rx_port_shapes,
+         self.model._rx_edges, self.model._rx_view_edges) = ports
         apply_rules(self.model, rx_rules)
+        if percentile_value is None:
+            percentile_value = rx_rules.calibration.get("percentile_value")
+        if quant_scheme == QuantScheme.post_training_percentile and percentile_value is not None:
+            self.set_percentile_value(percentile_value)
 
     # pylint: disable=arguments-differ
     @overload

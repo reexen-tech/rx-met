@@ -79,6 +79,58 @@ class NativeRecurrentSimInitializationTest(unittest.TestCase):
         path.write_text(json.dumps(document), encoding="utf-8")
         apply_mixed_precision_bitwidth(sim.model, str(path), verbose=False)
 
+    def test_native_switch_overrides_with_both_ordinary_groups_off(self):
+        path = self.directory / "native-switch.json"
+        for kind, operator in (("GRU", quant_gru.QuantGRU), ("LSTM", QuantLSTM)):
+            with self.subTest(kind=kind):
+                path.write_text(json.dumps({
+                    "op_group": {"TE": {"is_quantized": False}, "VE": {"is_quantized": False}},
+                    kind + "_config": {"quantization_config": {"is_quantized": True}},
+                }))
+                module = operator(3, 4, batch_first=True)
+                module.load_bitwidth_config(path)
+                self.assertTrue(module.use_quantization)
+                sim, _, x, _ = self.fixture(kind, config_file=path)
+                self.assertTrue(sim.model.rnn.use_quantization)
+                self.assertIsNone(sim.model.head.param_quantizers["weight"])
+                self.apply_config(sim, {"layer_name_config": {"rnn": {"quantization_config": {"is_quantized": False}}}})
+                self.assertFalse(sim.model.rnn.use_quantization)
+                sim.compute_encodings(lambda model: model(x))
+                self.assertTrue(torch.isfinite(sim.model(x)).all())
+
+    def test_standalone_inherits_without_native_sections(self):
+        path = self.directory / "defaults.json"
+        path.write_text(json.dumps({
+            "defaults": {"activations": {"input_bitwidth": 10, "output_bitwidth": 12},
+                         "params": {"weight": {"bitwidth": 6}},
+                         "power_of_2": {"enabled": True, "method": "round", "tolerance": 0}},
+            "op_type": {"Gemm": {"output_bitwidth": 11}},
+        }))
+        for operator in (quant_gru.QuantGRU, QuantLSTM):
+            module = operator(3, 4, batch_first=True)
+            module.load_bitwidth_config(path)
+            for point, bits in (("input", 10), ("output", 12), ("weight_ih", 6), ("weight_hh_linear", 11)):
+                self.assertEqual(module.get_quant_config(point)["bitwidth"], bits)
+            self.assertEqual((module.po2_method, module.po2_tolerance), ("round", 0))
+            if operator is QuantLSTM:
+                self.assertEqual(module.get_quant_config()["scale_mode"], "pot2")
+            else:
+                self.assertTrue(module.use_po2_scale)
+
+    def test_standalone_native_power_of_2_switch(self):
+        path = self.directory / "native.json"
+        for kind, operator in (("GRU", quant_gru.QuantGRU), ("LSTM", QuantLSTM)):
+            for enabled in (False, True):
+                with self.subTest(kind=kind, enabled=enabled):
+                    module = operator(3, 4, batch_first=True)
+                    config = {"use_quantization": True, "power_of_2": {
+                        "enabled": enabled, "method": "round", "tolerance": 0}}
+                    path.write_text(json.dumps({kind + "_config": {"quantization_config": config}}))
+                    module.load_bitwidth_config(path)
+                    actual = module.use_po2_scale if kind == "GRU" else module.get_quant_config()["scale_mode"] == "pot2"
+                    self.assertEqual(actual, enabled)
+                    self.assertEqual((module.po2_method, module.po2_tolerance), ("round", 0))
+
     def test_standalone_loaders_accept_unified_and_legacy_configs(self):
         original_import = builtins.__import__
 

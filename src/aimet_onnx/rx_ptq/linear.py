@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 from collections import defaultdict
 
 import onnx
 from onnx import TensorProto, helper, numpy_helper
+
+from aimet_onnx.static_tensors import static_tensors
 
 
 _METADATA_KEY = 'rx_met.linear_normalization'
@@ -111,6 +114,14 @@ def _validate_group(model, group):
         for name, source, target in ((names[0], group['input'], group['gemm_input']),
                                      (names[1], group['gemm_output'], group['output'])):
             matches = nodes[name]
+            if len(matches) == 1 and name == names[0] and matches[0].op_type == 'Flatten':
+                flatten = matches[0]
+                if (flatten.domain not in ('', 'ai.onnx') or list(flatten.input) != [source]
+                        or list(flatten.output) != [target] or len(flatten.attribute) != 1
+                        or flatten.attribute[0].name != 'axis'
+                        or flatten.attribute[0].i != len(group['input_shape']) - 1):
+                    raise ValueError(f'Invalid Linear input Flatten {name}')
+                continue
             if (len(matches) != 1 or matches[0].op_type != 'Reshape'
                     or matches[0].domain not in ('', 'ai.onnx')
                     or len(matches[0].input) != 2 or matches[0].input[0] != source
@@ -145,11 +156,7 @@ def _constants(model):
     return constants
 
 
-def _tensor_info(model):
-    try:
-        inferred = onnx.shape_inference.infer_shapes(model)
-    except (onnx.shape_inference.InferenceError, ValueError):
-        inferred = model
+def _value_info(inferred):
     result = {}
     for value in (*inferred.graph.input, *inferred.graph.value_info, *inferred.graph.output):
         tensor = value.type.tensor_type
@@ -160,6 +167,36 @@ def _tensor_info(model):
                 shape = [dim.dim_value for dim in dims]
         result[value.name] = (tensor.elem_type, shape)
     return result
+
+
+def _tensor_info(model):
+    try:
+        inferred = onnx.shape_inference.infer_shapes(model)
+    except (onnx.shape_inference.InferenceError, ValueError):
+        inferred = model
+    infos = _value_info(inferred)
+    missing = {mm.input[0] for mm, _, _ in _candidates(model, _constants(model))
+               if mm.input and infos.get(mm.input[0], (None, None))[1] is None}
+    if not missing or any(infos[v.name][1] is None for v in model.graph.input):
+        return infos
+
+    # Resolve shape arithmetic on static graphs without specializing to a sample.
+    # ORT's public wrapper writes the model to cwd on incomplete inference.
+    try:
+        from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference
+        engine = SymbolicShapeInference(2**31 - 1, False, False, 0)
+        engine._preprocess(model)
+        while engine.run_:
+            engine._infer_impl()
+        resolved = _value_info(engine.out_mp_)
+    except (ImportError, AttributeError, AssertionError, ValueError, TypeError, KeyError,
+            IndexError, RuntimeError, NotImplementedError) as exc:
+        logging.getLogger(__name__).debug("Incomplete Linear shape inference: %s", exc)
+        return infos
+    for name in missing:
+        if name in resolved and resolved[name][1] is not None:
+            infos[name] = resolved[name]
+    return infos
 
 
 def _candidates(model, constants):
@@ -226,13 +263,53 @@ def _unique_name(base, used):
     return name
 
 
+def _separate_gemm_biases(model, groups, used):
+    """Independent accumulator inputs can require distinct bias grids after calibration."""
+    initializers = {t.name: t for t in model.graph.initializer}
+    inputs = {v.name for v in model.graph.input}
+    owners = defaultdict(dict)
+    for node in model.graph.node:
+        if node.op_type != 'Gemm' or node.domain not in ('', 'ai.onnx') or len(node.input) != 3:
+            continue
+        x, weight, bias = node.input
+        if bias not in initializers or bias in inputs:
+            continue
+        bindings = owners[bias]
+        key = (x, weight)
+        if key not in bindings:
+            if not bindings:
+                bindings[key] = bias
+            else:
+                clone = model.graph.initializer.add()
+                clone.CopyFrom(initializers[bias])
+                clone.name = _unique_name(bias + '.' + node.name, used)
+                bindings[key] = clone.name
+        node.input[2] = bindings[key]
+        if node.name in groups:
+            groups[node.name]['bias'] = node.input[2]
+
+
 def normalize_linear_graph(model: onnx.ModelProto) -> onnx.ModelProto:
     """Copy the graph and replace safe MatMul + constant bias Add with Gemm."""
     result = copy.deepcopy(model)
     groups = linear_groups(result)
+    # Keep the alias name (and its independent parameter grid) for a static
+    # Identity weight. Do not rewrite data paths or overridable graph inputs.
+    weights = {v for n in result.graph.node if n.op_type in ('Gemm', 'MatMul', 'BatchNormalization')
+               and n.domain in ('', 'ai.onnx') for v in n.input[1:]}
+    static = static_tensors(result)
+    for node in list(result.graph.node):
+        if (node.op_type in ('Identity', 'Constant') and len(node.output) == 1
+                and node.output[0] in weights and node.output[0] in static):
+            name = node.output[0]
+            param = result.graph.initializer.add()
+            param.CopyFrom(static[name])
+            param.name = name
+            result.graph.node.remove(node)
     constants = _constants(result)
     infos = _tensor_info(result)
     replacements, removed = {}, set()
+    reshaped = {v for n in result.graph.node if n.op_type == 'Reshape' for v in n.output}
     used = {node.name for node in result.graph.node}
     used.update(name for node in result.graph.node for name in (*node.input, *node.output))
     used.update(value.name for value in (*result.graph.input, *result.graph.output,
@@ -252,15 +329,19 @@ def normalize_linear_graph(model: onnx.ModelProto) -> onnx.ModelProto:
             gemm_output = _unique_name(name + '.linear_output', used)
             input_reshape = _unique_name(name + '.linear_input_reshape', used)
             output_reshape = _unique_name(name + '.linear_output_reshape', used)
-            input_target = _unique_name(name + '.linear_input_shape', used)
             output_target = _unique_name(name + '.linear_output_shape', used)
             flat_shape = [math.prod(input_shape[:-1]), input_shape[-1]]
-            result.graph.initializer.extend([
-                helper.make_tensor(input_target, TensorProto.INT64, [2], flat_shape),
-                helper.make_tensor(output_target, TensorProto.INT64, [len(output_shape)], output_shape),
-            ])
-            before.append(helper.make_node('Reshape', [matmul.input[0], input_target],
-                                           [gemm_input], name=input_reshape))
+            if matmul.input[0] in reshaped:
+                # Avoid fusing a runtime-computed Reshape target with a constant one in ORT.
+                before.append(helper.make_node('Flatten', [matmul.input[0]], [gemm_input],
+                                               axis=len(input_shape) - 1, name=input_reshape))
+            else:
+                input_target = _unique_name(name + '.linear_input_shape', used)
+                result.graph.initializer.append(helper.make_tensor(input_target, TensorProto.INT64, [2], flat_shape))
+                before.append(helper.make_node('Reshape', [matmul.input[0], input_target],
+                                               [gemm_input], name=input_reshape))
+            result.graph.initializer.append(
+                helper.make_tensor(output_target, TensorProto.INT64, [len(output_shape)], output_shape))
             after.append(helper.make_node('Reshape', [gemm_output, output_target],
                                           [output], name=output_reshape))
             result.graph.value_info.extend([
@@ -281,12 +362,14 @@ def normalize_linear_graph(model: onnx.ModelProto) -> onnx.ModelProto:
             'generated_nodes': [node.name for node in (*before, *after)],
             'input_reshape': input_reshape, 'output_reshape': output_reshape,
         }
-    if not replacements:
+    if replacements:
+        nodes = [replacement for node in result.graph.node if node.name not in removed
+                 for replacement in replacements.get(node.name, [node])]
+        result.graph.ClearField('node')
+        result.graph.node.extend(nodes)
+    _separate_gemm_biases(result, groups, used)
+    if not groups:
         return result
-    nodes = [replacement for node in result.graph.node if node.name not in removed
-             for replacement in replacements.get(node.name, [node])]
-    result.graph.ClearField('node')
-    result.graph.node.extend(nodes)
     intermediate_names = {groups[name]['intermediate'] for name in replacements}
     values = [value for value in result.graph.value_info if value.name not in intermediate_names]
     result.graph.ClearField('value_info')

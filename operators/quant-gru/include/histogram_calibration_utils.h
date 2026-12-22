@@ -29,6 +29,6 @@ void collectAllHistogramsGPU(
     int time_steps, int batch_size, int input_size, int hidden_size,
     const float *z_pres, const float *r_pres, const float *g_pres, size_t pres_size,
     const OperatorQuantConfig &bitwidth_config,
-    cudaStream_t stream = 0);
+    cudaStream_t stream = 0, bool observe_initial = false);
 
 

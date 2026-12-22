@@ -1,4 +1,4 @@
-"""Recognize mathematical literal ports in complete standard GELU formulas."""
+"""Recognize literal ports in Pow, Where and standard GELU formulas."""
 
 from __future__ import annotations
 
@@ -8,6 +8,36 @@ import math
 import numpy as np
 import onnx
 from onnx import TensorProto, numpy_helper
+
+from .static_tensors import static_tensors
+
+
+# ONNX inputs folded into scalar attributes by the compiler. Each rule
+# specifies arity and eligible data ports. Other uses of the tensor stay live.
+_FLOAT_TYPES = (TensorProto.FLOAT, TensorProto.FLOAT16, TensorProto.BFLOAT16, TensorProto.DOUBLE)
+_ATTRIBUTE_PORTS = {
+    'Pow': (2, {1: None}),
+    'Where': (3, {1: _FLOAT_TYPES, 2: _FLOAT_TYPES}),
+}
+
+
+def scalar_attribute_ports(model):
+    """Return static scalar ports only. Dynamic, overridable and vector inputs are data."""
+    constants = static_tensors(model)
+    names = Counter(node.name for node in model.graph.node)
+    result = {}
+    for node in model.graph.node:
+        rule = _ATTRIBUTE_PORTS.get(node.op_type)
+        if not rule or node.domain not in ('', 'ai.onnx') or not node.name or names[node.name] != 1:
+            continue
+        arity, ports = rule
+        if node.attribute or len(node.input) != arity or len(node.output) != 1:
+            continue
+        for index, dtypes in ports.items():
+            tensor = constants.get(node.input[index])
+            if tensor is not None and math.prod(tensor.dims) == 1 and (dtypes is None or tensor.data_type in dtypes):
+                result[node.name, index] = node.input[index]
+    return result
 
 
 def scalar_constant_values(model: onnx.ModelProto) -> dict[str, float]:
@@ -20,7 +50,9 @@ def scalar_constant_values(model: onnx.ModelProto) -> dict[str, float]:
                 or len(node.output) != 1 or len(node.attribute) != 1):
             continue
         attribute = node.attribute[0]
-        if attribute.name == 'value' and attribute.type == onnx.AttributeProto.TENSOR:
+        if attribute.name == 'value_float' and attribute.type == onnx.AttributeProto.FLOAT:
+            tensors[node.output[0]].append(onnx.helper.make_tensor(node.output[0], TensorProto.FLOAT, [], [attribute.f]))
+        elif attribute.name == 'value' and attribute.type == onnx.AttributeProto.TENSOR:
             tensors[node.output[0]].append(attribute.t)
     graph_inputs = {value.name for value in model.graph.input}
     result = {}
@@ -39,8 +71,8 @@ def scalar_constant_values(model: onnx.ModelProto) -> dict[str, float]:
     return result
 
 
-def identify_math_scalar_constants(model: onnx.ModelProto) -> dict[tuple[str, int], str]:
-    """Map literal ports in complete FP32 erf/tanh GELU expansions to tensors.
+def identify_math_scalar_constants(model: onnx.ModelProto, *, attributes=None) -> dict[tuple[str, int], str]:
+    """Map scalar exponents, floating Where branches and FP32 GELU literals to tensors.
 
     Only the canonical formulas and their two common final multiplication
     associations are recognized. Ports, rather than whole tensors, are exempt:
@@ -118,7 +150,7 @@ def identify_math_scalar_constants(model: onnx.ModelProto) -> dict[tuple[str, in
                 return None
         return {**half_ports, **shifted[1], **function[1]}
 
-    protected = {}
+    protected = scalar_attribute_ports(model) if attributes is None else dict(attributes)
     for node in model.graph.node:
         if not node.output or op(node.output[0], 'Mul', 2) is None:
             continue

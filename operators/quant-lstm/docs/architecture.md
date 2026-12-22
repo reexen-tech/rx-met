@@ -124,8 +124,7 @@ CMake 构建 `quant_lstm` 静态库，并根据选项加入 CUDA 源码。安装
 - 可选 C++ 示例。
 
 Python extension 通过 `pytorch/setup.py` 链接 `build/libquant_lstm.a`。wheel 包含
-Python 模块、native extension 和默认配置，安装后不依赖源码目录。rx-met 应用包
-提供配套 wheel；单独使用 QuantLSTM 时可在兼容环境中从源码构建。完整命令见
+Python 模块、native extension 和默认配置。源码构建和 wheel 安装方法见
 [安装指南](installation.md)。
 
 ## 7. 验证策略

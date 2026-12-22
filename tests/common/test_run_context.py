@@ -902,6 +902,33 @@ with execution(sys.argv[1]):
         self.assertEqual(record['started_at'], '2026-10-27T10:53:08.000000+08:00')
         self.assertEqual(record['finished_at'], record['started_at'])
 
+    def test_four_files_on_failure_and_fixed_directory_reuse(self):
+        runtime.configure_output(timestamp_output=False)
+        with self.assertRaisesRegex(ValueError, "stage failed"):
+            with runtime.execution(self.root) as run:
+                with runtime.log_details(False):
+                    runtime.log_print("failed debug")
+                for _ in range(3):
+                    run.message("repeat warning", level=logging.WARNING, console=False)
+                raise ValueError("stage failed")
+        log = (self.root / 'run.log').read_text()
+        debug = (self.root / 'debug.log').read_text()
+        self.assertIn('ValueError: stage failed', log)
+        self.assertNotIn("Traceback", log)
+        self.assertIn("Traceback", debug)
+        self.assertIn("failed debug", debug)
+        self.assertEqual(debug.count("repeat warning"), 3)
+        self.assertEqual(log.count("WARNING rx-met: repeat warning"), 1)
+        self.assertEqual(self.read_record(run)["warning_count"], 3)
+        path = self.root / "quantization_report.json"
+        self.assertEqual(json.loads(path.read_text())["status"], "failed")
+        with runtime.execution(self.root) as new_run:
+            self.assertEqual(json.loads(path.read_text())["status"], "running")
+        details = json.loads(path.read_text())
+        self.assertEqual(details["execution_id"], new_run.execution_id)
+        self.assertEqual(details["status"], "success")
+        self.assertNotIn("failed debug", (self.root / 'debug.log').read_text())
+
     def test_log_timestamps_convert_utc_epoch_to_beijing_time(self):
         utc = datetime.datetime(2026, 10, 26, 18, 53, 8, 820401, datetime.timezone.utc)
         message = logging.LogRecord('execution-time-test', logging.INFO, '', 0,
@@ -958,8 +985,11 @@ with execution(sys.argv[1]):
         self.assertNotIn('file-only detail', console.getvalue())
         self.assertIn('console detail', console.getvalue())
         self.assertIn('ordinary output', console.getvalue())
-        for message in ('file-only detail', 'console detail', 'ordinary output'):
-            self.assertEqual(text.count(message), 1)
+        self.assertEqual(text.count('ordinary output'), 1)
+        details = (run.root / 'debug.log').read_text()
+        for message in ('file-only detail', 'console detail'):
+            self.assertNotIn(message, text)
+            self.assertEqual(details.count(message), 1)
 
     def test_nested_export_reuses_workflow_and_snapshots_changed_config(self):
         config = self.root / 'quantization.json'
@@ -1074,7 +1104,7 @@ with execution(sys.argv[1]):
                 warnings.warn('file-only warning', UserWarning)
         self.assertNotIn('raw file-only diagnostic', console.getvalue())
         self.assertNotIn('file-only warning', console.getvalue())
-        self.assertIn('raw file-only diagnostic', (run.root / 'run.log').read_text())
+        self.assertIn('raw file-only diagnostic', (run.root / 'debug.log').read_text())
         self.assertIn('UserWarning: file-only warning', (run.root / 'run.log').read_text())
 
     def test_capture_restores_streams_when_console_flush_fails(self):
@@ -1126,7 +1156,8 @@ with execution(sys.argv[1]):
             (run.exports / 'model.onnx').write_bytes(b'model')
         self.assertFalse(automatic.exists())
         self.assertEqual(run.output_root, target)
-        self.assertIn('early diagnostic', (run.root / 'run.log').read_text())
+        self.assertIn('early diagnostic', (run.root / 'debug.log').read_text())
+        self.assertNotIn('early diagnostic', (run.root / 'run.log').read_text())
         self.assertEqual(runtime.metadata_directory(target), run.exports)
         with runtime.export_execution(target) as second:
             (second.exports / 'model.onnx').write_bytes(b'new model')
@@ -1147,7 +1178,7 @@ with execution(sys.argv[1]):
                 logger.info('console info')
             self.assertNotIn('file debug', console.getvalue())
             self.assertEqual(console.getvalue().count('console info'), 1)
-            text = (run.root / 'run.log').read_text()
+            text = (run.root / 'debug.log').read_text()
             self.assertEqual(text.count('file debug'), 1)
             self.assertEqual(text.count('console info'), 1)
         finally:
@@ -1227,7 +1258,7 @@ raise ValueError('failure after preparation')
                 logger.debug('detailed file record')
                 logger.info('quiet file record')
             self.assertEqual(output.getvalue(), '')
-            text = (run.root / 'run.log').read_text()
+            text = (run.root / 'debug.log').read_text()
             self.assertIn('detailed file record', text)
             self.assertIn('quiet file record', text)
         finally:
@@ -1257,7 +1288,7 @@ raise ValueError('failure after preparation')
             self.assertNotIn('first-area-', console)
             self.assertIn('second-area-visible', console)
             self.assertIn('second-area-debug-visible', console)
-            text = (run.root / 'run.log').read_text()
+            text = (run.root / 'debug.log').read_text()
             for message in ('first-area-hidden', 'second-area-visible', 'first-area-debug',
                             'first-area-still-hidden', 'second-area-debug-visible'):
                 self.assertEqual(text.count(message), 1)

@@ -156,6 +156,7 @@ struct GRUQuantParamsPy {
     std::vector<float> scale_W_;
     std::vector<float> scale_R_;
     std::vector<float> scale_bw_;
+    bool bias_aligned_ = false;
     std::vector<float> scale_br_;
     // Linear 输出参数 (GEMM+bias)
     float scale_weight_ih_linear_;
@@ -1177,6 +1178,7 @@ void GRUQuantParamsPy::from_cpp(const GRUQuantParams &cpp_params) {
     read_channel(cpp_params.W_, scale_W_);
     read_channel(cpp_params.R_, scale_R_);
     read_channel(cpp_params.bw_, scale_bw_);
+    bias_aligned_ = cpp_params.bias_aligned_;
     read_channel(cpp_params.br_, scale_br_);
 
     // Linear 输出参数
@@ -1240,6 +1242,7 @@ GRUQuantParams GRUQuantParamsPy::to_cpp() const {
     fill_channel(cpp_params.W_, bitwidth_config_.W_granularity_, scale_W_, "W");
     fill_channel(cpp_params.R_, bitwidth_config_.R_granularity_, scale_R_, "R");
     fill_channel(cpp_params.bw_, bitwidth_config_.bw_granularity_, scale_bw_, "bw");
+    cpp_params.bias_aligned_ = bias_aligned_;
     fill_channel(cpp_params.br_, bitwidth_config_.br_granularity_, scale_br_, "br");
 
     // Linear 输出参数
@@ -1282,7 +1285,13 @@ float decode_effective_scale_wrapper(float scale, bool usePOT2) {
     return decode_scale_for_python(fixed, shift);
 }
 
+#ifndef RX_MET_CPU_ONLY
+#include "../../../common/mixed_binding.h"
+#endif
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+#ifndef RX_MET_CPU_ONLY
+    rx_mixed::bind(m);
+#endif
     m.doc() = "GRU Interface Python Bindings";
 #ifdef USE_REAL_ACTIVATION
     constexpr bool use_real_activation = true;
@@ -1443,6 +1452,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     .def_readwrite("scale_W_", &GRUQuantParamsPy::scale_W_)
     .def_readwrite("scale_R_", &GRUQuantParamsPy::scale_R_)
     .def_readwrite("scale_bw_", &GRUQuantParamsPy::scale_bw_)
+    .def_readwrite("bias_aligned_", &GRUQuantParamsPy::bias_aligned_)
     .def_readwrite("scale_br_", &GRUQuantParamsPy::scale_br_)
         // Linear 输出参数 (GEMM+bias)
         .def_readwrite("scale_weight_ih_linear_", &GRUQuantParamsPy::scale_weight_ih_linear_)

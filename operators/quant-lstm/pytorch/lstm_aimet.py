@@ -83,8 +83,8 @@ def _merge_stage_overrides(base, overrides, path="", *, reject_conflicts=True):
     return merged
 
 
-def _stage_quantization_config(section):
-    notes = {"comment", "description", "examples"}
+def _stage_quantization_config(section, source="LSTM_config"):
+    notes = {"common", "comment", "description", "examples"}
     if not isinstance(section, dict):
         raise ValueError("LSTM_config must be an object")
     allowed = {"quantization_config", "operator_config", "use_quantization", "quant_config"}
@@ -95,15 +95,17 @@ def _stage_quantization_config(section):
     if not isinstance(options, dict):
         raise ValueError("LSTM quantization_config must be an object")
     fields = {"use_quantization", "scale_mode", "po2_method", "po2_tolerance"}
-    unknown = set(options) - fields - notes
+    unknown = set(options) - fields - notes - {"is_quantized", "power_of_2"}
     if unknown:
         raise ValueError(f"Unknown LSTM quantization_config fields: {sorted(unknown)}")
     if "use_quantization" in section:
         warnings.warn(
-            "LSTM use_quantization has moved to quantization_config.use_quantization.",
+            "LSTM 的 use_quantization 已迁移到 quantization_config.is_quantized。",
             FutureWarning, stacklevel=3,
         )
-    enabled = None
+    enabled = options.get("is_quantized")
+    if enabled is not None and type(enabled) is not bool:
+        raise ValueError(f"{source}.quantization_config.is_quantized 请填写 true 或 false。")
     for block in (section, options):
         if "use_quantization" not in block:
             continue
@@ -111,10 +113,27 @@ def _stage_quantization_config(section):
         if not isinstance(requested, bool):
             raise ValueError("LSTM quantization_config.use_quantization must be boolean")
         if enabled is not None and enabled != requested:
-            raise ValueError("Conflicting LSTM settings for use_quantization and quantization_config.use_quantization")
+            raise ValueError(f"{source}.quantization_config.is_quantized 与旧 use_quantization 冲突，"
+                             "请保留新字段（Conflicting LSTM settings）。")
         enabled = requested
 
     settings = {key: options[key] for key in fields - {"use_quantization"} if key in options}
+    policy = options.get("power_of_2")
+    if policy is not None:
+        path = f"{source}.quantization_config.power_of_2"
+        if not isinstance(policy, dict) or set(policy) - notes - {"enabled", "method", "tolerance"}:
+            raise ValueError(f"{path} 请填写包含 enabled、method、tolerance 的对象。")
+        for key, target in (("enabled", "scale_mode"), ("method", "po2_method"), ("tolerance", "po2_tolerance")):
+            value = policy.get(key)
+            if value is None:
+                continue
+            if key == "enabled":
+                if type(value) is not bool:
+                    raise ValueError(f"{path}.enabled 请填写 true 或 false。")
+                value = "pot2" if value else "affine"
+            if target in settings and settings[target] != value:
+                raise ValueError(f"{path}.{key} 与旧字段 {target} 冲突，请删除旧字段或统一取值。")
+            settings[target] = value
     if "operator_config" in section:
         points = section["operator_config"]
         if not isinstance(points, dict):
@@ -125,7 +144,15 @@ def _stage_quantization_config(section):
                 continue
             if not isinstance(point, dict):
                 raise ValueError(f"LSTM operator_config.{name} must be an object")
-            operators[name] = {key: value for key, value in point.items() if key not in notes}
+            fields = {key: value for key, value in point.items() if key not in notes}
+            signed = fields.pop("signed", None)
+            if signed is not None:
+                if type(signed) is not bool:
+                    raise ValueError(f"{source}.operator_config.{name}.signed 请填写 true 或 false。")
+                if fields.get("is_unsigned") is not None and fields["is_unsigned"] is not (not signed):
+                    raise ValueError(f"{source}.operator_config.{name} 的 signed 与 is_unsigned 冲突。")
+                fields["is_unsigned"] = not signed
+            operators[name] = fields
         if operators:
             settings["operators"] = operators
     if "quant_config" in section:
@@ -137,6 +164,15 @@ def _stage_quantization_config(section):
         settings = _merge_stage_overrides(legacy, settings)
     else:
         settings = {"schema_version": 1, **settings} if settings else None
+    if settings and "operators" in settings:
+        points = settings["operators"]
+        for key in points:
+            if key in {"bias_ih", "bias_hh", "bw", "br"}:
+                raise ValueError(f"{source}.{key} 已移除，请统一使用 operator_config.bias。")
+        if "bias" in points:
+            bias = points.pop("bias")
+            points["bias_ih"] = bias
+            points["bias_hh"] = deepcopy(bias)
     return enabled, settings
 
 
@@ -311,13 +347,28 @@ class LSTMAimetIntegration:
         config = config_file if isinstance(config_file, dict) else _strict_json_loads(
             Path(config_file).read_text(encoding="utf-8"))
         section = config.get("LSTM_config")
-        if section is None:
+        requested, disabled = None, frozenset()
+        width = None
+        if "defaults" in config or "op_type" in config or any(
+                isinstance(v, dict) and "is_quantized" in v
+                for v in (section or {}).get("operator_config", {}).values()):
+            from aimet_common.rx_recurrent_config import standalone_native_section, extract_point_switches
+            path = "JSON1" if isinstance(config_file, dict) else str(config_file)
+            section, width = standalone_native_section(config, "LSTM", path, with_alignment=True)
+            requested, disabled = extract_point_switches(section)
+        if not section:
             return
-        enabled, settings = _stage_quantization_config(section)
+        source = "LSTM_config" if isinstance(config_file, dict) else f"{config_file}.LSTM_config"
+        enabled, settings = _stage_quantization_config(section, source)
+        if disabled != getattr(self, "_rx_disabled_points", frozenset()) and (
+                self.is_calibrated() or self.quant_params_locked()):
+            raise RuntimeError("Reset LSTM calibration before changing point switches")
         if settings is not None:
             self.load_quant_config(settings)
         if enabled is not None:
             self.use_quantization = enabled
+        self._rx_requested_input, self._rx_disabled_points = requested, disabled
+        self._rx_bias_width = width if width and self.bias else None
         with log_details(verbose):
             print(f"[QuantLSTM] {getattr(self, '_module_name', '')}: configuration loaded")
 
@@ -352,6 +403,9 @@ class LSTMAimetIntegration:
         method, tolerance = _validate_po2_policy(
             self.po2_method if method is None else method,
             self.po2_tolerance if tolerance is None else tolerance)
+        if getattr(self, "_rx_mixed_loaded", None):
+            from aimet_common.rx_mixed_recurrent import validate_loaded_po2
+            return validate_loaded_po2(self, method, tolerance)
         unchanged = (self.get_quant_config()["scale_mode"] == "pot2"
                      and method == self.po2_method and tolerance == self.po2_tolerance)
         if unchanged:
@@ -369,6 +423,13 @@ class LSTMAimetIntegration:
     def enable_po2(self, method=None, tolerance=None):
         """统一原生校准和后处理策略；省略参数时沿用配置，不覆盖用户策略。"""
         method, tolerance = self.validate_po2(method, tolerance)
+        if getattr(self, "_rx_mixed_loaded", None):
+            from aimet_common.rx_mixed_recurrent import enable_loaded_po2
+            if enable_loaded_po2(self, method, tolerance):
+                config = self.get_quant_config()
+                config.update(scale_mode="pot2", po2_method=method, po2_tolerance=tolerance)
+                self._set_mixed_po2_config(config)
+            return
         if (self.get_quant_config()["scale_mode"] == "pot2"
                 and method == self.po2_method and tolerance == self.po2_tolerance):
             return
@@ -390,6 +451,8 @@ class LSTMAimetIntegration:
         bias_ranges = deepcopy(getattr(self, "_po2_bias_ranges", {}))
         for field in ("operators", "operators_reverse"):
             for name, encoding in document.get(field, {}).items():
+                if name in ("bias_ih", "bias_hh") and getattr(self, "_rx_bias_width", None):
+                    continue
                 bitwidth, unsigned = _parse_encoding_dtype(
                     encoding["dtype"], symmetric=encoding["symmetric"])
                 qmax = (1 << (bitwidth if unsigned else bitwidth - 1)) - 1
@@ -440,6 +503,9 @@ class LSTMAimetIntegration:
                     "real_max": [s * (qmax - z) for s, z in zip(scales, zero_points)],
                 }.items():
                     encoding[key] = values_out if vector else values_out[0]
+            if field in document and getattr(self, "_rx_bias_width", None):
+                from aimet_common.rx_recurrent_bias import align_lstm
+                align_lstm(self, document[field], field == "operators_reverse")
         document["model_info"]["use_pot2_scale"] = True
         document["execution_metadata"].update(
             standard_scale_mode="pot2", po2_method=method, po2_tolerance=tolerance)
@@ -460,7 +526,7 @@ class LSTMAimetIntegration:
     ) -> dict:
         """Merge GRU-compatible public encodings, with ONNX IOFC parameters.
 
-        Like GRU, stage and ONNX exports use the same public encoding layout.
+        Stage and compiler encodings share one direction-major bias record.
         Native checkpoints are available separately through export_quant_params().
         """
         if not self.is_calibrated():
@@ -468,6 +534,9 @@ class LSTMAimetIntegration:
                 raise RuntimeError("QuantLSTM must be calibrated before exporting encodings")
             return encodings_dict
         name = module_name if module_name is not None else getattr(self, "_module_name", "lstm")
+        if getattr(self, "_rx_mixed_loaded", None):
+            from aimet_common.rx_mixed_recurrent import export_loaded
+            return export_loaded(self, encodings_dict, name)
         doc = self.export_quant_params()
         ops = doc["operators"]
         entry = {
@@ -481,6 +550,9 @@ class LSTMAimetIntegration:
         }
         if "operators_reverse" in doc:
             entry["internal_ops_reverse"] = _internal_encodings(doc["operators_reverse"])
+        if getattr(self, "_rx_disabled_points", None):
+            from aimet_common.rx_mixed_recurrent import prune
+            prune(entry, self._rx_disabled_points)
         params = {}
         for suffix, operators in (("weight_ih.weight", ("weight_ih",)),
                                   ("weight_hh.weight", ("weight_hh",)),
@@ -511,10 +583,16 @@ class LSTMAimetIntegration:
             return False
         if not isinstance(entry, dict) or entry.get("is_LSTM") is not True:
             raise ValueError(f"Expected LSTM activation encodings: {name}")
+        params = encodings_dict.get("param_encodings", {})
+        if any(f"{name}.{role}" in params for role in ("bias_ih", "bias_hh")):
+            raise ValueError(f"{name}: expected one packed .bias encoding")
+        required = set(self.get_quant_config()["operators"]) - _PARAMETER_OPERATORS
+        if getattr(self, "_rx_disabled_points", None):
+            from aimet_common.rx_mixed_recurrent import restore
+            return restore(self, encodings_dict, name, "LSTM")
         directions = 2 if self.bidirectional else 1
         if not self.bidirectional and "internal_ops_reverse" in entry:
             raise ValueError(f"Unexpected reverse LSTM encodings: {name}")
-        required = set(self.get_quant_config()["operators"]) - _PARAMETER_OPERATORS
         operators = []
         for field in ("internal_ops", "internal_ops_reverse")[:directions]:
             internal = entry.get(field)
@@ -527,17 +605,25 @@ class LSTMAimetIntegration:
                     raise ValueError(f"Expected one internal encoding: {name}.{field}.{operator}")
                 values[operator] = _native_encoding(records[0], f"{name}.{field}.{operator}")
             operators.append(values)
-        params = encodings_dict.get("param_encodings", {})
-        for suffix, names in (("weight_ih.weight", ("weight_ih",)),
-                              ("weight_hh.weight", ("weight_hh",)),
-                              ("bias", ("bias_ih", "bias_hh"))):
-            if suffix == "bias" and not self.bias:
-                continue
+        groups = [("weight_ih.weight", ("weight_ih",)), ("weight_hh.weight", ("weight_hh",))]
+        if self.bias:
+            groups.append(("bias", ("bias_ih", "bias_hh")))
+        for suffix, names in groups:
             key = f"{name}.{suffix}"
             if key not in params:
                 raise ValueError(f"Missing LSTM parameter encoding: {key}")
             unpacked = _unpack_parameter(params[key], names, self.hidden_size, directions, key)
             for values, parameters in zip(operators, unpacked):
+                for role, encoding in parameters.items():
+                    granularity = self.get_quant_config(role)["granularity"]
+                    if granularity == "per_channel":
+                        continue
+                    span = self.hidden_size * (4 if granularity == "per_tensor" else 1)
+                    for field in _ENCODING_FIELDS:
+                        rows = encoding[field]
+                        if any(v != rows[i // span * span] for i, v in enumerate(rows)):
+                            raise ValueError(f"{name}.{role} 的 {field} 与配置的 granularity 不一致。")
+                    encoding["enc_type"] = granularity.upper()
                 values.update(parameters)
         scales = [scale for values in operators for encoding in values.values()
                   for scale in (encoding["scale"] if isinstance(encoding["scale"], list)

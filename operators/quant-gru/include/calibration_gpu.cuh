@@ -572,7 +572,7 @@ void updateGRUQuantizationRangesGPU(
     const float* z_pres, const float* r_pres, const float* g_pres,
     size_t pres_size,
     GRUQuantizationRanges& quant_ranges,
-    cudaStream_t stream = 0);
+    cudaStream_t stream = 0, bool observe_initial = false);
 
 // ============================================================================
 // 转换函数：GPU 直方图 -> CPU Histogram

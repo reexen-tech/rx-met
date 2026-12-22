@@ -79,7 +79,7 @@ class PtqEvaluationTest(unittest.TestCase):
         expected_second = [value + 1 for value in expected]
         with self.assertRaisesRegex(RuntimeError, 'batch 1'):
             pipeline.verify_onnx_ptq_artifacts(artifacts, self.fixture.feed, expected,
-                config_file=str(self.fixture.config), quant_scheme='tf',
+                base_config_file=self.fixture.config, quant_scheme='tf',
                 validation_feeds=[self.fixture.feed, self.fixture.feed],
                 expected_validation_outputs=[expected, expected_second])
 
@@ -98,7 +98,7 @@ class PtqEvaluationTest(unittest.TestCase):
         stages = {}
         result = pipeline.run_onnx_ptq(model_path=model_path, calibration_dir=calib,
             output_dir=self.path / 'pipeline', filename_prefix='model',
-            config_file=str(self.fixture.config), bitwidth_config_file='', quant_scheme='tf',
+            base_config_file=self.fixture.config, quant_scheme='tf',
             validation_dir=val, validation_labels=[0, 0, 0],
             on_evaluation=lambda stage, batches: stages.update({stage: batches}))
         expected, _ = evaluate_onnx_dataset(model_path,
@@ -150,6 +150,7 @@ class PtqEvaluationTest(unittest.TestCase):
     def test_torch_defaults_do_not_create_explicitly_disabled_inputs(self):
         config = json.loads(self.fixture.config.read_text())
         config['defaults']['activations'].update(is_input_quantized='False', output_bitwidth=16)
+        config['defaults']['bias_alignment'] = {'enabled': False}
         self.fixture.config.write_text(json.dumps(config))
         sim = self.torch_sim()
         layer = sim.model.get_submodule('0')
