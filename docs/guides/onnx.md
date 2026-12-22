@@ -1,4 +1,4 @@
-# ONNX PTQ 编译器产物
+# 量化已有 ONNX 模型
 
 通过 `aimet_onnx` 可以直接校准已有 ONNX 模型、按需将量化 scale 对齐到 Power-of-2，
 并导出供目标编译器配套使用的 clean ONNX 和 `<prefix>.json`。已有模型和预处理数据
@@ -27,8 +27,8 @@ PTQ 先校准全部启用的量化器。整模型入口按 `defaults.power_of_2.
 ## 运行前提
 
 - Linux x86_64，CPython 3.10（cpu/cu118/cu126）或 3.12（cu130）；
-- 按[用户使用指南](User_guide.md#3-加载并启动镜像)准备匹配的 rx-met 应用和 runtime，
-  并进入容器。应用自带 AIMET ONNX 原生库，源码构建见[原生运行库说明](AIMET_ONNX_NATIVE.md)。
+- 按[用户使用指南](../getting-started.md#加载并启动镜像)准备匹配的 rx-met 应用和 runtime，
+  并进入容器。应用自带 AIMET ONNX 原生库。
 - `quick_start_onnx_ptq.py` 默认选择 CUDA。CPU runtime 上指定 `--device cpu`。
   若模型包含 GRU/LSTM，另见[原生适配的运行时要求](#gru--lstm-原生适配)。
 - 量化命令在可写目录执行。正式制品使用具有代表性的真实数据校准。
@@ -67,7 +67,7 @@ NPZ，键必须与 ONNX 输入名完全一致，不得缺失或增加键。多�
 
 需要自定义示例脚本的配置时，基础配置用 `--base-config /workspace/config/base_config.json`，节点例外用
 `--node-override-config /workspace/config/node_override_config.json`。两个选项可以独立指定。两份配置的职责与规则见
-[量化配置参考](Quant_config.md)，默认配置见后文的配置说明。
+[量化配置参考](../reference/configuration.md)，默认配置见后文的配置说明。
 
 脚本默认查找校准目录旁的 `val/`，可用 `--validation-dir /datasets/my_model/val`
 指定其他目录。显式指定的目录必须存在且有效；默认目录不存在时，
@@ -91,7 +91,7 @@ NPZ，键必须与 ONNX 输入名完全一致，不得缺失或增加键。多�
 
 ONNX 示例从 Speech Commands v0.02 抽样并提取 MFCC，数据集和前处理实现来自
 `examples/common/kws_data.py`。无参数运行的工作目录、数据集准备和命令见
-[ONNX PTQ 示例](../examples/README.md#onnx-ptq量化已有模型)。
+[ONNX PTQ 示例](../../examples/README.md#onnx-ptq量化已有模型)。
 
 数据默认读取 `/datasets/speech_commands_v0.02`，可用 `--data-dir` 覆盖。
 自动准备分别从训练、验证划分固定抽取每类 20 个未增强样本，
@@ -153,171 +153,32 @@ sim = load_onnx_ptq_artifacts(
 无法确定的端口归属或 BF16/FP16 评估舍入，需要用支持内嵌状态的版本重新导出才能精确恢复。
 
 重载校验接受能从恢复后的网格推导出的形状算子继承记录缺项，显式编码仍须与恢复结果一致。
-PyTorch 与 ONNX PTQ 的导出差异见[形状算子的继承编码](Export_and_reload.md#形状算子的继承编码)。
+PyTorch 与 ONNX PTQ 的导出差异见[形状算子的继承编码](../reference/export.md#形状算子的继承编码)。
 
 需要逐样本结果时，可传入 `on_evaluation(stage, batches)`。每个已执行的 `fp32`、`ptq`、
 `po2` 阶段评估完成后调用一次，`batches` 按输入顺序保存每次前向的结果，每个结果列表按
 ONNX 输出顺序包含 NumPy 数组。回调应只读使用这些数组，自行决定是否归档；回调抛出的异常
-会传给调用方。CPU/CUDA 验证工具通过该接口保存自己的阶段输出，使用方式见
-[制品对照说明](../scripts/README.md#cpu-与-gpu-制品对照)。
-库函数未指定 `validation_dir` 时使用校准数据评估；它不会自动查找同级 `val/`。
+会传给调用方。库函数未指定 `validation_dir` 时使用校准数据评估；它不会自动查找同级 `val/`。
 `run_onnx_ptq()` 先按自身配置校准启用的 bias，再默认执行累加器对齐。目标后端采用独立的
 bias 网格时，传入 `align_bias_scale=False`。另传 `enable_po2=False` 可直接导出校准得到的 affine 编码。
-PyTorch 同名导出入口及其元组返回值见[导出与重载](Export_and_reload.md)。
+PyTorch 底层 `aimet_torch.rx_export` 的元组返回值见[导出与重载](../reference/export.md)。
 
-需要数值回归时，可使用 `verify_onnx_ptq_artifacts()` 比较重载输出与给定参考，或使用
-[独立制品对照工具](../scripts/README.md#cpu-与-gpu-制品对照)。这些检查由测试与验证流程
-承担；使用示例演示导出、加载和任务精度评估。
+需要数值回归时，可使用 `verify_onnx_ptq_artifacts()` 比较重载输出与给定参考。使用示例演示导出、加载和任务精度评估。
 
-## 全连接量化边界
-
-对于标准 ONNX `Gemm`，`create_onnx_ptq_sim()` 在创建量化器前将非单位系数折入
-独占的 FP32 常量参数：`B′ = alpha × B`、`C′ = beta × C`，再将对应系数设为 1。
-`alpha` 只折入右侧权重 B；转置属性和参数名保留。参数可来自 initializer 或标准
-`Constant`。处理这类 Gemm 时，其 FP32 `Constant` 权重和偏置会转换为同名
-initializer，包括系数保持为 1 的一侧。没有 C 输入时，`beta` 直接规范为 1。
-原始输入文件及调用方提供的模型不变。
-
-后续权重校准、激活校准、bias 对齐和可选 Po2 转换均使用规范图，导出也保存该图
-及其编码，避免编译时再对使用旧网格的参数折叠系数。需要缩放的参数若为动态输入、
-可被模型输入覆盖、非 FP32、含非有限值，或缩放后发生 FP32 溢出，会明确报错。
-零、负系数可用于符合上述条件的独占参数；其他位宽、参数形状和 bias 网格约束
-继续按现有量化配置与校验执行。
-
-非单位系数涉及共享常量参数时暂不自动处理：矩阵输入的 `alpha != 1` 或偏置的
-`beta != 1` 若涉及多个使用端口，会报错并列出参数名、系数及使用位置；参数同时
-作为图输出也计入共享用途。该检查覆盖 initializer 和标准 `Constant` 的直接使用，
-包括零、负系数和多个消费者使用相同非单位系数的情况，不自动复制共享参数。
-单位系数的参数共享继续遵循原有位宽、通道轴和 bias 网格一致性检查。
-
-编译器编码导出和 `load_onnx_ptq_artifacts()` 拒绝仍保留非单位 Gemm 系数的图；
-`verify_onnx_ptq_artifacts()` 复用同一加载检查。
-已有这类 ONNX 与编码时，应从原始浮点模型重新创建 QuantSim 并校准；不能在导出或
-恢复时才折叠参数，也不能把旧编码套到规范图。
-
-`create_onnx_ptq_sim()` 在建立量化器前将可证明等价的 `MatMul -> Add(bias)`
-规范为完整全连接，只在 `xW+b` 后量化输出，与 PyTorch 标准 `nn.Linear` 一致。
-二维输入生成 `Gemm`；高维静态输入生成 `Reshape -> Gemm -> Reshape`，两侧
-Reshape 共享原来的输入和最终输出网格，不增加独立舍入。该规则不依赖 Po2；
-两个输出的 Po2 scale 相同不能替代正确的单次输出量化。
-
-首版处理标准 ONNX 域的 FP32、静态正维度输入、二维 initializer 权重 `[K,N]`
-和一维 initializer bias `[N]`。MatMul 中间结果必须只有该 Add 一个消费者，且不能
-作为模型输出。动态矩阵、未知维度、非通道 bias、旁路或特殊算子语义不自动融合；
-若残留结构无法满足目标编译器的全连接约定，导出明确报错。
-
-原始输入文件和模型输入输出契约保留，最终 Clean ONNX 的内部结构会改变。
-Gemm 保留原 MatMul 节点名，原 Add 别名、形状与规范化映射保存于 ONNX metadata，
-用于配置匹配和重载。基线用 JSON1 的 `op_type.Gemm`。JSON2 可按原 MatMul 节点名
-设置例外，例如用 `input_bitwidth` 设置输入激活，用 `weight_bitwidth` 设置权重。
-按原 Add 别名配置的输出位宽、符号、对称性和启停作用于同一个最终输出。会丢失的内部
-端口配置、冲突配置和共享 bias 的不兼容累加器网格在修改前拒绝。显式关闭 bias 量化的
-配置继续保留。
-
-创建 QuantSim 时先用 `dummy_input` 检查原始图与规范图的 FP32 输出；
-`run_onnx_ptq()` 的内部验证还使用全部校准和验证输入检查，要求输出有限且满足
-`atol=1e-6, rtol=1e-5`。该容差允许系数折叠改变浮点运算顺序产生的舍入差异；超限
-失败，不自动放宽，也不用于放宽量化结果。该封装流程还要求规范图与导出 Clean ONNX
-输出精确相同，并严格检查量化编码及重载输出。`run_onnx_ptq()` metadata 的
-`linear_normalization` 记录映射、`gemm_coefficients` 系数折叠记录和浮点误差，
-`clean_onnx_vs_fp32` 保留对原始图的真实比较，
-`clean_onnx_vs_normalized_fp32` 记录导出精确检查。测试或独立验证工具可调用
-`verify_onnx_normalization()` 复用浮点等价检查，获得规范图输出和比较报告。
-
-模型结构变化后需重新生成配套 ONNX 和 JSON，不能把旧编码单独套到新模型。
-
-## 共享输入与复合算子
-
-原生 GRU/LSTM 的输入网格由算子维护。输入同时进入普通分支时，普通消费者使用
-端口局部量化，避免一个分支的输入位宽或 scale 改变循环层接收到的数据。
-Reshape/Transpose 等只移动数据的路径遵守同一规则；真正的上游计算输出量化仍
-保留。原始输入同时作为模型输出时，输出量化与其他分支的输入网格分开。
-
-完整标准 FP32 GELU 的 erf/tanh 展开式中，`sqrt(2)`、`0.044715` 等数学字面量
-不建立额外 QDQ，匹配 Torch 的 Python 标量行为。识别要求完整拓扑和精确常量，
-不按常量名字或标量形状一概关闭量化；普通 initializer 和 Tensor 常量仍按原规则
-量化。ONNX 没有训练来源信息，同图同值的冻结可训练系数不能与数学字面量区分。
-
-字面量被普通计算共享时，数学端口读取原值，数据端口保留自身量化。旧编译器的
-全局参数网格不能表示两个用途需要不同常量值：若数据量化改变该字面量，编译器
-JSON 导出会明确拒绝；若值本就在该网格上，可正常导出、重载。
-
-对于常量统计量、eval 模式且没有中间旁路的普通 Conv1d/2d/3d→BatchNorm，
-基础量化规则关闭 Conv 输出、BN 输入和 BN 参数量化，将输出网格放在 BN 之后。
-Conv 权重和 bias 仍先量化，再执行浮点 BN；不通过预折叠原始浮点权重改变模拟
-语义。与该融合边界冲突的显式内部端口配置在修改量化器前拒绝。
-
-当前编译器前端可能把未折叠 BN 融进原始浮点 Conv 权重，不能保留上述源参数
-量化域。因此，含已量化源参数的未折叠 Conv→BN 组暂不导出编译器 JSON，错误
-信息会要求先在浮点模型中折叠 BN、再重新创建 QuantSim 和校准；全浮点组和
-已经折叠的单 Conv 保持正常。不要把模拟器重载一致等同于下游编译器已支持该域。
-
-以上规则改变量化边界，涉及的旧编码需从浮点模型重新校准，不应直接复用。
-
-## 编码格式与验收
-
-编译器 encodings 使用 `schema_version=4`，普通算子和原生 GRU/LSTM 均采用标准零点：
-`real = scale * (q - zero_point)`，即实数 0 对应的整数码为 `zero_point`。
-公共网格由 `aimet_common.quantization_grid.IntegerGrid` 表示，显式记录 dtype、
-实际 qmin/qmax、scale 与标准零点，不按对称性选择整数符号。
-Torch 原生量化器内部 offset 转为 `-offset`；原始 AIMET 文件和 ONNX 的
-`TfEncoding.offset` 属于无符号索引域，转为 `qmin - offset`。
-例如对称 INT8 的原始文件 `offset=-128` 与 `qmin=-128`
-得到 `zero_point=0`，INT32 bias 同理。原生 GRU/LSTM 已使用标准零点，保持原值。
-非对称量化保留实际零点，不能统一置零；无符号编码使用 `UINT8` 等明确 dtype。
-当前编译器只支持对称量化，输入编译器的配置应保持对称；此修正不扩大编译器的量化支持范围。
-
-schema 4 使用减性 `zero_point`。ONNX 二文件重载根据正式 JSON 的 `dtype`、
-`scale` 和 `zero_point` 恢复网格。非完整整数范围由 `qmin`、`qmax` 保存，
-重载时沿用实际截断范围。Torch 的阶段编码加载可按版本迁移旧 schema 1/2/3 的记录。
-参数编码的通道字段统一为数组，单通道也保留数组结构。
-普通算子和原生 GRU/LSTM 的整数记录均包含 `enc_type` 与 `n`，n 的形状与 scale 一致。
-Po2 scale 满足 `scale = 2^(-n)`；非 Po2 scale 的 n 是舍入指数，实际网格以 scale 为准。
-顶层 `input/output` 使用端口编号字典，如 `{"0": {...}}`。原生 GRU/LSTM 的
-`internal_ops` 和 `internal_ops_reverse` 仍采用 `算子名 -> output -> [encoding]`，
-其网格及字段由算子库生成，不由通用层重写。循环层加载接口兼容旧端口列表及缺少 n 的文件。
-
-新产物验收直接读取保存的 schema v4 JSON，拒绝缺失字段、重复键、非法端口和
-不符合整数网格公式的端点，不先迁移或补写。导出端使用公共
-`finalize_compiler_encodings` 按 `IntegerGrid` 的 double 精度计算 real_min/max；
-该函数用于导出。ONNX 重载和静态验收都要求磁盘上的 JSON 已符合 schema 4。
-
-在已配置 Python 依赖的源码仓库根目录运行：
-
-```bash
-python3 scripts/verify_compiler_artifacts.py \
-  --onnx /path/to/model.onnx \
-  --encodings /path/to/model.json
-```
-
-独立验收脚本默认要求 Po2，并按 ONNX metadata 核对已启用编码的覆盖。早期 ONNX PTQ
-制品可用已有的量化器绑定复验。缺少这些记录的历史制品沿用计算输入覆盖检查。
-验证一般 affine 产物时追加 `--allow-affine`。
-仅验证现有编码记录的 schema 和图归属时使用 `--allow-partial`。
-独立脚本没有 live 模型来源信息，遇到无法从最终图证明端口的虚拟容器会明确拒绝。
-它验证文件契约和图映射，不代替下游编译器执行验证。
-
-普通参数的逐通道数量按 Conv、ConvTranspose、Gemm、MatMul 的已知通道轴或一维
-参数长度验证；无法确定轴及尚未支持的普通分块/逐门声明会明确拒绝，不通过维度猜测放行。
-原生循环参数采用自身的方向和 gate 打包规则单独验证。
-
-双向 GRU/LSTM 的 `output[0]` 是 forward 兼容摘要，完整方向网格保存在各自的内部记录。
-两个方向不同的网格可随未重新量化的保形路径保留，不能把摘要传播为整张张量的标量网格。
-独立的输出 QDQ 或普通计算输入 QDQ 会建立新的消费端网格；严格图验收会拒绝错误的标量声明。
-
-`onnx_shapes` 报告记录张量数、中间张量数及符号维度数。
+遇到共享输入、Gemm、MatMul 或复合算子时，请核对[图处理边界](../explanation/onnx.md)。
+编译器接入与校验见[编码格式与验收](../reference/compiler.md)。
 
 ## 默认配置与校准行为
 
 ONNX 和 KWS 示例默认使用同一份基础配置和节点例外配置。
 
-- [基础量化配置](../examples/config/base_config.json)。
-- [节点例外配置](../examples/config/node_override_config.json)用来演示可选的覆盖步骤。可通过 `--node-override-config` 指定其他 JSON2。`layer_name_config` 按名称覆盖普通与原生节点，整类 GRU/LSTM 的设置写在基础配置的 `GRU_config`、`LSTM_config`。规则零命中时会提示。
+- [基础量化配置](../../examples/config/base_config.json)。
+- [节点例外配置](../../examples/config/node_override_config.json)用来演示可选的覆盖步骤。可通过 `--node-override-config` 指定其他 JSON2。`layer_name_config` 按名称覆盖普通与原生节点，整类 GRU/LSTM 的设置写在基础配置的 `GRU_config`、`LSTM_config`。规则零命中时会提示。
 
 调用库函数 `create_onnx_ptq_sim()` 或 `run_onnx_ptq()` 时，省略 `base_config_file` 或传
 `None` 都使用 RX 内置基础规则，指定文件路径时读取对应 JSON1。逐步编写 PTQ 时，创建
 QuantSim 后按需调用 `apply_node_override_config(sim, ...)`，再用 `aimet_onnx.rx_quant.compute_encodings(sim, feeds)` 校准并自动转换。
-两个库入口也可通过 `node_override_config_file` 接收节点例外。 [配置参考](Quant_config.md)
+两个库入口也可通过 `node_override_config_file` 接收节点例外。 [配置参考](../reference/configuration.md)
 
 示例的默认规则：
 
@@ -349,7 +210,7 @@ InstanceNorm 类型设置根据该 ONNX 节点实际输入的空间维数选择 
 上述普通 bias 的乘积 scale 对齐不覆盖原生 GRU/LSTM。循环层内部 bias 当前按
 独立配置的 bias 网格量化并重缩放到累加器域，不能将其默认视为 INT32 乘积 scale
 编码。两种方案的差异和待确认的部署约束见
-[Bias 编码差异](QuantLSTM_integration.md#bias-编码差异)。
+[Bias 编码差异](../explanation/bias.md#bias-编码差异)。
 
 ONNX 适配器仅在校准期间使用临时 session 采集中间张量，并将公共模块计算出的网格
 写回原生量化器。公共模块使用 Torch 张量运算，统计与范围计算跟随 CPU/CUDA provider，
@@ -377,7 +238,7 @@ MatMul 及其规范化 Linear 的输入在已有上游计算输出之后使用�
 
 识别为权重的常量矩阵按参数角色配置，编码写入 `param_encodings`。共享权重收到不兼容
 的显式请求时，在修改量化器前报错。权重量化对校准前向的影响见
-[静态 MatMul 配置](Quant_config.md#静态-matmul-的角色配置)。
+[静态 MatMul 配置](../reference/configuration.md#静态-matmul-的角色配置)。
 
 网格传播只覆盖浮点数据输入及浮点输出。Gather 的 indices、Reshape 的 shape、
 TopK/MaxPool 的索引输出、Dropout mask 和 Pad 控制参数不继承数据网格；模型的整数、
@@ -439,11 +300,10 @@ LSTM 需要包含 `quant_lstm_onnx` 和 `quant_lstm_onnx_runtime` 的 QuantLSTM 
 含这些循环层的模型还要求设备与算子 wheel 匹配：CPU PTQ 使用 CPU wheel，CUDA PTQ
 使用 CUDA wheel；CUDA binding 不提供 CPU 回退。仅切换 `--device` 或 provider
 不能替代安装匹配的算子。
-桥接扩展注册时请求构建头文件的 ORT API。应用包构建会使用当前变体的 ORT 头文件。
-直接运行算子 wheel 构建脚本时，可设置 `RX_MET_ONNXRUNTIME_ROOT` 选择与目标运行时
-匹配的头文件。目录结构和算子级覆盖项见
-[GRU 安装说明](../operators/quant-gru/README.md#onnx-输入校准)和
-[LSTM 安装说明](../operators/quant-lstm/docs/installation.md#22-onnx-runtime-ptq-bridge)。
+
+如果注册桥接扩展时出现 `Unsupported ONNX Runtime API version`，当前运行时不支持编译扩展所用头文件的 API 版本。请使用与应用包匹配的 runtime，避免混用不同变体的 wheel。自行编译扩展时，使用目标运行时对应的头文件重新构建。
+
+
 桥接节点用于仿真。导出的 ONNX 保存标准 GRU/LSTM、权重和张量名称。编译器 JSON
 包含 `is_GRU`、`is_LSTM`、门内和方向编码及原生参数编码。重载时从该 JSON
 恢复原生状态，缺少必要的门内、参数或方向编码会报错。

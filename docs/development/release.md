@@ -1,7 +1,7 @@
 # rx-met 应用包发布
 
 本文面向构建和交付 rx-met 应用包的维护者，命令均在仓库根目录执行。
-安装和运行现成应用包见[用户使用指南](User_guide.md)。
+安装和运行现成应用包见[用户使用指南](../getting-started.md)。
 
 发布流程为：准备 build/runtime 环境 → 构建并完成离线安装自检 → 验证目标设备和真实示例
 → 交付应用包。接收方缺少匹配的本机 runtime 镜像时，离线交付还需提供 runtime 归档。
@@ -14,7 +14,7 @@ GNU coreutils、GNU findutils、`flock` 和加载归档时使用的 `gzip`，宿
 pip 内置的 `tomli`。
 只升级软件包时，更新仓库根目录的 `VERSION` 和 `CHANGELOG.md` 即可。发布脚本读取 `VERSION`
 构建软件包，继续使用 `docker/variants.json` 中 `environment_version` 指定的公共环境。
-环境定义、版本及兼容镜像复用规则见[公共环境](Shared_environment.md#版本与复用)。
+环境定义、版本及兼容镜像复用规则见[公共环境](environment.md#版本与复用)。
 
 ## 日常发布
 
@@ -43,8 +43,8 @@ CPU 变体支持校准与 PTQ，不需要 NVIDIA Driver 或 Container Toolkit。
 
 CPU 的三个项目 wheel 使用 `+cpu` 版本后缀；构建原生库时设置
 `RX_MET_ENABLE_CUDA=0`，算子扩展不链接 CUDA。KWS CPU 验证加载现成浮点检查点并
-指定 `--ptq-only`。检查点用法见[示例说明](../examples/README.md#从浮点检查点运行-ptq)。
-使用同一组输入比较两种设备的结果见[CPU 与 GPU 制品对照](../scripts/README.md#cpu-与-gpu-制品对照)。
+指定 `--ptq-only`。检查点用法见[示例说明](../../examples/README.md#从浮点检查点运行-ptq)。
+使用同一组输入比较两种设备的结果见[CPU 与 GPU 制品对照](../../scripts/README.md#cpu-与-gpu-制品对照)。
 Torch 版本更新时须重新编译这三个 wheel，不能沿用旧版本环境下的原生扩展。
 
 新构建机器可在构建命令中指定已归档的环境目录，替代上面的本地环境构建命令。
@@ -94,8 +94,8 @@ Torch 版本更新时须重新编译这三个 wheel，不能沿用旧版本环�
 ```
 
 ONNX 验证入口读取与模型匹配的 `.npy` / `.npz` 校准样本目录。模型与样本准备、CPU 固定检查点
-与校准数据验证见[示例说明](../examples/README.md)。
-涉及新环境基线时，还应完成[产品验收](Shared_environment.md#产品验收)。
+与校准数据验证见[示例说明](../../examples/README.md)。
+涉及新环境基线时，还应完成[产品验收](environment.md#产品验收)。
 
 ## 首次离线交付
 
@@ -160,7 +160,7 @@ sha256sum -c 'rx-met-v<VERSION>-cu126-linux-amd64.tar.gz.sha256'
 
 ## 环境标签与文件校验
 
-环境版本和兼容条件见[版本与复用](Shared_environment.md#版本与复用)。
+环境版本和兼容条件见[版本与复用](environment.md#版本与复用)。
 本节说明应用安装器如何校验环境归档和应用文件。
 应用包通过版本标签要求公共环境，不绑定本地镜像 ID、构建脚本摘要或归档文件的 SHA256。
 镜像 ID 自动记录在构建资料中，供问题排查和编译缓存判断使用。
@@ -181,7 +181,7 @@ sha256sum -c 'rx-met-v<VERSION>-cu126-linux-amd64.tar.gz.sha256'
 下载通过加载和环境检查后才写入缓存。更新兼容环境的归档不要求重新生成应用包。
 
 独立环境导出和加载采用相同的版本标签约定，命令与旧环境保留规则见
-[公共环境归档](Shared_environment.md#离线导出与加载)。
+[公共环境归档](environment.md#离线导出与加载)。
 
 ## 参数与版本记录
 

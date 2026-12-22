@@ -5,7 +5,7 @@ PyTorch 量化脚本参考实现：用 RX-MET 量化 kws_streaming 的 att_mh_rn
 按需应用节点级量化覆盖，再在 compute_encodings() 中校准所有启用的量化器。
 示例演示累加器 bias 对齐、Power-of-2 转换和 QAT 微调，保存主权重、导出
 ONNX 和配套编码 JSON，并重建 QuantSim 加载权重和编码、评估任务精度。已有浮点检查点、
-只做 PTQ 时，读 _run_kws_ptq()。源码仓库中的 docs/PyTorch_quantization.md 提供自有模型的接入模板。
+只做 PTQ 时，读 _run_kws_ptq()。源码仓库中的 docs/guides/pytorch.md 提供自有模型的接入模板。
 
 接入自己的模型时，对照以下实现替换项目代码：
     * 模型与权重：将 _new_model() 和检查点读写替换为自己的浮点模型与权重格式。

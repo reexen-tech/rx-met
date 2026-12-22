@@ -38,14 +38,14 @@ BSD-3-Clause 许可证保存在 `native/LICENSE`。
 以及匹配版本的 ONNX Runtime 头文件；
 CUDA 构建还需要匹配目标环境的 CUDA Toolkit，以及编译器可找到的 cuDNN 头文件。
 发行 wheel 使用的 Python 版本由
-[`docker/variants.json`](../docker/variants.json) 定义。
+[`docker/variants.json`](../../docker/variants.json) 定义。
 
 ## 构建与冒烟测试
 
 以下命令在源码仓库根目录执行，使用同一 Python 解释器构建和测试。冒烟测试会导入
 `aimet_onnx` 并运行 QuantSim，因此除构建工具外还需要匹配的 Python 运行依赖，包括
 PyTorch、NumPy、ONNX 和 ONNX Runtime。对应变体的完整依赖见
-[`docker/requirements/`](../docker/requirements/)；CPU 使用 `onnxruntime`，CUDA 使用
+[`docker/requirements/`](../../docker/requirements/)；CPU 使用 `onnxruntime`，CUDA 使用
 兼容目标 CUDA/cuDNN 的 `onnxruntime-gpu`，测试时还需有可用 GPU。
 
 命令使用默认安装目录 `src/aimet_common`，供冒烟测试从源码树加载新库。如果通过

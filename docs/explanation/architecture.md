@@ -1,8 +1,8 @@
 # rx-met 系统架构
 
 本文档描述 rx-met 当前的系统结构、模块接口、量化数据流和发布架构。用户操作见
-[用户使用指南](./User_guide.md)，配置字段见[量化配置](./Quant_config.md)，关键设计
-理由见 [`adr/`](./adr/)。
+[用户使用指南](../getting-started.md)，配置字段见[量化配置](../reference/configuration.md)，关键设计
+理由见 [`adr/`](../adr/)。
 
 ## 1. 目标与范围
 
@@ -63,7 +63,7 @@ C++/CUDA 实现，QuantGRU / QuantLSTM 在 PyTorch 中替换原始循环层；ON
 
 ## 4. PyTorch 量化流程
 
-标准入口位于 [`examples/quick_start_kws.py`](../examples/quick_start_kws.py)。
+标准入口位于 [`examples/quick_start_kws.py`](../../examples/quick_start_kws.py)。
 下图表示模型接入时的阶段选择；当前 KWS 示例演示执行 Po2，实际项目按目标后端要求选用。
 
 ```mermaid
@@ -114,8 +114,8 @@ QuantGRU / QuantLSTM 与其他模块共享同一次 `compute_encodings` 前向�
 
 ## 5. ONNX PTQ 流程
 
-标准入口位于 [`examples/quick_start_onnx_ptq.py`](../examples/quick_start_onnx_ptq.py)，
-主要实现位于 [`src/aimet_onnx/rx_ptq`](../src/aimet_onnx/rx_ptq/)。
+标准入口位于 [`examples/quick_start_onnx_ptq.py`](../../examples/quick_start_onnx_ptq.py)，
+主要实现位于 [`src/aimet_onnx/rx_ptq`](../../src/aimet_onnx/rx_ptq/)。
 示例默认从 `output/quick_start_kws/<gru|lstm>/` 查找最近成功运行的 ONNX 文件，
 `--rnn-type` 默认是 `gru`。`--model` 可指定已有模型，`--calib-dir` 接收预处理样本。
 省略校准目录时，标准 KWS 模型可使用 Speech Commands 抽样和 MFCC 前处理。
@@ -126,7 +126,7 @@ CPU/CUDA 验证驱动调用量化库
 并保存逐阶段输出，ONNX 的阶段结果由
 `run_onnx_ptq(on_evaluation=...)` 交付。
 下图描述示例及 `run_onnx_ptq()` 的执行路径。校准后的普通 bias 对齐独立于可选 Po2。
-示例默认演示 Po2，可整块注释；库接口默认 `enable_po2=True`，传入 `False` 使用 affine PTQ。
+示例在 `compute_encodings()` 内按配置转换。如何关闭 Po2 见[ONNX PTQ](../guides/onnx.md)。
 两条路径均支持后续导出和恢复。
 
 ```mermaid
@@ -165,14 +165,14 @@ metadata 只记录实际执行的评估阶段，恢复验证比较导出前最�
 输出，ONNX PTQ 示例运行重载模型并记录验证指标。
 
 独立 ONNX 适配器的设计理由见
-[ADR 0001](./adr/0001-direct-onnx-ptq-compiler-adapter.md)，encoding 与 Po2 决策见
-[ADR 0002](./adr/0002-compiler-native-encodings-and-po2.md)。
+[ADR 0001](../adr/0001-direct-onnx-ptq-compiler-adapter.md)，encoding 与 Po2 决策见
+[ADR 0002](../adr/0002-compiler-native-encodings-and-po2.md)。
 
 ## 6. QuantGRU / QuantLSTM 集成
 
-QuantGRU 位于 [`operators/quant-gru`](../operators/quant-gru/)，通过
+QuantGRU 位于 [`operators/quant-gru`](../../operators/quant-gru/)，通过
 `quant_gru.QuantGRU` 提供 PyTorch 模块接口；QuantLSTM 位于
-[`operators/quant-lstm`](../operators/quant-lstm/)，接口为 `quant_lstm.QuantLSTM`。两者支持：
+[`operators/quant-lstm`](../../operators/quant-lstm/)，接口为 `quant_lstm.QuantLSTM`。两者支持：
 
 - `num_layers=1`。
 - `dropout=0`。
@@ -184,19 +184,19 @@ QuantGRU 位于 [`operators/quant-gru`](../operators/quant-gru/)，通过
 QuantGRU 的 CUDA `quant_storage_dtype` 选择独立的 FP32 或 INT32 载体计算路径；CPU
 目前仍使用整数核心。激活采用真实函数还是 PWL 由构建开关 `USE_REAL_ACTIVATION` 决定，
 与载体选择分开。执行边界与替代旧共享前向方案的理由见
-[GRU 独立 carrier 决策](adr/0007-gru-independent-carriers-and-activation.md)。
+[GRU 独立 carrier 决策](../adr/0007-gru-independent-carriers-and-activation.md)。
 
 `GRU_config` 和 `LSTM_config` 在 JSON1 中定义类型规则。`apply_node_override_config()` 按
 JSON2 的 `layer_name_config` 覆盖指定实例，并把合并后的配置交给对应算子。Python 接口调用原生扩展，扩展再
 调用 CPU/CUDA 实现。量化参数导出与整模型导出通过 `src/aimet_torch/rx_export`
 汇合。
 
-整模型调用顺序与接入点对照见[循环算子接入](QuantLSTM_integration.md)，h/c 状态和参数回读的
-完整协议见[算子编码参考](../operators/quant-lstm/docs/aimet_integration.md#编码与-onnx)。
+整模型调用顺序与接入点对照见[循环算子接入](../guides/recurrent.md)，h/c 状态和参数回读的
+完整协议见[算子编码参考](../../operators/quant-lstm/docs/aimet_integration.md#编码与-onnx)。
 
 ## 7. AIMET 原生适配器
 
-[`native`](../native/) 保存 `aimet_common` 和 `aimet_onnx` 所需的 C++/CUDA 实现：
+[`native`](../../native/) 保存 `aimet_common` 和 `aimet_onnx` 所需的 C++/CUDA 实现：
 
 | 路径 | 职责 |
 | --- | --- |
@@ -207,7 +207,7 @@ JSON2 的 `layer_name_config` 覆盖指定实例，并把合并后的配置交�
 
 原生构建向 `src/aimet_common` 安装 `_libpymo`、`libquant_info` 和
 `libaimet_onnxrt_ops.so`。Python wheel 构建会检查这些文件的完整性。源码来源、ABI
-和构建命令见 [AIMET ONNX 原生运行库](./AIMET_ONNX_NATIVE.md)。
+和构建命令见 [AIMET ONNX 原生运行库](../development/native.md)。
 
 ## 8. 配置接口
 
@@ -255,7 +255,7 @@ flowchart LR
 `scripts/release/build.sh` 是发布构建入口，`scripts/release/verify_bundle.sh` 是安装包验收
 入口。产品目录包含应用归档及各自的 `.sha256`；独立环境目录包含镜像归档、每镜像的
 `.sha256` / `.json` 和 README。示例源码及应用文件校验清单位于应用包内。
-完整操作说明见 [Docker 构建与发布](./Release_packaging.md)。
+完整操作说明见 [Docker 构建与发布](../development/release.md)。
 
 ## 10. 制品关系
 
@@ -305,15 +305,16 @@ flowchart LR
 
 ## 13. 架构决策
 
-- [ADR 0001：使用独立的 ONNX PTQ 编译器适配器](./adr/0001-direct-onnx-ptq-compiler-adapter.md)
-- [ADR 0002：输出使用真实 Power-of-2 scale 的编译器 encodings](./adr/0002-compiler-native-encodings-and-po2.md)
-- [独立 runtime 与应用 bundle](./adr/0003-runtime-and-application-bundles.md)
-- [统一编译器编码处理与导出入口名称](./adr/0003-shared-compiler-encodings.md)
-- [ONNX 全连接的单一输出量化边界](./adr/0004-onnx-linear-quantization-boundary.md)
-- [GRU carrier 共用整数目标前向（已被 0007 替代）](./adr/0005-gru-shared-integer-forward.md)
-- [FX 展开模块的参数量化归属](./adr/0006-fx-parameter-quantization.md)
-- [GRU 独立 carrier 与统一激活开关](./adr/0007-gru-independent-carriers-and-activation.md)
-- [ONNX 输入与复合表达式的量化域归属](./adr/0008-onnx-quantization-domain-ownership.md)
-- [显式量化配置与旧编码的有效状态](./adr/0009-explicit-quantization-overrides.md)
+- [ADR 0001：使用独立的 ONNX PTQ 编译器适配器](../adr/0001-direct-onnx-ptq-compiler-adapter.md)
+- [ADR 0002：输出使用真实 Power-of-2 scale 的编译器 encodings](../adr/0002-compiler-native-encodings-and-po2.md)
+- [独立 runtime 与应用 bundle](../adr/0003-runtime-and-application-bundles.md)
+- [统一编译器编码处理与导出入口名称](../adr/0003-shared-compiler-encodings.md)
+- [ONNX 全连接的单一输出量化边界](../adr/0004-onnx-linear-quantization-boundary.md)
+- [GRU carrier 共用整数目标前向（已被 0007 替代）](../adr/0005-gru-shared-integer-forward.md)
+- [FX 展开模块的参数量化归属](../adr/0006-fx-parameter-quantization.md)
+- [GRU 独立 carrier 与统一激活开关](../adr/0007-gru-independent-carriers-and-activation.md)
+- [ONNX 输入与复合表达式的量化域归属](../adr/0008-onnx-quantization-domain-ownership.md)
+- [显式量化配置与旧编码的有效状态](../adr/0009-explicit-quantization-overrides.md)
+- [静态 MatMul 的权重角色与内部规范化](../adr/0010-static-matmul-weight-roles.md)
 
 新增模块或改变公开接口时，应同步更新本文档。非显然的设计取舍通过新 ADR 记录。

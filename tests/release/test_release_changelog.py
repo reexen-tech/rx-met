@@ -100,7 +100,7 @@ class ReleaseChangelogTest(unittest.TestCase):
         self.changelog.write_text(DOCUMENT.replace('本版新增功能。', '本版新增功能与修复。'), encoding='utf-8')
         self.assertNotEqual(before, artifacts.delivery_digest(artifacts.release_changelog('1.1.0')))
         updated = artifacts.delivery_digest(artifacts.release_changelog('1.1.0'))
-        (self.root / 'docs/Quant_config.md').write_text('updated rules')
+        (self.root / 'docs/reference/configuration.md').write_text('updated rules')
         self.assertNotEqual(updated, artifacts.delivery_digest(artifacts.release_changelog('1.1.0')))
 
 

@@ -73,7 +73,9 @@ docker run --rm -it --pull=never --shm-size=2g \
 进入容器后，当前目录 `/workspace` 对应宿主机的 `$HOME/rx-met-user`。在这里运行自己的量化脚本，
 用 `/models` 和 `/datasets` 访问已挂载的输入，将结果写入 `/workspace` 即可在退出容器后保留。
 
-首次使用 CUDA 包时，可用随包的 GRU 语音关键词识别示例试跑。将 Speech Commands v0.02 解压到宿主机挂载的数据目录，
+首次运行可直接使用[无需数据的最小示例](docs/getting-started.md#运行最小示例)。接入自己的模型时查 [Python API](docs/reference/api.md)。
+
+在 CUDA 包中，可用随包的 GRU 语音关键词识别示例试跑。将 Speech Commands v0.02 解压到宿主机挂载的数据目录，
 使其在容器内的路径为 `/datasets/speech_commands_v0.02/`，然后在容器内执行：
 
 ```bash
@@ -93,4 +95,4 @@ $HOME/rx-met-user/output/quick_start_kws/gru/<execution-id>/
 
 示例数据下载、CPU 用法、LSTM 和自定义 ONNX 模型量化见[示例文档](examples/README.md)。
 
-在 [base_config.json](examples/config/base_config.json) 中修改通用规则，只在需要节点例外时使用 [node_override_config.json](examples/config/node_override_config.json)。安装目录中的[量化配置参考](docs/Quant_config.md)提供九种常见算子的填写示例。按模块或节点类型查找配置键时，查看[算子索引](docs/Quant_operators.md)。
+[量化 JSON 配置](docs/reference/configuration.md)包含完整示例、字段、算子名和验证方法。随包文件为 [基础规则](examples/config/base_config.json) 和 [节点例外](examples/config/node_override_config.json)。

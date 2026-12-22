@@ -35,7 +35,7 @@ assert torch.version.cuda == expected['cuda_version']
 from quant_lstm import QuantLSTM, _DEFAULT_CONFIG_PATH
 assert _DEFAULT_CONFIG_PATH.is_file(), _DEFAULT_CONFIG_PATH
 QuantLSTM(4, 8, batch_first=True)
-for guide in ('Quant_config.md', 'Quant_operators.md'):
+for guide in ('README.md', 'reference/api.md', 'getting-started.md', 'reference/configuration.md'):
     assert (root / 'docs' / guide).is_file(), guide
 from aimet_onnx.rx_ptq import DEFAULT_BASE_CONFIG, DEFAULT_NODE_OVERRIDE_CONFIG
 for path in (DEFAULT_BASE_CONFIG, DEFAULT_NODE_OVERRIDE_CONFIG):

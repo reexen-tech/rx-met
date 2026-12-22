@@ -26,9 +26,18 @@ from release import delivery, environment_archives
 
 
 BUNDLE_DOCS = (
-    'Quant_config.md', 'Quant_operators.md', 'TE_VE_quantization_plan.md',
-    'PyTorch_quantization.md', 'ONNX_PTQ_COMPILER.md', 'Export_and_reload.md',
-    'QuantLSTM_integration.md', 'Runtime_outputs.md', 'User_guide.md',
+    'README.md',
+    'getting-started.md',
+    'explanation/bias.md',
+    'explanation/onnx.md',
+    'guides/onnx.md',
+    'guides/pytorch.md',
+    'guides/recurrent.md',
+    'reference/api.md',
+    'reference/compiler.md',
+    'reference/configuration.md',
+    'reference/export.md',
+    'reference/runtime.md',
 )
 
 
@@ -183,7 +192,9 @@ def assemble(args, matrix, variant, runtime, build, runtime_record, archive, whe
         shutil.copytree(ROOT / 'examples', staged / 'examples', ignore=shutil.ignore_patterns('__pycache__', 'output', '*.pyc'))
         (staged / 'docs').mkdir()
         for filename in BUNDLE_DOCS:
-            shutil.copy2(ROOT / 'docs' / filename, staged / 'docs' / filename)
+            target = staged / 'docs' / filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / 'docs' / filename, target)
         write_json(staged / 'manifest.json', manifest)
         bootstrap = {'BUNDLE_NAME': name, 'MANIFEST_SHA256': sha256(staged / 'manifest.json'),
                      'RUNTIME_ENV_DIR': f"{runtime_record['environment_name']}-{env_version}",

@@ -12,8 +12,8 @@
 | `release/build.sh` | 构建应用包并离线安装自检；`--with-env` 可附带 runtime 归档 |
 | `release/verify_bundle.sh` | 验收安装目录，CPU 检查 PTQ，CUDA 通过 `--gpu` 启用 GPU 验证 |
 
-完整顺序和参数见[应用包发布](../docs/Release_packaging.md)与
-[公共环境](../docs/Shared_environment.md)。
+完整顺序和参数见[应用包发布](../docs/development/release.md)与
+[公共环境](../docs/development/environment.md)。
 
 ## 模型制品验收
 

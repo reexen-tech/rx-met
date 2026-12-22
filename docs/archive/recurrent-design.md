@@ -1,17 +1,6 @@
-# 相邻量化网格自动统一与 GRU/LSTM 点位量化方案
+# 相邻网格与循环层混合量化设计记录
 
-## 实施范围
-
-建议分两个开发阶段交付。第一阶段解决同一张量在不同算子、不同校准轮次间如何保持相同的量化参数。第二阶段增加循环层内部开关，复用第一阶段的网格管理和锁定规则。目标是量化评估、参数生成和 QAT，无需与芯片逐位一致。
-
-| 开发阶段 | 交付内容 | 验收重点 |
-| --- | --- | --- |
-| 第一阶段 | Torch、ONNX 自动统一相邻端口网格，支持分轮导入、锁定、增量校准和累计导出 | 用现有 GRU、Conv、Add 完成三轮往返，无需显式同步，旧网格保持不变 |
-| 第二阶段 | GRU/LSTM 点位配置、三条前向路径、QAT 和编码重载 | 真实点位开关生效，Linear 约束在校准前检查，混合模型通过第一阶段的往返测试 |
-
-**开发阶段与量化轮次分开计数。** 先开启 GRU，再增加 Conv，最后增加 Add 是一次分阶段量化的三轮操作。用户可以按模型需要安排轮次。第一阶段使用已有整层量化能力即可独立验收。
-
-第一阶段已接入 Torch 和 ONNX 的量化流程，Torch 的单向 GRU、LSTM 已验证三轮累计导出和重载。第二阶段仍是设计方案。
+本文记录设计时的约束和候选方案。部分点位开关和混合前向已实现，文中的阶段编号、候选接口和待确认项仅供追溯。当前配置与限制见[循环层量化点](../reference/configuration.md#quantgru-和-quantlstm)，实际训练流程见[分阶段量化](../guides/pytorch.md#8-分阶段量化训练)。
 
 ## 第一阶段　相邻网格自动统一与分阶段量化
 
@@ -21,8 +10,8 @@
 
 同一份量化张量直接传递、没有中间转换时，生产端和消费端必须按同一网格解释码值。位宽相同不足以证明网格一致，还要核对整数范围、scale、zero point 及通道映射。
 
-- [ONNX 端口规则](../src/aimet_onnx/rx_ptq/rules.py) 对直接连接的普通端口优先复用可用的上游网格。上游关闭、格式不同、某些布局变化或已有独立输入等情形可使用消费端局部网格。共享同一对象时才天然共用校准参数。
-- [Torch 规则](../src/aimet_torch/rx_rules.py) 按端口设置量化器。不同对象即使观察相同数据也可能得到相同编码，不能据此假定始终绑定。[分阶段同步工具](../src/aimet_torch/staged_quantization_utils.py) 的 `sync_adjacent_quantizers` 能将已初始化端的编码 min/max 复制给邻接量化器，默认跳过已初始化目标。复制范围不保证不同格式得到同一网格。标准流程通过[共享量化器和原生网格](../src/aimet_torch/rx_grids.py)自动统一，不依赖这个手动同步函数。
+- [ONNX 端口规则](../../src/aimet_onnx/rx_ptq/rules.py) 对直接连接的普通端口优先复用可用的上游网格。上游关闭、格式不同、某些布局变化或已有独立输入等情形可使用消费端局部网格。共享同一对象时才天然共用校准参数。
+- [Torch 规则](../../src/aimet_torch/rx_rules.py) 按端口设置量化器。不同对象即使观察相同数据也可能得到相同编码，不能据此假定始终绑定。[分阶段同步工具](../../src/aimet_torch/staged_quantization_utils.py) 的 `sync_adjacent_quantizers` 能将已初始化端的编码 min/max 复制给邻接量化器，默认跳过已初始化目标。复制范围不保证不同格式得到同一网格。标准流程通过[共享量化器和原生网格](../../src/aimet_torch/rx_grids.py)自动统一，不依赖这个手动同步函数。
 - **本期要求**。直接相连的 A 输出和 B 输入均开启整数量化且格式相同，必须自动使用同一套 scale 和 zero point。即使校准结果不同，也不能因此认定两端要求独立网格。整网、分阶段及重载路径均由框架内部完成，无需用户调用同步函数。
 
 ### 自动统一与分阶段校准
@@ -42,18 +31,6 @@ min/max 适合相同格式下初始化新量化器。优先共享对象或引用
 
 在 `rx-quant-env-build:202610-cpu` 中用两个 FX 相邻模块和 AIMET `QuantizeDequantize` 验证了现有工具。8 位非对称量化，已初始化端范围为 [-1, 2]，另一端未初始化时双向复制均得到相同 scale（约 0.01176471）和 AIMET offset（43）。若另一端已初始化为 [-1, 5]，默认跳过，保留 scale 0.02352941。强制 `overwrite_initialized=True` 时，即使后者已调用 `allow_overwrite(False)`，仍可被改写为 0.01176471。因此不能简单地在流程末尾强制运行现有工具。
 
-### GRU、Conv、Add 分三次启用
-
-以下假设实际数据流为 `Conv → GRU → Add.input[0]`，各端口同格式且开启。启用顺序独立于图的拓扑顺序。
-
-| 量化轮次 | 导入与启用 | 校准与导出 |
-| --- | --- | --- |
-| 1 | 只启用 GRU | 校准 GRU，导出其有效编码 |
-| 2 | 导入并锁定 GRU，新增 Conv | Conv 输出继承锁定的 GRU 输入。校准其余新点，导出 GRU 和 Conv |
-| 3 | 导入并锁定 GRU 和 Conv，新增 Add | Add 输入 0 继承 GRU 输出。输入 1 根据另一条边独立处理。导出三者，核对前两轮锁定值未变化 |
-
-每次导出包含当前所有启用节点。新增节点若位于旧节点上游，输入分布可能变化，报告锁定网格饱和情况，不能为降低饱和率自动改写旧值。用户显式选择重新校准时才允许重算旧网格。
-
 ### 内部执行顺序
 
 1. 配置合并后按真实图建立端口关系。加载上一轮编码并保留锁定来源，绑定普通量化器及原生 GRU/LSTM 已开启的外部端口。校验端口格式和锁定冲突。仅分阶段续用的旧编码默认保留，普通可重校准加载仍遵循其原有策略。
@@ -61,7 +38,7 @@ min/max 适合相同格式下初始化新量化器。优先共享对象或引用
 3. Po2 按共享网格转换一次，已锁定且符合策略的网格不重复转换。校验共享结果后，再用最终输入及权重 scale 计算新 bias 和原生执行参数。若旧参数与新 Po2 或 bias 策略不兼容，报错并回滚。
 4. 导出、重载及 QAT 结束时自动校验网格一致性。导出校验失败应阻止写出不一致的文件，不能只在 JSON 中修数值。发生冲突时保留上一轮可用结果。
 
-接入位置包括[阶段加载](../src/aimet_torch/staged_quantization_utils.py)、[公共工作流](../src/aimet_common/rx_workflow.py)、[Torch 校验](../src/aimet_torch/rx_quant.py)及 ONNX 端口规则。分轮调用 `load_quantizer_encodings` 默认锁定已有编码。指定 `allow_overwrite=True` 可重新校准，`None` 沿用调用前的锁定策略。重新计算时对冻结的 Po2 和 bias 网格做兼容性检查。Torch 逐轮用 `save_quantizer_encodings` 生成下一轮的输入。ONNX 的[端口同步](../src/aimet_onnx/rx_ptq/shared_grids.py)覆盖独立输入、单向原生状态及导出校验。
+接入位置包括[阶段加载](../../src/aimet_torch/staged_quantization_utils.py)、[公共工作流](../../src/aimet_common/rx_workflow.py)、[Torch 校验](../../src/aimet_torch/rx_quant.py)及 ONNX 端口规则。分轮调用 `load_quantizer_encodings` 默认锁定已有编码。指定 `allow_overwrite=True` 可重新校准，`None` 沿用调用前的锁定策略。重新计算时对冻结的 Po2 和 bias 网格做兼容性检查。Torch 逐轮用 `save_quantizer_encodings` 生成下一轮的输入。ONNX 的[端口同步](../../src/aimet_onnx/rx_ptq/shared_grids.py)覆盖独立输入、单向原生状态及导出校验。
 
 ### 相邻端口如何转换
 
@@ -74,11 +51,11 @@ min/max 适合相同格式下初始化新量化器。优先共享对象或引用
 | 关 | 开 | `Q_B(v)`，浮点模拟计算读取 `DQ_B(Q_B(v))` |
 | 开 | 开 | 相同网格且无中间变换时可复用码值。不同网格用 `Q_B(DQ_A(Q_A(v)))` 或等价的重缩放 |
 
-若两端共享 scale=0.1、零点 0，v=0.37 在两端都开启时得到 0.4。以下仅演示两端格式不同、需要独立网格的情形。仍取 v=0.37，零点均为 0，A 的 scale=0.1，B 的 scale=0.25。以上四种组合按实值分别得到 0.37、0.4、0.25、0.5。若浮点侧指定 FP16 或 BF16，在对应关闭的边界额外执行一次格式舍入。多个消费者共享 A 的输出舍入，各自的输入规则只作用于自己的分支。参见[共享张量与融合](Quant_config.md#共享张量与融合)。融合内边仍遵守原有约束。
+若两端共享 scale=0.1、零点 0，v=0.37 在两端都开启时得到 0.4。以下仅演示两端格式不同、需要独立网格的情形。仍取 v=0.37，零点均为 0，A 的 scale=0.1，B 的 scale=0.25。以上四种组合按实值分别得到 0.37、0.4、0.25、0.5。若浮点侧指定 FP16 或 BF16，在对应关闭的边界额外执行一次格式舍入。多个消费者共享 A 的输出舍入，各自的输入规则只作用于自己的分支。参见[共享张量与融合](../reference/configuration.md#共享张量与融合)。融合内边仍遵守原有约束。
 
 ### 第一阶段验收
 
-[回归用例](../tests/integration/test_rx_quant.py)在 rx-quant-env 中用 Conv1d、单向 GRU 或 LSTM、Add 测试两种启用顺序，覆盖 affine 和 Po2。各轮使用不同幅度的输入，检查旧编码不变，并在最终重载后逐元素比较输出。双向层保留正反向各自的网格，不用正向摘要代替整个双向输出。ONNX 使用单向 GRU，逐轮导出并重载 ONNX 与 JSON，验证 Conv、GRU、Add 的累计编码。CPU 和 CUDA 12.6 已跑通第一阶段专项与扩大回归，CPU 跳过 4 项 CUDA 专属测试。复现命令、测试范围与限制见[独立验收交接](phase1_acceptance.md)。
+[回归用例](../../tests/integration/test_rx_quant.py)在 rx-quant-env 中用 Conv1d、单向 GRU 或 LSTM、Add 测试两种启用顺序，覆盖 affine 和 Po2。各轮使用不同幅度的输入，检查旧编码不变，并在最终重载后逐元素比较输出。双向层保留正反向各自的网格，不用正向摘要代替整个双向输出。ONNX 使用单向 GRU，逐轮导出并重载 ONNX 与 JSON，验证 Conv、GRU、Add 的累计编码。CPU 和 CUDA 12.6 已跑通第一阶段专项与扩大回归，CPU 跳过 4 项 CUDA 专属测试。当时的测试范围与限制见[验收记录](staged-validation.md)。
 
 | 测试 | 通过条件 |
 | --- | --- |
@@ -107,7 +84,7 @@ min/max 适合相同格式下初始化新量化器。优先共享对象或引用
 
 ### JSON1 管类型，JSON2 管实例
 
-当前 [节点示例](../examples/config/node_override_config.json) 和[原生解析器](../src/aimet_common/rx_recurrent_config.py) 已支持 JSON2 的 `layer_name_config.<节点名>.is_quantized`。一个 GRU/LSTM 实例就是一个节点。JSON2 中关闭这个节点不会关闭其他同类型实例。保留已有能力即可，无需在 JSON2 新增全类型开关。
+当前 [节点示例](../../examples/config/node_override_config.json) 和[原生解析器](../../src/aimet_common/rx_recurrent_config.py) 已支持 JSON2 的 `layer_name_config.<节点名>.is_quantized`。一个 GRU/LSTM 实例就是一个节点。JSON2 中关闭这个节点不会关闭其他同类型实例。保留已有能力即可，无需在 JSON2 新增全类型开关。
 
 建议按以下顺序处理。
 
@@ -159,12 +136,12 @@ JSON2 排除一个实例。
 
 | 计算 | 现有配置映射 |
 | --- | --- |
-| 标准 PyTorch `nn.Linear` | [Torch 类型解析](../src/aimet_torch/rx_rules.py) 取[映射列表](../src/aimet_torch/onnx_utils.py)的第一项 Gemm。无需另设 `op_type.Linear` |
+| 标准 PyTorch `nn.Linear` | [Torch 类型解析](../../src/aimet_torch/rx_rules.py) 取[映射列表](../../src/aimet_torch/onnx_utils.py)的第一项 Gemm。无需另设 `op_type.Linear` |
 | ONNX Gemm | `op_type.Gemm` |
-| ONNX MatMul 加常量 bias | [归一化](../src/aimet_onnx/rx_ptq/linear.py)成功后使用 Gemm。典型条件包括静态 FP32 输入、二维常量右权重、一维常量 bias、形状匹配、MatMul 结果仅被 Add 消费且不是图输出。残留的 MatMul 加常量 bias 候选会被标准 PTQ 的编译器导出校验拒绝。其他独立的 MatMul 和 Add 分别按自身类型处理 |
-| 原生 GRU/LSTM | [两路 Linear](../src/aimet_common/rx_recurrent_config.py) 的权重、bias 和输出已经取 Gemm 对应格式，启停继承是本期新增约束 |
+| ONNX MatMul 加常量 bias | [归一化](../../src/aimet_onnx/rx_ptq/linear.py)成功后使用 Gemm。典型条件包括静态 FP32 输入、二维常量右权重、一维常量 bias、形状匹配、MatMul 结果仅被 Add 消费且不是图输出。残留的 MatMul 加常量 bias 候选会被标准 PTQ 的编译器导出校验拒绝。其他独立的 MatMul 和 Add 分别按自身类型处理 |
+| 原生 GRU/LSTM | [两路 Linear](../../src/aimet_common/rx_recurrent_config.py) 的权重、bias 和输出已经取 Gemm 对应格式，启停继承是本期新增约束 |
 
-[JSON1 解析器](../src/aimet_common/rx_config.py) 不接受 `op_type.Gemm.is_quantized`。对需要量化的循环层，拟在校准前检查以下显式 Gemm 规则。缺省或 null 不代表关闭。
+[JSON1 解析器](../../src/aimet_common/rx_config.py) 不接受 `op_type.Gemm.is_quantized`。对需要量化的循环层，拟在校准前检查以下显式 Gemm 规则。缺省或 null 不代表关闭。
 
 | `op_type.Gemm` 下的字段 | false 的影响 |
 | --- | --- |
@@ -203,7 +180,7 @@ h_t 浮点    → 序列输出、最终状态、下一步的 h_prev
 
 定点 Linear 先得到累加器，实值尺度为输入和权重 scale 的乘积。它可以直接按此尺度还原实值，也可以先重缩放并截断到目标输出网格再反量化，两者的误差不同。本期选择后者以保持 Linear 既有算术。后续实值加法用各路反量化结果，只有后续操作直接消费相同网格时才复用码值。门输入是两路相加后的新量化点，不能直接拿某一路的码值作为门输入。
 
-保留定点 GEMM、零点修正、原生 bias 量化、累加器对齐和 Linear 输出量化。两个累加器 scale 分别为 `S_ih_in * S_W[k]` 和 `S_hh_in * S_R[k]`，取自实际入口网格，禁止引用已关闭点的 scale。有 bias 时先按独立网格量化，再用现有 rescale 对齐累加器。普通层 `defaults.bias_alignment` 不改变这一流程。见 [GRU 前向](../operators/quant-gru/src/gru_forward_gpu_quant_fp.cu) 和 [LSTM 执行参数](../operators/quant-lstm/src/lstm/lstm_execution_params.cc)。
+保留定点 GEMM、零点修正、原生 bias 量化、累加器对齐和 Linear 输出量化。两个累加器 scale 分别为 `S_ih_in * S_W[k]` 和 `S_hh_in * S_R[k]`，取自实际入口网格，禁止引用已关闭点的 scale。有 bias 时先按独立网格量化，再用现有 rescale 对齐累加器。普通层 `defaults.bias_alignment` 不改变这一流程。见 [GRU 前向](../../operators/quant-gru/src/gru_forward_gpu_quant_fp.cu) 和 [LSTM 执行参数](../../operators/quant-lstm/src/lstm/lstm_execution_params.cc)。
 
 原实现把部分 Linear 输出处理与门计算放在同一 kernel 中。复用现有算术可能需要提取公共函数或调整入参。保留 Linear 数值规则不等于绑定和 kernel 可以原样调用。
 
@@ -213,7 +190,7 @@ Linear 计算完成后的反量化使用 `weight_ih_linear` 和 `weight_hh_linea
 
 #### 全开路径
 
-GRU CUDA 复用 `forward_quant_float_storage`。当前 [CMake](../operators/quant-gru/CMakeLists.txt) 的 `USE_REAL_ACTIVATION` 默认 OFF，[Python 扩展](../operators/quant-gru/pytorch/setup.py) 和 [wheel 脚本](../scripts/internal/build_quant_gru_wheel.sh) 默认 `RX_MET_USE_REAL_ACTIVATION=0`。目标构建统一改为 ON 和 1，保证宏已定义。代码使用 `#ifdef`，不可用宏值 0 表示未定义。同步检查旧缓存、共享库、扩展、发布包和[构建测试](../tests/release/test_gru_build_config.py)。发布构建不能选择 LUT，旧代码仅作历史参考。LSTM 沿用 [FP32 载体量化入口](../operators/quant-lstm/pytorch/lstm_autograd.py) 和原有真实激活。
+GRU CUDA 复用 `forward_quant_float_storage`。当前 [CMake](../../operators/quant-gru/CMakeLists.txt) 的 `USE_REAL_ACTIVATION` 默认 OFF，[Python 扩展](../../operators/quant-gru/pytorch/setup.py) 和 [wheel 脚本](../../scripts/internal/build_quant_gru_wheel.sh) 默认 `RX_MET_USE_REAL_ACTIVATION=0`。目标构建统一改为 ON 和 1，保证宏已定义。代码使用 `#ifdef`，不可用宏值 0 表示未定义。同步检查旧缓存、共享库、扩展、发布包和[构建测试](../../tests/release/test_gru_build_config.py)。发布构建不能选择 LUT，旧代码仅作历史参考。LSTM 沿用 [FP32 载体量化入口](../../operators/quant-lstm/pytorch/lstm_autograd.py) 和原有真实激活。
 
 两者均保留旧定点重缩放、融合顺序和配套 QAT。GRU 既有全开格式若要求三个乘积的兼容记录，继续生成，不引入独立开关。旧 LUT 模型切换真实激活后需要重新评估。
 
@@ -260,7 +237,7 @@ h = B_output(o * t)
 
 #### 已运行的测试专用基线
 
-在仓库根目录执行 `python3 -B tests/recurrent/compare_point_quantization.py`。[脚本](../tests/recurrent/compare_point_quantization.py) 用 PyTorch 2.9.1 CPU 独立计算公式，固定种子 42，32 步、批量 4、隐藏维度 8，INT8/UINT8、零点 0、固定二次幂 scale。每组复用输入、初始状态、权重和网格。比较整段 1024 个隐藏状态元素的平均绝对差。
+在仓库根目录执行 `python3 -B tests/recurrent/compare_point_quantization.py`。[脚本](../../tests/recurrent/compare_point_quantization.py) 用 PyTorch 2.9.1 CPU 独立计算公式，固定种子 42，32 步、批量 4、隐藏维度 8，INT8/UINT8、零点 0、固定二次幂 scale。每组复用输入、初始状态、权重和网格。比较整段 1024 个隐藏状态元素的平均绝对差。
 
 | 对比 | GRU | LSTM |
 | --- | ---: | ---: |
@@ -280,13 +257,13 @@ GRU 关闭更新门输入，LSTM 关闭遗忘门输入。两种全开参考的�
 
 全开路径使用原有 STE 和反向，纯浮点路径沿用浮点梯度。以下为混合路径约定。
 
-每次 forward 保存当时的开关、网格归属、入口码、激活实值及所需 mask。开启点用现有饱和 STE，关闭点无该点截断。真实激活按实际输入计算导数，缓存量化前的真实激活结果或在反向重算。避免误用量化后的门输出求导。沿用 [GRU](../operators/quant-gru/pytorch/quant_gru.py) 和 [LSTM](../operators/quant-lstm/pytorch/lstm_autograd.py) 各自的 mask 极性。
+每次 forward 保存当时的开关、网格归属、入口码、激活实值及所需 mask。开启点用现有饱和 STE，关闭点无该点截断。真实激活按实际输入计算导数，缓存量化前的真实激活结果或在反向重算。避免误用量化后的门输出求导。沿用 [GRU](../../operators/quant-gru/pytorch/quant_gru.py) 和 [LSTM](../../operators/quant-lstm/pytorch/lstm_autograd.py) 各自的 mask 极性。
 
 `output=false` 时，只在循环 Linear 的输入梯度上应用临时入口的截断 mask，再与 GRU 直接反馈分支及外部梯度相加。若 `output=true` 且复用码值，先合并共享边界下游的梯度，再应用一次输出 mask。x 的临时量化同理。关闭 Cell 后不能套用旧的 c0 或 Cell 截断。原量化 backward 依赖全套量化缓存，必须配套新增或适配反向。
 
 ### 编码和重载
 
-[现有编译器校验](../src/aimet_common/compiler_graph_validation.py) 要求固定的内部点名集合和输出记录。建议新格式记录执行方案版本、实际前向类型、点位状态及浮点精度、两个入口的网格归属及各方向参数。外部浮点点位用无 scale、zero point 的状态记录，入口另存网格或引用已开启点。不能通过是否有 Linear 入口参数反推外部状态。整层浮点走浮点导出并保留低精度声明。缺失的必需网格应报错，重载时不能直接从总开关推断路径。
+[现有编译器校验](../../src/aimet_common/compiler_graph_validation.py) 要求固定的内部点名集合和输出记录。建议新格式记录执行方案版本、实际前向类型、点位状态及浮点精度、两个入口的网格归属及各方向参数。外部浮点点位用无 scale、zero point 的状态记录，入口另存网格或引用已开启点。不能通过是否有 Linear 入口参数反推外部状态。整层浮点走浮点导出并保留低精度声明。缺失的必需网格应报错，重载时不能直接从总开关推断路径。
 
 同步调整原生 schema、AIMET 转换、Torch 和 ONNX 导出、运行桥接及重载。检查 GRU 的 `add_final_hidden` 跟随 output，混合路径下 `sub_one_minus_update` 和三个乘积仅表示内部实值运算，全开路径保留旧兼容记录。LSTM 的 Y、Y_h、Y_c 分别匹配隐藏状态和 Cell 语义。外部上下游可独立配置自己的量化点。标准 ONNX 循环节点本身不能表达内部策略，消费方无法表达实际精度或运算时明确报告不支持。
 

@@ -23,7 +23,7 @@ disabled_quantizers 与 excluded_layers。编译器编码沿用 schema 4 的排�
 源代码必须在加载任何 generic/native 网格前验证名字、共享对象及编码状态不矛盾，
 成功后恢复覆盖状态。旧原始编码不被强制补此字段，实际加载启用的旧点会解除
 目标模拟器残留的禁用或排除状态。
-标准制品重载则读取 ONNX 中保存的端口禁用状态，并从编译器 JSON 恢复网格。 [制品说明](../ONNX_PTQ_COMPILER.md#输出)
+标准制品重载则读取 ONNX 中保存的端口禁用状态，并从编译器 JSON 恢复网格。 [制品说明](../guides/onnx.md#输出)
 
 InstanceNormalization 的维度别名按实际节点输入 rank 筛选，允许 shape inference
 确定中间输入 rank，不从外部输入或未填充的 ConnectedGraph shape 猜测。

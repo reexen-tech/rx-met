@@ -91,7 +91,7 @@ configure_output(timestamp_output=False)
 Torch 与 ONNX PTQ 的正式制品均为同次导出的 `<prefix>.onnx` 和 `<prefix>.json`。
 ONNX PTQ 从这两份文件恢复 QuantSim。PyTorch 训练恢复示例用
 `load_quantizer_encodings()` 加载配套的编码 JSON。旧目录中的 `.encodings` 和
-`.aimet.encodings` 可以忽略。`.meta.json` 供检查运行结果。 [导出与恢复](Export_and_reload.md)
+`.aimet.encodings` 可以忽略。`.meta.json` 供检查运行结果。 [导出与恢复](export.md)
 工具版本记录在 `run.json` 的 `tool` 中；编码文件中的 `version` / `schema_version`
 仍表示编码格式版本，不作为 RX-MET 软件版本。
 源码运行在 Git 可用时记录提交和修改状态，发布包运行记录包内清单的构建信息。
@@ -128,7 +128,7 @@ ONNX PTQ 示例默认读取当前工作目录 `output/quick_start_kws/gru/` 下�
 - `excluded` 记录被排除的端口，例如融合内部边界、控制输入和已经由参数量化器接管的端口。不存在的参数不计入关闭数。明细可查节点的 `excluded_ports`。
 - 共享量化器按逻辑端口分别计数。`unique_enabled_quantizers` 是已启用普通量化器的去重实例数，`shared_references` 为额外引用数，`shared_with` 指向首次记录的位置。原生点单独计数。
 - 启用但尚未生成编码的整数点属于 `uninitialized`，计入已开启，表中显示 `PENDING`。校准中断时尽可能保留当时的状态，重新完整校准后才能导出。
-- 自定义参数在节点表的 `Other params` 列显示。未知分组告警包含可直接使用的 JSON2 示例。也可以从 `run.json` 的 `config_check.unknown_nodes` 或量化报告的 `operators.<节点名>.json2_key` 获取对应键。见[按节点覆盖](TE_VE_quantization_plan.md#用-json2-调整未知节点)。
+- 自定义参数在节点表的 `Other params` 列显示。未知分组告警包含可直接使用的 JSON2 示例。也可以从 `run.json` 的 `config_check.unknown_nodes` 或量化报告的 `operators.<节点名>.json2_key` 获取对应键。见[按节点覆盖](configuration.md#用-json2-调整未知节点)。
 
 ## 逐算子量化报告
 

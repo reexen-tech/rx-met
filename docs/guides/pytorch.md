@@ -1,8 +1,8 @@
 # 接入自己的 PyTorch 模型
 
 本文面向已有浮点模型、权重和代表性数据的使用者，按 PTQ、可选 QAT、导出与恢复的
-顺序接入 RX-MET。先按[用户使用指南](User_guide.md)安装应用并进入匹配的 CPU/CUDA
-runtime。复现项目现成模型时，直接使用[KWS 示例](../examples/README.md)。
+顺序接入 RX-MET。先按[用户使用指南](../getting-started.md)安装应用并进入匹配的 CPU/CUDA
+runtime。复现项目现成模型时，直接使用[KWS 示例](../../examples/README.md)。
 
 下面的代码按顺序组成一个接入模板，面向**单个 Tensor 输入、输出分类 logits**的模型。
 `my_project` 是用户自己的 Python 模块，不由 RX-MET 提供；完成模型、数据与检查点适配后
@@ -29,13 +29,14 @@ runtime。复现项目现成模型时，直接使用[KWS 示例](../examples/REA
 原生算子负责每个时间步的门控、中间结果和状态量化，生成编译器所需的内部编码。
 普通 GRU/LSTM 的 AIMET 包装对输入、输出、首尾状态和参数执行量化与反量化（QDQ），覆盖的是整个
 循环算子的调用边界。两者的作用、支持限制及替换代码见
-[循环算子接入](QuantLSTM_integration.md#使用与配置)。`prepare_model()` 不会自动替换。
+[循环算子接入](recurrent.md#使用与配置)。`prepare_model()` 不会自动替换。
 可先将原始检查点加载到普通模型，再逐层替换并复制权重，或准备与
 `build_model()` 所建结构匹配的检查点。验证替换前后的浮点输出后，再创建 QuantSim。
 
 在容器的可写工作目录运行，确保 `my_project` 可导入：
 
 ```python
+from itertools import chain
 from pathlib import Path
 
 import torch
@@ -60,12 +61,13 @@ train_loader, calibration_loader, validation_loader = make_loaders()
 model = build_model().to(device).eval()
 checkpoint = torch.load(fp_checkpoint, map_location="cpu", weights_only=True)
 model.load_state_dict(checkpoint["model"], strict=True)
-dummy_input = next(iter(calibration_loader))[0].to(device)
+calibration_iter = iter(calibration_loader)
+dummy_input = next(calibration_iter)[0].to(device)
 ```
 
 路径和 `checkpoint["model"]` 应按项目实际格式调整。在源码仓库运行时，将 `config_dir`
 改为仓库内的 `examples/config`。应用目录只读；需要自定义配置时，先复制需要修改的 JSON 到
-工作目录，再改为使用副本路径。基础配置与可选覆盖配置的职责、默认值和匹配优先级见[配置参考](Quant_config.md)。
+工作目录，再改为使用副本路径。基础配置与可选覆盖配置的职责、默认值和匹配优先级见[配置参考](../reference/configuration.md)。
 
 本模板用分类 Top-1 作为任务指标；其他任务替换此函数：
 
@@ -115,14 +117,14 @@ sim = create_sim(prepared)
 覆盖问题需要按模型适配；不要通过跳过量化器来掩盖导出错误。调用
 `apply_node_override_config()` 后应确认所需的输入量化器存在，尤其是多输入算子的
 第 2 路及后续输入。涉及 GELU、BatchNorm、
-FX 参数及多输入模型时，先核对[图准备与导出约束](Export_and_reload.md#图准备与后处理)。
+FX 参数及多输入模型时，先核对[图准备与导出约束](../reference/export.md#图准备与后处理)。
 
 若项目另外调整了输入量化器或原生算子的开关，把这些操作也放入 `create_sim()`，
 保证恢复时执行相同设置。
 
 按单个算子调整位宽时，先查询本次 `sim.model` 的完整模块名并确认输入关系，再修改
 项目 JSON 的 `layer_name_config`；名称查找、配置示例和生效校验见
-[节点覆盖配置](Quant_config.md#节点覆盖配置)。
+[节点覆盖配置](../reference/configuration.md#节点覆盖配置)。
 
 ### 静态矩阵乘法
 
@@ -141,15 +143,15 @@ MatMul 不转为 Linear。运行目录的 `config/static_matmul.json` 记录已�
 原常量来源、形状、方向及权重轴。
 
 转换后用 JSON1 的 `op_type.Gemm` 配置整类规则，JSON2 按实际模块名覆盖权重或激活端口。
-配置和校准行为见[静态 MatMul 配置](Quant_config.md#静态-matmul-的角色配置)。转换后的量化模型状态
+配置和校准行为见[静态 MatMul 配置](../reference/configuration.md#静态-matmul-的角色配置)。转换后的量化模型状态
 具有新的权重与量化器名称；旧逐张量网格需要重新校准，不能直接用来恢复新的逐通道配方。
-导出图和检查点的对应关系见[静态 MatMul 导出](Export_and_reload.md#静态-matmul)。
+导出图和检查点的对应关系见[静态 MatMul 导出](../reference/export.md#静态-matmul)。
 
 ## 3. 校准并评估 PTQ
 
 ```python
 sim.model.to(device).eval()
-calibration_data = (inputs.to(device) for inputs, _ in calibration_loader)
+calibration_data = chain((dummy_input,), (inputs.to(device) for inputs, _ in calibration_iter))
 report = compute_encodings(sim, calibration_data)
 print(report["effective_config"], report["stages"])
 print(evaluate(sim.model))
@@ -166,7 +168,7 @@ print(evaluate(sim.model))
 报告的 `po2` 和 `bias_align` 包含实际执行的转换结果，跳过时为 `None`。
 转换失败会恢复到本次校准完成时的网格。校准中断后需要重新完整校准。
 局部校准仍使用 `aimet_torch.v2.nn.compute_encodings(sim.model)`，由调用方选择手动转换时机。
-详见[配置优先级和迁移](Quant_config.md#校准与转换设置)。
+详见[配置优先级和迁移](../reference/configuration.md#校准与转换设置)。
 
 
 ## 5. 可选：CUDA QAT
@@ -228,7 +230,7 @@ print("Master weights:", weights_path)
 供后续恢复；部署使用同次导出的 ONNX 和 `.json`。
 有外置前处理、网络变体等业务状态时，也要放入检查点并在恢复时校验。
 导出严格检查不替代设备推理或任务精度验证，失败时已写出的文件只用于排查。
-接口参数、编码格式、文件用途和图覆盖规则见[导出与恢复参考](Export_and_reload.md)。
+接口参数、编码格式、文件用途和图覆盖规则见[导出与恢复参考](../reference/export.md)。
 
 ## 7. 严格恢复并比较结果
 
@@ -265,7 +267,7 @@ print("Restored:", evaluate(restored_sim.model))
 本模板直接组合库 API；导出运行记录的 `success` 只表示该次导出结束，不包含后续的
 主权重保存和恢复断言。完整接入应以脚本正常退出、恢复断言和任务指标共同判断。
 若恢复失败，先核对模型结构、准备方式、基础配置及所用的可选覆盖配置、默认位宽和量化方案，再检查编码覆盖。
-保存的是 QuantSim `state_dict` 或阶段文件时，按[对应恢复方式](Export_and_reload.md#权重和编码恢复)
+保存的是 QuantSim `state_dict` 或阶段文件时，按[对应恢复方式](../reference/export.md#权重和编码恢复)
 处理，不与本教程的主权重检查点混用。
 
 ## 8. 分阶段量化训练
@@ -284,7 +286,7 @@ print("Restored:", evaluate(restored_sim.model))
 | `base2.json` | GRU、Conv | Conv |
 | `base3.json` | GRU、Conv、Add | Add 没有可训练权重，只校准和评估 |
 
-从[基础配置](../examples/config/base_config.json)生成三份配置。Conv 的输入、输出、权重和 bias 分别开启，第三轮保留第二轮的 Conv 规则。
+从[基础配置](../../examples/config/base_config.json)生成三份配置。Conv 的输入、输出、权重和 bias 分别开启，第三轮保留第二轮的 Conv 规则。
 
 ```python
 import json
@@ -352,4 +354,4 @@ for stage, target in [(1, "rnn"), (2, "conv"), (3, None)]:
 
 首次接入时，用本轮 JSON1、PTH 和 JSON 重建同一轮模型，比较相同输入的推理结果。
 如果导出后节点名与模块名无法对应，部分编码可能被跳过。检查方法和阶段编码的替代路径见
-[权重和编码恢复](Export_and_reload.md#权重和编码恢复)及[分阶段编码保存与恢复](Export_and_reload.md#分阶段编码保存与恢复)。
+[权重和编码恢复](../reference/export.md#权重和编码恢复)及[分阶段编码保存与恢复](../reference/export.md#分阶段编码保存与恢复)。

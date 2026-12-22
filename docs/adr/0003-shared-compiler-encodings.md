@@ -24,7 +24,7 @@ aimet_onnx.rx_ptq。为兼容长期使用的接口，Torch 保留原参数、默
 评估状态随模型保存，已校准网格从编译器 JSON 读取。
 
 以上记录该决策形成时的接口和分工。后续 ONNX PTQ 已支持独立的 GRU/LSTM 原生适配，
-导出接口也加入了 `onnx_shapes` 报告；当前行为见 [ONNX PTQ 编译器产物](../ONNX_PTQ_COMPILER.md)。
+导出接口也加入了 `onnx_shapes` 报告；当前行为见 [ONNX PTQ 编译器产物](../guides/onnx.md)。
 
 2026-10-21 零点约定更新：此决策采用的目标编译器约束为对称量化。统一新导出为 schema_version=4，
 所有记录采用标准减性零点 real=scale*(q-zero_point)，替代普通算子的旧加性约定。

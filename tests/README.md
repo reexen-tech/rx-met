@@ -63,7 +63,7 @@ python3 -m unittest discover -s tests -t . -v
 `common` 和 `release` 不需要 GPU，也不运行真实训练、下载或 Docker 构建。
 其余组应在具备匹配依赖及 QuantGRU、QuantLSTM 扩展的环境中执行。项目测试优先导入当前
 检出的 `src/`；依赖 AIMET 原生库的测试需要为当前 Python ABI 和目标设备构建原生库，
-见 [AIMET 原生构建与验收](../docs/AIMET_ONNX_NATIVE.md)。
+见 [AIMET 原生构建与验收](../docs/development/native.md)。
 CPU/GPU 使用同一入口，GPU 全量回归需要匹配的 CUDA wheel 和可用设备。
 
 测试源码应与所加载的原生扩展版本匹配。普通 Python 检查通过不代表原生运行库、
@@ -98,7 +98,7 @@ python3 -m tests.support.kws_artifacts \
 
 该检查针对两个双向 GRU、外置 MFCC、四头注意力和 INT32 乘积 bias scale 的部署图，
 不适用于 LSTM 或一般 affine 编码。其他模型使用
-[通用制品验收](../docs/ONNX_PTQ_COMPILER.md#编码格式与验收)。
+[通用制品验收](../docs/reference/compiler.md#编码格式与验收)。
 两种检查都不代替编译或设备推理。
 发布镜像中的真实数据验收继续使用 `scripts/release/verify_*_example.sh`。
 

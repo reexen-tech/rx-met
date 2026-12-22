@@ -14,24 +14,23 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual({p.name for p in (root / "examples/config").glob("*.json")},
                          {"base_config.json", "node_override_config.json"})
         examples = set()
-        for name in ("Quant_config.md", "Quant_operators.md", "TE_VE_quantization_plan.md"):
-            guide = (root / "docs" / name).read_text(encoding="utf-8")
-            for block in re.findall(r"```json\n(.*?)\n```", guide, re.DOTALL):
-                with self.subTest(guide=name, block=block):
-                    doc = json.loads(block)
-                    if "layer_name_config" in doc:
-                        rules = QuantizationRules({}, doc)
-                    elif set(doc) == {"quantization_config"}:
-                        rules = QuantizationRules({"GRU_config": doc, "LSTM_config": doc})
-                    else:
-                        rules = QuantizationRules(doc)
-                        if set(doc) == {"op_type"}:
-                            examples.update(doc["op_type"])
-                        for kind in ("GRU", "LSTM"):
-                            if kind + "_config" in doc:
-                                rules.recurrent.for_node(kind, "example")
-                                examples.add(kind)
-                    self.assertEqual(rules.diagnostics.messages, [])
+        guide = (root / "docs/reference/configuration.md").read_text(encoding="utf-8")
+        for block in re.findall(r"```json\n(.*?)\n```", guide, re.DOTALL):
+            with self.subTest(block=block):
+                doc = json.loads(block)
+                if "layer_name_config" in doc:
+                    rules = QuantizationRules({}, doc)
+                elif set(doc) == {"quantization_config"}:
+                    rules = QuantizationRules({"GRU_config": doc, "LSTM_config": doc})
+                else:
+                    rules = QuantizationRules(doc)
+                    if set(doc) == {"op_type"}:
+                        examples.update(doc["op_type"])
+                    for kind in ("GRU", "LSTM"):
+                        if kind + "_config" in doc:
+                            rules.recurrent.for_node(kind, "example")
+                            examples.add(kind)
+                self.assertEqual(rules.diagnostics.messages, [])
         self.assertTrue({"Conv", "Gemm", "MatMul", "Add", "Mul", "Sigmoid", "Tanh", "GRU", "LSTM"} <= examples)
 
     def test_public_config_matches_expanded_fixture(self):

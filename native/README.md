@@ -24,4 +24,4 @@ tag，对应 commit `0e679b705818df7f408971e34693b8098f0971a9`。
 ```
 
 编译依赖、CUDA 构建选项、ABI 和验证说明见
-[`docs/AIMET_ONNX_NATIVE.md`](../docs/AIMET_ONNX_NATIVE.md)。
+[`docs/development/native.md`](../docs/development/native.md)。

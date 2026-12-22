@@ -9,4 +9,4 @@
 许可证、来源、版本和完整性清单随材料维护；公共 build 镜像统一把选中版本准备到
 `/opt/rx-quant-env/onnxruntime`。runtime 镜像不包含这批构建头文件。
 
-构建、验收及镜像版本复用规则见[公共环境](../../docs/Shared_environment.md)。
+构建、验收及镜像版本复用规则见[公共环境](../../docs/development/environment.md)。

@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,6 +17,23 @@ from tests.support.paths import REPO_ROOT as ROOT
 SPEC = importlib.util.spec_from_file_location('release_build_artifacts', ROOT / 'scripts/release/artifacts.py')
 artifacts = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(artifacts)
+
+
+class BundleDocumentationTest(unittest.TestCase):
+    def test_offline_links(self):
+        docs = {ROOT / 'docs' / name for name in artifacts.BUNDLE_DOCS}
+        examples = {p for p in (ROOT / 'examples').rglob('*') if p.is_file()
+                    and not {'output', '__pycache__'}.intersection(p.relative_to(ROOT).parts)}
+        files = docs | examples | {ROOT / 'README.md', ROOT / 'CHANGELOG.md'}
+        pages = {p: p for p in docs | examples if p.suffix == '.md'}
+        pages[ROOT / 'README.md'] = ROOT / 'packaging/release-bundle/README.md.in'
+        for page, source in pages.items():
+            content = source.read_text(encoding='utf-8')
+            for link in re.findall(r'\]\(([^)#\s]+)(?:#[^)]*)?\)', content):
+                if '://' in link or link.startswith('mailto:'):
+                    continue
+                with self.subTest(page=page.relative_to(ROOT), link=link):
+                    self.assertTrue((page.parent / link).resolve() in files, link)
 
 
 class ReleaseBuildTest(unittest.TestCase):
@@ -98,7 +116,7 @@ class ReleaseBuildTest(unittest.TestCase):
             readme = archive.extractfile(self.name + '/README.md').read().decode()
             installer = archive.extractfile(self.name + '/install.sh').read().decode()
             checksums = archive.extractfile(self.name + '/SHA256SUMS').read().decode()
-            for guide in ('Quant_config.md', 'Quant_operators.md', 'TE_VE_quantization_plan.md'):
+            for guide in artifacts.BUNDLE_DOCS:
                 self.assertEqual(archive.extractfile(f'{self.name}/docs/{guide}').read(), b'fixture\n')
                 self.assertIn('docs/' + guide, checksums)
         self.assertIn('rx-quant-env-202610/' + filename, readme)

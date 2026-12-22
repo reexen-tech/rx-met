@@ -39,4 +39,4 @@ encodings 和编译器 encodings。
 - ONNX 流程适用于 PTQ；QAT 使用 PyTorch 流程。
 - 适配器输出必须通过 Clean ONNX 重载、编译器覆盖率和孤立键检查。
 
-使用方法和制品定义见 [`docs/ONNX_PTQ_COMPILER.md`](../ONNX_PTQ_COMPILER.md)。
+使用方法和制品定义见 [`docs/guides/onnx.md`](../guides/onnx.md)。

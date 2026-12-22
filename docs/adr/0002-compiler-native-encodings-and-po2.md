@@ -18,7 +18,7 @@ Conv、Gemm 和 MatMul 的 bias 需要满足 `Sb = Sx * Sw`，才能与输入和
 `src/aimet_common/compiler_encodings.py` 实现，各框架负责源网格转换及图映射，
 详见 [统一编码导出接口](0003-shared-compiler-encodings.md)。
 当前制品与重载采用配套的 ONNX 和编译器 JSON。旧 AIMET 编码文件在标准流程中忽略。
-恢复所需的模拟端口归属随 ONNX 保存。 [制品说明](../ONNX_PTQ_COMPILER.md#输出)
+恢复所需的模拟端口归属随 ONNX 保存。 [制品说明](../guides/onnx.md#输出)
 
 Power-of-2 对齐修改实际量化器中的 scale，`n` 从修改后的 scale 计算。默认 ONNX
 流程使用项目 PyTorch 导出流程相同的 `cover_range` 规则。Conv、Gemm 和 MatMul
@@ -44,4 +44,4 @@ Power-of-2 对齐修改实际量化器中的 scale，`n` 从修改后的 scale �
   Clean ONNX 输出。
 - 任一量化器缺少节点输入、节点输出或参数映射时，导出立即失败。
 
-使用方法和字段说明见 [`docs/ONNX_PTQ_COMPILER.md`](../ONNX_PTQ_COMPILER.md)。
+使用方法和字段说明见 [`docs/guides/onnx.md`](../guides/onnx.md)。

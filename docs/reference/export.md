@@ -1,9 +1,9 @@
 # 导出与恢复参考
 
 本文档说明量化结果的制品关系、导出接口、图处理约束和 PyTorch 恢复顺序。
-首次接入流程见 [PyTorch 模型量化](PyTorch_quantization.md)；已有 ONNX 的 PTQ、
-编译器字段和原生循环层 ONNX 限制见 [ONNX PTQ 编译器制品](ONNX_PTQ_COMPILER.md)。
-配置字段与匹配规则见 [量化配置](Quant_config.md)。
+首次接入流程见 [PyTorch 模型量化](../guides/pytorch.md)；已有 ONNX 的 PTQ、
+编译器字段和原生循环层 ONNX 限制见 [ONNX PTQ 编译器制品](../guides/onnx.md)。
+配置字段与匹配规则见 [量化配置](configuration.md)。
 
 ## 制品与用途
 
@@ -17,7 +17,7 @@
 rx-met 的正式量化制品为同次导出的 `.onnx` 和编译器 `.json`。部署与 ONNX QuantSim
 重载使用该对文件。旧目录里如有 AIMET 遗留的 `.encodings` 或 `.aimet.encodings`，
 应忽略。主权重检查点用于 PyTorch 训练恢复。调用方使用导出接口返回的制品路径。
-运行报告和配置日志见 [运行目录与日志](Runtime_outputs.md)。
+运行报告和配置日志见 [运行目录与日志](runtime.md)。
 
 ### 形状算子的继承编码
 
@@ -30,6 +30,8 @@ PyTorch 导出允许在编译器 JSON 中省略这类算子继承的端口编码
 与恢复结果逐项相符，独立量化点须提供自己的编码。
 
 ## 导出入口
+
+整模型流程优先使用 [rx_quant API](api.md#导出)，两端都返回包含路径的字典。以下是需要自行控制输入和原图时使用的底层接口。
 
 ### PyTorch QuantSim
 
@@ -97,14 +99,14 @@ JSON 读取实际位宽、scale 和 zero point。例如生产者输出使用 A16
 兼容名称 `export_onnx_compiler_artifacts()` 接受同样的参数，返回与 `export_onnx_json()`
 相同的字典。两框架
 共用编译器字段规范化与校验，框架相关的图处理分别维护。ONNX PTQ 的完整输出、
-metadata 和重载验证见 [ONNX PTQ 编译器制品](ONNX_PTQ_COMPILER.md)。
+metadata 和重载验证见 [ONNX PTQ 编译器制品](../guides/onnx.md)。
 
 ## 导出前提与校验
 两端的 `rx_quant.compute_encodings` 先校准全部启用的量化器，再根据 JSON1 执行 Po2 转换和普通层 bias 对齐。对齐默认使用 INT32 和最终的 `Sb = Sx * Sw`。原生循环层使用各自的 bias 网格。导出和恢复支持合法的 affine 编码，均不会再次触发校准或转换。
 
 PyTorch 导出前应完成模型准备、配置、校准及目标后端所需的 bias 对齐和 Po2，再按需完成 QAT，并将 `sim.model`
 切换到 CPU 和 eval 模式。QuantGRU 当前要求 `bias=True` 才能导出，关闭量化也不豁免；
-QuantLSTM 支持 `bias=False`。无 bias GRU 的接入选择见[循环层约束](QuantLSTM_integration.md#使用与配置)。
+QuantLSTM 支持 `bias=False`。无 bias GRU 的接入选择见[循环层约束](../guides/recurrent.md#使用与配置)。
 Torch 与 ONNX PTQ 导出都以实际启用的量化器为基准校验制品。两条路径都将应有的
 编码项写入 ONNX metadata，供独立复验使用。校验覆盖以下内容。
 
@@ -121,8 +123,6 @@ Torch 与 ONNX PTQ 导出都以实际启用的量化器为基准校验制品。�
 可以保留有原始图来源的编码。
 
 这项校验不替代精度验证。失败时已写出的文件只用于排查，不应作为通过验证的部署制品。
-现有静态制品也可用 `scripts/verify_compiler_artifacts.py` 只读检查，参数见
-[工具脚本](../scripts/README.md)。
 
 ## 图准备与后处理
 
@@ -170,7 +170,6 @@ FX 展开模块的参数只由原模块 `param_quantizers` 量化一次，导出
 覆盖参数边，不再写一份不同的 activation encoding。普通主权重模型提取会移除辅助
 FX 量化调用；提取 QDQ 权重模型时则把实际执行的参数网格应用到副本。
 旧版同时保存无效父参数编码和子输入编码的阶段文件不保证兼容，应从固定 FP 权重重新校准。
-配置和梯度关系见 [FX 参数量化](adr/0006-fx-parameter-quantization.md#决策)。
 
 ## 权重和编码恢复
 
@@ -242,7 +241,7 @@ KWS `--ptq-only` 和 `run_onnx_ptq()` 以导出前最后实际执行的量化阶
 使用该阶段的 bias 网格。
 ONNX PTQ 示例报告重载后的推理样本数及可用的任务精度。输出归档只记录实际执行的阶段。
 名称错位通常来自模型准备、配置或默认位宽差异。固定编码后再创建训练 optimizer，
-需要继续 QAT 时按 [QAT 冻结要求](Quant_config.md#qat-和重新加载)设置量化器和 BatchNorm。
+需要继续 QAT 时按 [QAT 冻结要求](../guides/pytorch.md#5-可选cuda-qat)设置量化器和 BatchNorm。
 
 ## 分阶段编码保存与恢复
 
@@ -267,6 +266,6 @@ ONNX PTQ 示例报告重载后的推理样本数及可用的任务精度。输�
 会抛出 `ValueError`。加载后再冻结量化器参数或创建训练 optimizer。
 
 关闭量化的原生循环层可以不写编码；文件中有效的原生循环层编码被显式加载后，会启用
-该层量化。原生阶段参数、状态和编码回读规则见 [循环算子接入](QuantLSTM_integration.md)。
+该层量化。原生阶段参数、状态和编码回读规则见 [循环算子接入](../guides/recurrent.md)。
 每个阶段应配套保存配置、模型权重和评估结果，并记录可追溯的校准数据版本与前处理。
 精度结论还应注明模型版本、验证集和复现命令。

@@ -173,7 +173,7 @@ else:
         self.env['FAKE_ENVIRONMENT_METADATA'] = f'linux/amd64|rx-quant-env|202610|runtime|{variant}'
         manifest = self.bundle / 'manifest.json'
         manifest.write_text(json.dumps({'version': '1.1.0', 'revision': revision}))
-        for name in ('README.md', 'CHANGELOG.md', 'examples/example.py', 'docs/Quant_config.md'):
+        for name in ('README.md', 'CHANGELOG.md', 'examples/example.py', 'docs/reference/configuration.md'):
             path = self.bundle / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(revision)
@@ -324,8 +324,8 @@ os.execv(os.environ['REAL_MV'], ['mv', *sys.argv[1:]])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((installed / 'manifest.json').read_bytes(), (self.bundle / 'manifest.json').read_bytes())
         self.assertEqual((installed / 'python/module.py').read_text(), 'updated')
-        self.assertEqual((installed / 'docs/Quant_config.md').read_text(), 'updated')
-        self.assertIn('docs/Quant_config.md', (installed / 'INSTALL_SHA256SUMS').read_text())
+        self.assertEqual((installed / 'docs/reference/configuration.md').read_text(), 'updated')
+        self.assertIn('docs/reference/configuration.md', (installed / 'INSTALL_SHA256SUMS').read_text())
         self.assertFalse((installed / 'obsolete').exists())
         self.assertEqual((previous / 'keep').read_text(), 'previous version')
         self.assertEqual(subprocess.run(['sha256sum', '--check', '--strict', 'INSTALL_SHA256SUMS'],
