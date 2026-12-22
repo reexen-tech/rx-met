@@ -25,7 +25,9 @@ from aimet_common.run_context import (
     reuse_config_snapshots,
 )
 from aimet_common.onnx_shapes import repair_intermediate_shapes, save_onnx_with_shapes, validate_onnx_shapes
-from aimet_common.rx_config import QuantizationRules, effective_config, resolve_config_alias, resolve_json1_path
+from aimet_common.rx_config import (
+    QuantizationRules, effective_config, require_base_config, resolve_config_alias, resolve_json1_path,
+)
 from .calibration import inspect_model_input_dtypes, inspect_model_inputs, iter_calibration_feeds
 from .compiler_encodings import CompilerEncodingConverter
 from .conv_bn import apply_conv_bn_boundaries
@@ -226,13 +228,13 @@ def create_onnx_ptq_sim(
     config_file: str | Path | None = None,
     bitwidth_config_file: str | Path | dict | None = None,
 ) -> Any:
-    """Create a QuantSim with base rules (JSON1) and optional node overrides (JSON2)."""
-    base_config_file = resolve_config_alias(base_config_file, config_file, "base_config_file", "config_file")
+    """Create a QuantSim from a required JSON1 file and optional JSON2 node overrides."""
+    base_config_file = require_base_config(base_config_file, config_file)
     node_override_config_file = resolve_config_alias(
         node_override_config_file, bitwidth_config_file, "node_override_config_file", "bitwidth_config_file"
     )
     rules = QuantizationRules(
-        resolve_json1_path(base_config_file, argument_name="base_config_file"),
+        base_config_file,
         node_override_config_file,
         operator_types=(node.op_type for node in original_model.graph.node),
     )
@@ -614,7 +616,7 @@ def run_onnx_ptq(
 ) -> Dict[str, Path]:
     """Run PTQ with optional accumulator bias alignment and Po2 conversion.
 
-    Pass JSON1 as ``base_config_file`` and JSON2 as ``node_override_config_file``.
+    Pass the required JSON1 file as ``base_config_file`` and optional JSON2 as ``node_override_config_file``.
     All enabled quantizers, including bias, are calibrated first. Set
     ``align_bias_scale=False`` to use independent bias grids and
     ``enable_po2=False`` to export affine encodings.
@@ -624,8 +626,7 @@ def run_onnx_ptq(
     outputs in ONNX order. Callbacks should treat the arrays as read-only.
     Callback exceptions propagate to the caller.
     """
-    base_config_file = resolve_config_alias(base_config_file, config_file, "base_config_file", "config_file")
-    base_config_file = resolve_json1_path(base_config_file, argument_name="base_config_file")
+    base_config_file = require_base_config(base_config_file, config_file)
     node_override_config_file = resolve_config_alias(
         node_override_config_file, bitwidth_config_file, "node_override_config_file", "bitwidth_config_file"
     )

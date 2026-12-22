@@ -57,7 +57,7 @@ class OnnxFixture:
     def sim(self, **kwargs):
         self.index += 1
         model = make_graph(**kwargs)
-        sim = pipeline.create_onnx_ptq_sim(model, self.feed, config_file=str(self.config),
+        sim = pipeline.create_onnx_ptq_sim(model, self.feed, base_config_file=self.config,
             quant_scheme='tf', work_dir=self.path / f'sim{self.index}')
         return sim, model
 
@@ -100,7 +100,7 @@ class OnnxGraphFixture(OnnxFixture):
         feeds = {name: np.linspace(-1, 1, np.prod(shape), dtype=np.float32).reshape(shape)
                  for name, shape in input_shapes.items()}
         self.index += 1
-        sim = pipeline.create_onnx_ptq_sim(model, feeds, config_file=str(self.config),
+        sim = pipeline.create_onnx_ptq_sim(model, feeds, base_config_file=self.config,
             quant_scheme=quant_scheme, work_dir=self.path / f'graph{self.index}')
         return sim, model, feeds
 

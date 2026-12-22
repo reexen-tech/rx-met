@@ -73,12 +73,17 @@ CPU 版的三个项目 wheel 都带 `+cpu` 版本后缀。构建原生库时设�
 
 构建自检在断网环境中运行，使用宿主机上调用者的 UID/GID，并以只读方式挂载应用。要验证非 root 用户能否安装和运行应用，请用非 root 用户执行构建或验收命令。
 
-安装成功后，还需在目标 GPU 上运行真实数据示例。发布前请检查默认 runtime 的复用、归档导入、重复安装、失败恢复、目录迁移、升级和回滚。以下 CUDA 验收命令继续使用上一节保留的安装目录。
+安装成功后，还需在目标 GPU 上运行真实数据示例。发布前请检查默认 runtime 的复用、归档导入、重复安装、失败恢复、目录迁移、升级和回滚。
+
+以下命令复用已保留的安装目录。两个脚本都要求用 `--base-config` 指定宿主机上的基础配置，并将配置文件只读挂载到容器。KWS 验证还通过 `--node-override-config` 指定节点例外，ONNX 验证只用基础规则。
 
 ```bash
 ./scripts/release/verify_kws_example.sh --install-prefix .release/installed-validation \
+  --base-config examples/config/base_config.json \
+  --node-override-config examples/config/node_override_config.json \
   --dataset-dir /path/to/speech_commands_v0.02 cu126
 ./scripts/release/verify_onnx_ptq_example.sh --install-prefix .release/installed-validation \
+  --base-config examples/config/base_config.json \
   --model /path/to/att_mh_rnn_kws.onnx --dataset-dir /path/to/mfcc-calibration-samples cu126
 ```
 

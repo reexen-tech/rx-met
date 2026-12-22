@@ -102,11 +102,13 @@ class NormalizedLinearConfigurationTest(unittest.TestCase):
         self.assertEqual(sim.qc_quantize_op_dict['x'].bitwidth, 8)
         self.assertEqual(sim.qc_quantize_op_dict['y'].bitwidth, 16)
 
-    def test_implicit_and_explicit_json1_accept_split_linear(self):
-        for index, config in enumerate(({}, {'config_file': None}, {'config_file': self.fixture.config})):
+    def test_empty_and_custom_json1_accept_split_linear(self):
+        empty = self.fixture.path / 'empty.json'
+        empty.write_text('{}')
+        for index, config in enumerate((empty, self.fixture.config)):
             with self.subTest(config=config):
                 sim = pipeline.create_onnx_ptq_sim(fixtures.make_graph(matmul_add=True), self.fixture.feed,
-                    quant_scheme='tf', work_dir=self.fixture.path / f'config-{index}', **config)
+                    base_config_file=config, quant_scheme='tf', work_dir=self.fixture.path / f'config-{index}')
                 self.assertTrue(sim.qc_quantize_op_dict['b'].enabled)
                 self.assertTrue(sim.qc_quantize_op_dict['w'].quant_info.usePerChannelMode)
                 self.assertTrue(sim.qc_quantize_op_dict['y'].enabled)

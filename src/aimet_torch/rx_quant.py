@@ -4,7 +4,7 @@ from pathlib import Path
 
 import torch
 
-from aimet_common.rx_config import resolve_config_alias, quantization_config_hint
+from aimet_common.rx_config import require_base_config, quantization_config_hint
 from aimet_common.rx_workflow import Workflow, check_exportable
 from aimet_common.run_context import logged_operation
 from aimet_torch import utils_rx
@@ -16,10 +16,14 @@ from .rx_grids import frozen as _frozen, sync_native, verify_grids
 
 
 @logged_operation(capture_config=False, step=("create_sim", "创建 PyTorch QuantSim"), model_init=True)
-def QuantizationSimModel(model, dummy_input, *, base_config_file=None, config_file=None, **kwargs):
-    """Create a v2 QuantSim, retaining the input structure for deployment."""
-    base = resolve_config_alias(base_config_file, config_file, "base_config_file", "config_file")
-    sim = quantsim.QuantizationSimModel(model, dummy_input, config_file=base, _rx_whole_model=True, **kwargs)
+def QuantizationSimModel(model, dummy_input, *, base_config_file=None, node_override_config_file=None,
+                         config_file=None, **kwargs):
+    """Create a QuantSim from a required JSON1 file and optional JSON2 node overrides."""
+    base = require_base_config(base_config_file, config_file)
+    sim = quantsim.QuantizationSimModel(
+        model, dummy_input, config_file=base, node_override_config_file=node_override_config_file,
+        _rx_whole_model=True, **kwargs,
+    )
     sim._rx_export_input = dummy_input
     return sim
 
@@ -47,6 +51,9 @@ def _restore_grid(q, state, values):
 
 
 class _TorchWorkflow(Workflow):
+    def constructor_widths(self):
+        return self.model._rx_constructor_widths
+
     def preflight(self):
         utils_rx._bias_alignment_candidates(self.model, calibrated=False)
 

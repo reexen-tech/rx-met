@@ -62,6 +62,44 @@ def _count_inputs(samples, counts):
         yield sample
 
 
+def _config_summary(rules, config, activation_bw, weight_bw):
+    """Describe global defaults before per-type and per-node overrides."""
+    base = rules.base_path
+    if base == "JSON1":
+        base = "内存配置" if rules.base else "内置规则"
+    nodes = rules.node_path
+    if nodes == "JSON2":
+        nodes = "内存配置" if rules.nodes else "未使用"
+
+    activations = rules.defaults["activations"]
+    weight = rules.defaults["params"].get("weight", {})
+
+    def width(settings, prefix, default):
+        if settings.get(f"is_{prefix}quantized") is False:
+            return "关闭"
+        return f'{settings.get(prefix + "bitwidth", default)} 位'
+
+    def group(name):
+        return {True: "开启", False: "关闭", None: "继承"}[rules.op_groups.get(name)]
+
+    calibration = config["calibration"]
+    method = calibration["method"]
+    if method == "percentile":
+        method += f' ({calibration["percentile_value"]}%)'
+    power = config["power_of_2"]
+    bias = config["bias_alignment"]
+    po2 = f'开启 ({power["method"]})' if power["enabled"] else "关闭"
+    alignment = f'开启 ({bias["bitwidth"]} 位)' if bias["enabled"] else "关闭"
+    return (
+        f"量化配置 | JSON1: {base}\n"
+        f"节点覆盖 | JSON2: {nodes}\n"
+        f"全局默认 | 激活输入 {width(activations, 'input_', activation_bw)} | "
+        f"激活输出 {width(activations, 'output_', activation_bw)} | "
+        f"权重 {width(weight, '', weight_bw)} | TE {group('TE')} | VE {group('VE')}\n"
+        f"整网策略 | 校准 {method} | Po2 {po2} | bias 对齐 {alignment}"
+    )
+
+
 class Workflow:
     def __init__(self, sim, model):
         self.sim = sim
@@ -88,8 +126,10 @@ class Workflow:
     def _compute(self, calibration_data, *, on_stage_end=None, **options):
         sim = self.sim
         run = get_run()
-        self.model._rx_quantization_rules.log_check()
-        config = effective_config(self.model._rx_quantization_rules, **sim._rx_calibration, **options)
+        rules = self.model._rx_quantization_rules
+        config = effective_config(rules, **sim._rx_calibration, **options)
+        run.message(_config_summary(rules, config, *self.constructor_widths()))
+        rules.log_check()
         power, bias = config["power_of_2"], config["bias_alignment"]
         po2, align = power["enabled"], bias["enabled"]
         stages = []

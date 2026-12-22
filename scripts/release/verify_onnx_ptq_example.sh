@@ -7,6 +7,8 @@ VERSION="$(tr -d '[:space:]' < "${ROOT}/VERSION")"
 source "$ROOT/scripts/lib/installed_bundle.sh"
 MODEL_PATH=""
 DATASET_DIR=""
+BASE_CONFIG=""
+NODE_OVERRIDE_CONFIG=""
 OUTPUT_ROOT="${RX_MET_ONNX_PTQ_VALIDATION_OUTPUT:-${ROOT}/.release/example-validation/v${VERSION}/onnx_ptq}"
 GPU_DEVICE="${RX_MET_VERIFY_GPU_DEVICE:-0}"
 TARGETS=()
@@ -17,13 +19,15 @@ die() { printf '[verify_onnx_ptq_example] ERROR: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<EOF
 用法:
-  ./scripts/release/verify_onnx_ptq_example.sh --model FILE --dataset-dir DIR [选项] [cu118|cu126|cu130 ...]
+  ./scripts/release/verify_onnx_ptq_example.sh --model FILE --dataset-dir DIR --base-config FILE [选项] [cu118|cu126|cu130 ...]
 
 必填参数:
   --model FILE           待量化的 ONNX 模型
   --dataset-dir DIR      含 *.npy 或 *.npz 的校准数据目录
+  --base-config FILE     宿主机上的基础量化配置
 
 可选参数:
+  --node-override-config FILE  宿主机上的节点例外，省略时只用基础配置
   --install-prefix DIR  应用安装根目录（默认 .release/installed）
   --output-dir DIR       输出根目录
                          默认: ${OUTPUT_ROOT}
@@ -53,6 +57,14 @@ while (($#)); do
             DATASET_DIR="$(require_value "$1" "${2:-}")"
             shift 2
             ;;
+        --base-config|--config-file)
+            BASE_CONFIG="$(require_value "$1" "${2:-}")"
+            shift 2
+            ;;
+        --node-override-config|--quant-config)
+            NODE_OVERRIDE_CONFIG="$(require_value "$1" "${2:-}")"
+            shift 2
+            ;;
         --install-prefix)
             INSTALL_PREFIX="$(require_value "$1" "${2:-}")"
             shift 2
@@ -79,6 +91,7 @@ done
 
 [[ -n "${MODEL_PATH}" ]] || die "必须传入 --model"
 [[ -n "${DATASET_DIR}" ]] || die "必须传入 --dataset-dir"
+rx_met_example_configs "$BASE_CONFIG" "$NODE_OVERRIDE_CONFIG"
 [[ -n "${GPU_DEVICE}" ]] || die "--gpu-device 不能为空"
 for command in docker python3 realpath stat tee; do
     command -v "${command}" >/dev/null 2>&1 || die "缺少命令: ${command}"
@@ -129,6 +142,7 @@ for target in "${TARGETS[@]}"; do
         --user "${user_id}:${group_id}" \
         --group-add "${model_group_id}" \
         --group-add "${dataset_group_id}" \
+        "${RX_MET_CONFIG_MOUNTS[@]}" \
         -e HOME=/tmp -e OMP_NUM_THREADS=8 -e MKL_NUM_THREADS=8 \
             -e PYTHONPATH=/opt/rx-met/python \
             -e PYTHONDONTWRITEBYTECODE=1 \
@@ -142,6 +156,7 @@ for target in "${TARGETS[@]}"; do
         python3 /opt/rx-met/examples/quick_start_onnx_ptq.py \
         --model "/model/${model_name}" --calib-dir /datasets/calib \
         --output-dir /output --device cuda \
+        "${RX_MET_CONFIG_ARGS[@]}" \
         2>&1 | tee "${target_output}/verify.log"
 done
 

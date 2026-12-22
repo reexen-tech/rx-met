@@ -35,7 +35,7 @@ import torch
 import torch.nn.functional as F
 from aimet_torch import model_preparer
 from aimet_torch.rx_quant import (
-    QuantizationSimModel, apply_node_override_config, compute_encodings, export_onnx_json,
+    QuantizationSimModel, compute_encodings, export_onnx_json,
 )
 from aimet_torch.utils_rx import freeze_quantizer_parameters, set_train_mode_freeze_bn
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
@@ -45,9 +45,9 @@ from my_project import build_model, make_loaders
 device = torch.device("cuda")  # CPU PTQ 改为 "cpu"
 fp_checkpoint = Path("/models/model_fp.pth")
 output_root = Path("output/my_model")
-config_dir = Path("/opt/rx-met/examples/config")
+config_dir = Path("config")  # 工作目录中已核对的配置
 base_config = config_dir / "base_config.json"
-node_override_config = config_dir / "node_override_config.json"
+node_override_config = config_dir / "node_override_config.json"  # 不需要例外时设为 None
 
 train_loader, calibration_loader, validation_loader = make_loaders()
 model = build_model().to(device).eval()
@@ -57,9 +57,7 @@ calibration_iter = iter(calibration_loader)
 dummy_input = next(calibration_iter)[0].to(device)
 ```
 
-路径和 `checkpoint["model"]` 应按项目实际格式调整。在源码仓库运行时，将 `config_dir`
-改为仓库内的 `examples/config`。应用目录只读；需要自定义配置时，先复制需要修改的 JSON 到
-工作目录，再改为使用副本路径。基础配置与可选覆盖配置的职责、默认值和匹配优先级见[配置参考](../reference/configuration.md)。
+请按项目实际路径和检查点格式调整 `checkpoint["model"]`。在工作目录的 `config/` 中准备 `base_config.json`（JSON1）。仅当个别节点需要不同的规则时，才提供 `node_override_config.json`（JSON2）。校准与恢复使用同一套配置。可从[随包模板](../reference/configuration.md#使用随包示例)开始修改，库不会自动读取这些文件。
 
 本模板用分类 Top-1 作为任务指标；其他任务替换此函数：
 
@@ -84,21 +82,20 @@ print("FP32:", evaluate(model))
 
 ## 2. 准备模型并创建 QuantSim
 
-先对浮点模型调用 `prepare_model()`，再创建 QuantSim。下面把创建模拟器和应用节点规则写进同一个函数，首次量化和恢复时都调用它。
+先对浮点模型调用 `prepare_model()`。创建 QuantSim 时一起传入必填的 JSON1 和可选的 JSON2，工具会先合并规则，再检查节点与 bias 对齐条件。首次量化和恢复都调用下面的 `create_sim()`。
 
-校准方法、百分位和量化规则来自同一份 JSON1。整数 QuantSim 默认启用已替换的 QuantGRU 和 QuantLSTM 的内部量化。只用基础配置时，可以省略 `apply_node_override_config()`，内部位宽沿用算子配置。
+显式选择随包 JSON1 时，示例使用 `min_max` 校准，开启 TE、关闭 VE。整数 QuantSim 默认启用已替换的原生循环层。若使用 JSON2，请将模板里的 KWS 节点名替换为模型准备后的实际模块名。
+
+默认还会对齐 bias。如果要关闭输入或权重量化，同时保留独立的整数 bias，请在创建模拟器前将 JSON1 中的 `defaults.bias_alignment.enabled` 设为 `false`。创建模拟器和应用节点规则时就会检查对齐条件。
 
 ```python
 def create_sim(prepared_model):
-    sim = QuantizationSimModel(
+    return QuantizationSimModel(
         prepared_model,
         dummy_input=dummy_input,
         base_config_file=base_config,
+        node_override_config_file=node_override_config,
     )
-    apply_node_override_config(
-        sim, node_override_config_file=node_override_config,
-    )
-    return sim
 
 prepared = model_preparer.prepare_model(model)
 sim = create_sim(prepared)
@@ -106,14 +103,7 @@ sim = create_sim(prepared)
 
 选择能覆盖实际前向路径的 `dummy_input`。如果模型含有依赖输入数据的 Python 分支或自定义模块，请核对导出图是否覆盖要部署的计算。不要跳过量化器来掩盖导出错误。
 
-调用 `apply_node_override_config()` 后，确认需要量化的输入都有对应的量化器。多输入算子尤其要检查第 2 路及后续输入。涉及 GELU、BatchNorm、FX 参数或多输入模型时，请先核对[图准备与导出约束](../reference/export.md#图准备与后处理)。
-
-若项目另外调整了输入量化器或原生算子的开关，把这些操作也放入 `create_sim()`，
-保证恢复时执行相同设置。
-
-按单个算子调整位宽时，先查询本次 `sim.model` 的完整模块名并确认输入关系，再修改
-项目 JSON 的 `layer_name_config`；名称查找、配置示例和生效校验见
-[节点覆盖配置](../reference/configuration.md#节点覆盖配置)。
+应用节点规则后，检查需要量化的输入是否都有对应的量化器，尤其是多输入算子的第二路及后续输入。恢复时也要重现所有自定义开关和输入量化策略，请将这些操作集中在 `create_sim()` 中。按节点调整位宽时，使用 `sim.model.named_modules()` 查到的完整模块名填写 JSON2 的 `layer_name_config`。详见[节点覆盖配置](../reference/configuration.md#节点覆盖配置)。
 
 ### 静态矩阵乘法
 
@@ -248,8 +238,7 @@ print("Restored:", evaluate(restored_sim.model))
 
 ## 8. 分阶段量化训练
 
-本节是独立的 CUDA QAT 示例。同一类型的算子一起启用时，每轮给 `base_config_file` 传一份 JSON1 即可，无需调用
-`apply_node_override_config()`。如果同一模型有多个 Conv，只想先开启其中一个，再用 JSON2 按节点名覆盖。
+本节是独立的 CUDA QAT 示例。每轮用 `base_config_file` 指定该轮的 JSON1。若只想先开启多个 Conv 中的一个，同时传入 `node_override_config_file`，按节点名指定例外。
 
 以 `Conv1d → QuantGRU → Add` 为例，三个模块分别命名为 `conv`、`rnn`、`add`。
 使用带 bias 的单向 GRU，直连端口采用相同的逐张量 INT8 格式。

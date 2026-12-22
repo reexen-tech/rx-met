@@ -84,7 +84,9 @@ from aimet_torch import rx_quant as rx
 torch.manual_seed(7)
 model = torch.nn.Sequential(torch.nn.Linear(4, 2)).eval()
 samples = [torch.randn(1, 4) for _ in range(8)]
-sim = rx.QuantizationSimModel(model, samples[0])
+sim = rx.QuantizationSimModel(
+    model, samples[0], base_config_file="/opt/rx-met/examples/config/base_config.json",
+)
 sim.model.eval()
 report = rx.compute_encodings(sim, samples)
 print(report["calibration"], report["stages"])
@@ -105,6 +107,8 @@ PY
 校准报告应显示 8 个批次。最后两行会打印 `demo.onnx` 和 `demo.json` 的实际路径。部署时，请把这次导出的两个文件一起交给编译器。要重载模型或继续训练，请看[权重与编码恢复](reference/export.md#权重和编码恢复)。
 
 ## 运行完整示例
+
+上面的 Python 示例只传入了 JSON1。下面的 KWS 和 ONNX 脚本都要求显式传入 `--base-config`。只有需要节点例外时才传 `--node-override-config`。见[如何选择配置文件](reference/configuration.md#使用随包示例)。
 
 如果已按发布包 README 在宿主机复制了示例，进入容器后直接切换到 `/workspace` 即可。否则请执行以下命令，把示例复制到可写目录。这里的路径与[示例说明](../examples/README.md)一致。
 

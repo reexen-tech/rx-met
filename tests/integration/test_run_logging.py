@@ -28,6 +28,8 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
         self.fixture = fixtures.OnnxFixture(self)
         self.addCleanup(runtime._finish_implicit)
         self.path = self.fixture.path
+        self.empty_base = self.path / "empty.json"
+        self.empty_base.write_text("{}")
 
     def torch_sim(self):
         torch.manual_seed(41)
@@ -97,8 +99,8 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
         x = torch.ones(1, 4)
         # Interleave two implicit sessions without wrapping them in execution().
         sims = {
-            tq: tq.QuantizationSimModel(nn.Sequential(nn.Linear(4, 2)).eval(), x),
-            oq: oq.QuantizationSimModel(fixtures.make_graph(), self.fixture.feed),
+            tq: tq.QuantizationSimModel(nn.Sequential(nn.Linear(4, 2)).eval(), x, base_config_file=self.empty_base),
+            oq: oq.QuantizationSimModel(fixtures.make_graph(), self.fixture.feed, base_config_file=self.empty_base),
         }
         for api, sim in sims.items():
             with self.subTest(api=api.__name__):
@@ -134,7 +136,7 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
         self.assertIsNone(_batch_size(torch.ones(4)))
         x = torch.ones(1, 4)
         with self.assertRaisesRegex(RuntimeError, "input failed"), runtime.execution(self.path / "failure") as run:
-            sim = tq.QuantizationSimModel(nn.Sequential(nn.Linear(4, 2)).eval(), x)
+            sim = tq.QuantizationSimModel(nn.Sequential(nn.Linear(4, 2)).eval(), x, base_config_file=self.empty_base)
 
             def samples():
                 yield x
@@ -159,7 +161,11 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
                 console = io.StringIO()
                 base = self.path / "base.json"
                 nodes = self.path / "nodes.json"
-                base.write_text(json.dumps({"op_type": {"Add": {"output_bitwidth": 10},
+                base.write_text(json.dumps({"defaults": {"calibration": {"method": "min_max"},
+                                                         "activations": {"input_bitwidth": 16}},
+                                            "op_group": {"TE": {"is_quantized": True},
+                                                         "VE": {"is_quantized": False}},
+                                            "op_type": {"Add": {"output_bitwidth": 10},
                                                         "Gemm": {"input_bitwidth": 8}}}))
                 nodes.write_text(json.dumps({"layer_name_config": {
                     "*": {"output_bitwidth": 8}, "absent": {"output_bitwidth": 16},
@@ -171,7 +177,13 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
                     api.apply_node_override_config(sim, nodes, verbose=False)
 
                     def samples():
-                        self.assertIn("配置检查", console.getvalue())
+                        output = console.getvalue()
+                        self.assertIn("配置检查", output)
+                        self.assertIn(f"JSON1: {base}", output)
+                        self.assertIn(f"JSON2: {nodes}", output)
+                        self.assertIn("激活输入 16 位 | 激活输出 8 位 | 权重 8 位", output)
+                        self.assertIn("TE 开启 | VE 关闭", output)
+                        self.assertIn("校准 min_max | Po2 关闭 | bias 对齐 关闭", output)
                         yield sample
 
                     api.compute_encodings(sim, samples(), enable_po2=False, align_bias_scale=False)
@@ -187,8 +199,48 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
                     self.assertIn(str(base) + ".op_type.Add", text)
                     self.assertIn(str(nodes) + ".layer_name_config.absent", text)
                     self.assertIn("missing*", text)
-                self.assertIn("配置检查", (run.root / "run.log").read_text())
+                log = (run.root / "run.log").read_text()
+                self.assertIn("配置检查", log)
+                self.assertEqual(log.count("整网策略 |"), 1)
+                self.assertIn(f"JSON2: {nodes}", log)
                 self.assertIn("config_check ", (run.root / "debug.log").read_text())
+
+    def test_constructor_snapshots_base_and_node_overrides(self):
+        from aimet_torch import rx_quant as tq
+        from aimet_onnx import rx_quant as oq
+
+        nodes = self.path / "nodes.json"
+        nodes.write_text(json.dumps({"layer_name_config": {"*": {"output_bitwidth": 16}}}))
+        for api in (tq, oq):
+            with self.subTest(api=api.__name__):
+                sample = torch.ones(1, 4) if api is tq else self.fixture.feed
+                model = nn.Sequential(nn.Linear(4, 2)).eval() if api is tq else fixtures.make_graph()
+                with runtime.execution(self.path / api.__name__) as run:
+                    sim = api.QuantizationSimModel(model, sample, base_config_file=self.fixture.config,
+                                                  node_override_config_file=nodes)
+                output = sim.model[0].output_quantizers[0] if api is tq else sim.qc_quantize_op_dict["y"]
+                self.assertEqual(output.bitwidth, 16)
+                self.assert_config_snapshots(run.root, {"quantsim": self.fixture.config, "config_file": nodes})
+
+    def test_calibration_summary_with_empty_base_and_no_node_overrides(self):
+        from aimet_torch import rx_quant as tq
+        from aimet_onnx import rx_quant as oq
+
+        for api in (tq, oq):
+            with self.subTest(api=api.__name__):
+                sample = torch.ones(1, 4) if api is tq else self.fixture.feed
+                model = nn.Sequential(nn.Linear(4, 2)).eval() if api is tq else fixtures.make_graph()
+                options = {"default_output_bw": 16} if api is tq else {"activation_type": "int16"}
+                console = io.StringIO()
+                with contextlib.redirect_stdout(console), runtime.execution(self.path / api.__name__):
+                    sim = api.QuantizationSimModel(model, sample, base_config_file=self.empty_base, **options)
+                    api.compute_encodings(sim, [sample])
+                output = console.getvalue()
+                self.assertIn(f"JSON1: {self.empty_base}", output)
+                self.assertIn("JSON2: 未使用", output)
+                self.assertIn("激活输入 16 位 | 激活输出 16 位 | 权重 8 位", output)
+                self.assertIn("TE 继承 | VE 继承", output)
+                self.assertIn("校准 percentile (99.99%) | Po2 开启 (cover_range) | bias 对齐 开启 (32 位)", output)
 
     def test_unknown_fields_and_operators_are_fatal_and_visible(self):
         from aimet_torch import rx_quant as tq
@@ -211,7 +263,7 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
                     with contextlib.redirect_stderr(errors), self.assertRaises(ValueError), \
                             runtime.execution(self.path / backend) as run:
                         if "layer_name_config" in config:
-                            sim = api.QuantizationSimModel(model, sample)
+                            sim = api.QuantizationSimModel(model, sample, base_config_file=self.empty_base)
                             api.apply_node_override_config(sim, path, verbose=False)
                         else:
                             api.QuantizationSimModel(model, sample, base_config_file=path)
@@ -225,11 +277,15 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
                     self.assertEqual(record["status"], "failed")
                     self.assertEqual(record["config_check"]["errors"], 1)
 
-    def test_quantsim_snapshots_path_and_rx_defaults_once(self):
+    def test_quantsim_snapshots_path_and_native_defaults_once(self):
         for backend in ('torch', 'onnx', 'onnx_ptq'):
             for label, kwargs in (('path', {'config_file': self.fixture.config}),
                                   ('omitted', {}), ('none', {'config_file': None})):
                 with self.subTest(backend=backend, mode=label):
+                    if backend == 'onnx_ptq' and label != 'path':
+                        with self.assertRaisesRegex(TypeError, 'base_config_file'):
+                            self.config_sim(backend, **kwargs)
+                        continue
                     with runtime.execution(self.path / f'{backend}-{label}') as run:
                         sim = self.config_sim(backend, **kwargs)
                     if backend == 'torch':
@@ -257,7 +313,7 @@ class RuntimeLoggingIntegrationTest(unittest.TestCase):
                     else:
                         self.assert_config_snapshots(run.root, {'quantsim': self.fixture.config})
 
-    def test_public_config_file_requires_a_path_or_none(self):
+    def test_public_config_file_rejects_invalid_paths_and_dicts(self):
         for backend in ('torch', 'onnx', 'onnx_ptq'):
             for config, error in (('default', FileNotFoundError), ('htp_v81', FileNotFoundError),
                                   ('', FileNotFoundError), (self.path / 'missing.json', FileNotFoundError),

@@ -79,8 +79,12 @@ docker run --rm -it --pull=never --shm-size=2g \
 使其在容器内的路径为 `/datasets/speech_commands_v0.02/`，然后在容器内执行：
 
 ```bash
-python3 /workspace/examples/quick_start_kws.py
+python3 /workspace/examples/quick_start_kws.py \
+  --base-config /workspace/examples/config/base_config.json \
+  --node-override-config /workspace/examples/config/node_override_config.json
 ```
+
+必须用 `--base-config` 指定基础规则。只用基础规则时，省略 `--node-override-config` 即可。
 
 该示例的主要产物保存在宿主机的以下目录。`run.json` 中的 `status` 为 `success` 表示示例运行成功。
 

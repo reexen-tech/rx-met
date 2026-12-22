@@ -172,32 +172,32 @@ KWS 在保存前调用 `sim.get_original_model(sim.model, qdq_weights=False)`，
 `speech_features`。它不依赖 QuantSim 的内部 Python 状态。使用 KWS 时由示例的
 `load_checkpoint()` 校验网络类型、前处理和兼容迁移，并严格加载权重。
 
-自有模型可以采用相同的分离方式。以下是接续量化流程的 API 片段，`build_model()`
-须创建保存时对应的模型，`sim_options` 须包含相同的 dummy input、配置和量化方案。
-`node_override_config` 使用保存侧的节点覆盖配置。保存侧省略 JSON2 时，省略对应的覆盖调用。
+自有模型可以采用相同的分离方式。以下片段假定已按原配置导出，`encodings_path` 指向该次编译器 JSON。`build_model()` 提供相同结构的浮点模型，`dummy_input` 与模型在同一设备上，`base_config` 和 `node_override_config` 是保存时使用的配置路径。未使用节点覆盖时将 `node_override_config` 设为 `None`。
 
 ```python
+from pathlib import Path
+
 import torch
-from aimet_torch import model_preparer
-from aimet_torch.v2 import quantsim
-from aimet_torch.utils_rx import apply_node_override_config
+from aimet_torch import model_preparer, rx_quant
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
 
-torch.save(
-    sim.get_original_model(sim.model, qdq_weights=False).state_dict(),
-    "output/master_weights.pth",
-)
+weights_path = Path(encodings_path).with_suffix(".weights.pth")
+master = sim.get_original_model(sim.model, qdq_weights=False)
+torch.save({"model": master.state_dict()}, weights_path)
 
+sim_options = dict(
+    dummy_input=dummy_input,
+    base_config_file=base_config,
+    node_override_config_file=node_override_config,
+)
 fresh_model = model_preparer.prepare_model(build_model().eval())
-template_sim = quantsim.QuantizationSimModel(fresh_model, **sim_options)
+template_sim = rx_quant.QuantizationSimModel(fresh_model, **sim_options)
 master_model = template_sim.get_original_model(template_sim.model, qdq_weights=False)
 del template_sim
-state = torch.load("output/master_weights.pth", map_location="cpu", weights_only=True)
-master_model.load_state_dict(state, strict=True)
-fresh_sim = quantsim.QuantizationSimModel(master_model, **sim_options)
-# 保存侧应用过 JSON2 时，重载前应用同一份配置。
-apply_node_override_config(fresh_sim.model, node_override_config_file=node_override_config)
-load_quantizer_encodings(
+state = torch.load(weights_path, map_location="cpu", weights_only=True)
+master_model.load_state_dict(state["model"], strict=True)
+fresh_sim = rx_quant.QuantizationSimModel(master_model, **sim_options)
+load_report = load_quantizer_encodings(
     fresh_sim.model,
     load_path=encodings_path,
     skip_if_not_found=False,
@@ -205,6 +205,8 @@ load_quantizer_encodings(
 )
 fresh_sim.model.eval()
 ```
+
+如果保存时显式指定了位宽、量化方案等，请将相同参数加入 `sim_options`。直接使用 `aimet_torch.v2.quantsim.QuantizationSimModel` 时，基础配置参数名为 `config_file`。
 
 模板 QuantSim 用于重建图结构，无需校准。它会对目标主模型执行与保存时相同的规范化。即使原模型的 MatMul 左侧是常量，重建后的权重键也能与检查点严格匹配。
 

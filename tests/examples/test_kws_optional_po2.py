@@ -17,6 +17,7 @@ from aimet_common import run_context as runtime
 from aimet_torch.native_recurrent import named_native_recurrent
 from aimet_torch.v2.nn import QuantizationMixin
 from examples import quick_start_kws as kws
+from tests.examples import BASE_CONFIG_FILE, NODE_OVERRIDE_CONFIG_FILE
 
 
 
@@ -54,7 +55,7 @@ class KwsOptionalPo2Test(unittest.TestCase):
                                        msg=lambda message: f'{name}: {message}')
         self.assertGreater(count, 0)
 
-    def check_workflow(self, *, ptq_only, skip_po2=True, align_bias=True):
+    def check_workflow(self, *, ptq_only, skip_po2=True, align_bias=True, overrides=None):
         if not ptq_only and self.device.type != 'cuda':
             self.skipTest('Floating-point training and QAT require the CUDA recurrent wheel')
         example = kws
@@ -118,7 +119,7 @@ class KwsOptionalPo2Test(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            config = json.loads(kws.BASE_CONFIG_FILE.read_text())
+            config = json.loads(BASE_CONFIG_FILE.read_text())
             config["defaults"]["power_of_2"]["enabled"] = not skip_po2
             config["defaults"]["bias_alignment"]["enabled"] = align_bias
             base = directory / "base.json"
@@ -137,17 +138,23 @@ class KwsOptionalPo2Test(unittest.TestCase):
                 with self.subTest(rnn_type=rnn_type), contextlib.redirect_stdout(io.StringIO()) as output, \
                      patch.object(example, 'build_dataloaders', return_value=loaders), \
                      patch.object(example, '_new_model', side_effect=new_model), \
+                     patch.object(example, 'QuantizationSimModel', wraps=example.QuantizationSimModel) as create_sim, \
                      patch.object(example, 'evaluate', side_effect=evaluate), \
                      patch.object(example, 'load_quantizer_encodings', side_effect=load), \
                      patch.object(example, 'export_onnx_json', side_effect=export):
                     arguments = ['--rnn_type', rnn_type, '--device', str(self.device),
                                  '--output-dir', str(directory / 'runs'), '--base-config', str(base)]
+                    if overrides is not None:
+                        arguments += ['--node-override-config', str(overrides)]
                     if ptq_only:
                         checkpoint = directory / f'{rnn_type}.pth'
                         example.save_checkpoint(new_model(rnn_type), checkpoint, rnn_type)
                         arguments += ['--ptq-only', '--fp-checkpoint', str(checkpoint),
                                       '--calib-dir', str(calib), '--validation-dir', str(validation)]
                     example.main(arguments)
+                    configs = [(call.kwargs['base_config_file'], call.kwargs['node_override_config_file'])
+                               for call in create_sim.call_args_list]
+                    self.assertEqual(configs, [(base, overrides), (base, overrides)])
                     root = directory / 'runs' / rnn_type
                     self.assertEqual(json.loads((root / 'run.json').read_text())['status'], 'success')
                     self.assertEqual('Power-of-2' in output.getvalue(), not skip_po2)
@@ -181,7 +188,8 @@ class KwsOptionalPo2Test(unittest.TestCase):
     def test_ptq_only_with_optional_po2_exports_and_restores(self):
         for align_bias in (False, True):
             with self.subTest(align_bias=align_bias):
-                self.check_workflow(ptq_only=True, skip_po2=False, align_bias=align_bias)
+                self.check_workflow(ptq_only=True, skip_po2=False, align_bias=align_bias,
+                                    overrides=NODE_OVERRIDE_CONFIG_FILE)
 
 
 if __name__ == '__main__':

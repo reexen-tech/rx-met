@@ -1,12 +1,22 @@
 # 整模型量化 Python API
 
-在已安装 rx-met 的环境里，选择与你的模型对应的示例，在可写目录中运行。PyTorch 和 ONNX 的调用顺序相同。先创建量化模拟器（QuantSim），再校准并导出。如果需要调整个别节点，请在校准前应用节点规则。下面两个示例都使用内置规则，无需准备 JSON 文件。
+**新建量化任务必须显式传入 `base_config_file`（JSON1）。** 有节点例外时，在同一次构造中传入 `node_override_config_file`（JSON2）。PyTorch 和 ONNX 都使用以下三步。
 
-[PyTorch 示例](#用-pytorch-完成一次量化) · [ONNX 示例](#用自己的-onnx-接入) · [创建](#创建-quantsim) · [覆盖](#按节点覆盖可选) · [校准](#校准并检查结果) · [导出](#导出)
+| 步骤 | 函数 | 返回值 |
+| --- | --- | --- |
+| 1. [加载配置并创建模拟器](#创建-quantsim) | `rx.QuantizationSimModel` | 量化模拟器 `sim` |
+| 2. [校准](#校准并检查结果) | `rx.compute_encodings` | 校准报告 `report` |
+| 3. [导出](#导出) | `rx.export_onnx_json` | 包含模型和编码路径的字典 `files` |
+
+运行以下任一示例前，请在工作目录准备 `base_config.json`。这份最小配置显式选择校准方法，其他字段沿用库的默认值。也可以传入自己的[基础配置](configuration.md#基础配置)。
+
+```json
+{"defaults": {"calibration": {"method": "min_max"}}}
+```
 
 ## 用 PyTorch 完成一次量化
 
-以下代码在 CPU 上创建一个线性层，用八批随机输入验证 API。接入自己的网络时，换成已加载浮点权重的模型和经过实际前处理的校准数据。
+在可写目录中运行。示例在 CPU 上用 8 批随机输入验证接口。接入自己的模型时，请加载浮点权重，用经过部署前处理的代表性样本校准。
 
 ```python
 import torch
@@ -15,7 +25,7 @@ from aimet_torch import rx_quant as rx
 torch.manual_seed(7)
 model = torch.nn.Sequential(torch.nn.Linear(4, 2)).eval()
 samples = [torch.randn(1, 4) for _ in range(8)]
-sim = rx.QuantizationSimModel(model, samples[0])
+sim = rx.QuantizationSimModel(model, samples[0], base_config_file="base_config.json")
 sim.model.eval()
 report = rx.compute_encodings(sim, samples)
 print(report["calibration"], report["stages"])
@@ -24,13 +34,11 @@ files = rx.export_onnx_json(sim, output_dir="output", filename_prefix="model")
 print(files["onnx"], files["encodings"])
 ```
 
-校准报告应显示 8 个批次。程序最后会打印本次导出的 `model.onnx` 和 `model.json` 的实际路径。
+`report["calibration"]["batches"]` 应为 8。最后一行打印 `model.onnx` 和 `model.json` 的路径。
 
 ## 用自己的 ONNX 接入
 
-下面的代码读取单输入静态模型 `model.onnx` 和预处理后的样本 `sample.npy`。样本数组的形状（含 batch 维）和数据类型必须与模型输入一致。
-
-多输入模型的每个输入名都要在 `feed` 中有对应的数组。用多批数据校准时，每批建一个输入字典，再把这些字典按顺序组成列表，替换下方的 `[feed]`。
+以下示例使用 CPU。请在工作目录中准备单输入静态模型 `model.onnx` 和预处理后的 `sample.npy`。样本形状（含 batch 维）和数据类型须与模型一致。
 
 ```python
 import numpy as np
@@ -38,77 +46,74 @@ import onnx
 from aimet_onnx import rx_quant as rx
 
 model = onnx.load("model.onnx")
-feed = {model.graph.input[0].name: np.load("sample.npy")}
-sim = rx.QuantizationSimModel(model, feed, providers=["CPUExecutionProvider"])
+weights = {tensor.name for tensor in model.graph.initializer}
+input_name, = [x.name for x in model.graph.input if x.name not in weights]
+feed = {input_name: np.load("sample.npy")}
+sim = rx.QuantizationSimModel(
+    model, feed, base_config_file="base_config.json", providers=["CPUExecutionProvider"],
+)
 report = rx.compute_encodings(sim, [feed])
 files = rx.export_onnx_json(sim, output_dir="output", filename_prefix="model")
 print(files["onnx"], files["encodings"])
 ```
 
-导出成功后，程序打印的两个路径分别指向部署图和编译器编码。如果 ONNX 使用外置权重，请一并保留图中引用的数据文件。
+多输入模型要把 `input_name, = ...` 和 `feed = ...` 换成包含**所有外部输入**的字典，例如 `feed = {"left": left_array, "right": right_array}`。多个批次就传入字典列表。
+
+含原生 GRU/LSTM 时，CPU provider 需要 CPU 版算子。使用 CUDA 版应用包时，改用 `providers=["CUDAExecutionProvider", "CPUExecutionProvider"]` 并确保 GPU 可用。CUDA 循环层不会自动退回 CPU。
 
 ## 两端的输入要求
 
-| 接口 | PyTorch | ONNX |
+| 项目 | PyTorch | ONNX |
 | --- | --- | --- |
-| 导入 | `from aimet_torch import rx_quant as rx` | `from aimet_onnx import rx_quant as rx` |
-| `model` | 评估模式的 `torch.nn.Module` | 已加载的静态 `onnx.ModelProto` |
-| `dummy_input` 和每批校准输入 | Tensor 或按位置传参的 Tensor 元组，不带标签 | `{输入名: NumPy 数组}`，包含全部模型输入 |
-| 评估对象 | `sim.model` | ONNX QuantSim 的 `sim.session` |
-| 导出前 | `sim.model.cpu().eval()` | 无需迁移模型 |
+| `model` | 评估模式的 `torch.nn.Module` | 静态 `onnx.ModelProto` |
+| `dummy_input` 和每批校准输入 | Tensor 或按位置传参的 Tensor 元组，不带标签 | 输入名到 NumPy 数组的字典 |
+| 评估对象 | `sim.model` | `sim.session` |
+| 导出前 | `sim.model.cpu().eval()` | 无需切换设备 |
 
 ## 创建 QuantSim
 
-```text
-PyTorch  rx.QuantizationSimModel(model, dummy_input, *, base_config_file=None, config_file=None, **kwargs)
-ONNX     rx.QuantizationSimModel(model, dummy_input, *, base_config_file=None, **kwargs)
-```
-
-下面以加载自定义基础配置为例。运行时，请将示例文件名换成实际路径。
-
 ```python
-sim = rx.QuantizationSimModel(model, dummy_input, base_config_file="base.json")
+sim = rx.QuantizationSimModel(
+    model, dummy_input,
+    base_config_file="base_config.json",
+    node_override_config_file="node_override_config.json",  # 没有例外时省略
+)
 ```
 
-函数返回对应框架的量化模拟器。`base_config_file` 指向基础配置文件（JSON1），相对路径从当前工作目录解析。省略该参数或传入 `None` 时使用内置规则。要使用[示例 JSON1](../../examples/config/base_config.json)，请显式传入它的路径。
+| 参数 | 要求 |
+| --- | --- |
+| `base_config_file` | **必填**。指向已有 JSON1 的字符串或 Path，省略或传 `None` 会报错。旧名 `config_file` 仅用于兼容，不能同时指定两个名称 |
+| `node_override_config_file` | 可选。传入 JSON2 路径或字典，省略或传 `None` 时不应用节点例外 |
 
-在 PyTorch 中，先准备好模型。需要量化循环层内部的计算时，创建模拟器前先[替换循环层](../guides/recurrent.md#使用与配置)。在 ONNX 中，可传入 `providers=["CPUExecutionProvider"]` 选择 CPU。
+相对路径从当前工作目录解析。两个前端都按合并后的规则校验端口和 bias，再创建对应的量化网格。创建 PyTorch 模拟器前，如需量化 GRU/LSTM 内部计算，先[替换循环层](../guides/recurrent.md#使用与配置)。
 
 ## 按节点覆盖（可选）
 
-`rx.apply_node_override_config(sim, node_override_config_file, verbose=True)` 在当前模拟器上应用节点规则，返回统计字典。
+已有模拟器、需要在校准前动态应用 JSON2 时，仍可调用 `rx.apply_node_override_config(sim, node_override_config_file, verbose=True)`。它直接更新原来的 `sim` 并返回统计字典。构造时已传入同一份 JSON2 就无需重复调用。
 
 ```python
-rx.apply_node_override_config(sim, node_override_config_file="nodes.json")
+stats = rx.apply_node_override_config(sim, node_override_config_file="nodes.json")
+print(stats)  # PyTorch 看 name_matched_count，ONNX 看 name_matched
 ```
 
-在校准前调用此函数。它直接更新传入的 `sim`，后续校准仍使用这个对象。只用基础规则时可以跳过这一步。[JSON 配置](configuration.md#查找配置键)列出了类型键、实例名和覆盖规则。
+分步调用要求基础配置本身能通过创建时的校验。如果节点规则会改变输入、权重或 bias 的启停条件，请优先在构造时传入。实际位宽见[节点配置和字段来源](configuration.md#在模型中核对)。
 
 ## 校准并检查结果
 
-`rx.compute_encodings(sim, calibration_data, *, on_stage_end=None, **options)` 返回本次校准的报告字典。
+`rx.compute_encodings(sim, calibration_data, *, on_stage_end=None, **options)` 只遍历一次 `calibration_data`。数据不能为空，所有批次合起来须覆盖全部已启用的量化点。
 
-```python
-report = rx.compute_encodings(sim, calibration_data)
-print(report["calibration"], report["effective_config"], report["stages"])
-```
-
-`calibration_data` 必须是非空的可迭代对象。函数只遍历一次，每批输入的格式应与 `dummy_input` 一致。请确保整套数据能覆盖所有已启用的量化点。
-
-ONNX 只有一批输入时，可以像上面的示例一样传入 `[feed]`，让函数每次迭代拿到一个完整的输入字典。PyTorch 模型有多个输入时，每批用一个元组按位置传参。
-
-校准完成后，函数按配置执行 Power-of-2 转换和 bias 对齐，并把结果保存在模拟器中。无需再手动转换。
-
-| 返回字典的键 | 含义 |
+| 报告字段 | 查看内容 |
 | --- | --- |
-| `calibration` | `batches` 和 `samples` 统计 |
-| `effective_config` | 实际生效的校准、Power-of-2 和 bias 策略 |
-| `stages` | 运行顺序、完成或跳过状态及原因 |
-| `po2`、`bias_align` | 转换报告，跳过时为 `None` |
+| `calibration` | 批次数 `batches` 和按首维估算的样本数 `samples`。无法推断时样本数为 `None` |
+| `effective_config` | 生效的校准、Power-of-2 和 bias 策略 |
+| `stages` | 执行顺序、状态和跳过原因 |
+| `po2`、`bias_align` | 转换及对齐结果，跳过时为 `None` |
 
-要比较各阶段的精度，传入 `on_stage_end=callback`。函数会在 `ptq` 阶段和已启用的 `po2` 阶段调用 `callback(stage, sim)`。在回调里用独立验证集评估模型，不要修改 `sim`。
+用 `enable_po2`、`po2_method`、`po2_tolerance` 控制 Power-of-2（Po2）转换，用 `align_bias_scale`、`bias_bitwidth` 控制 bias 对齐。两步都启用时，先转换，再按最终网格对齐。需要比较精度时，传入 `on_stage_end=callback`，在 `callback(stage, sim)` 中用独立验证集只读评估 `ptq` 和可选的 `po2` 阶段。
 
-`enable_po2`、`po2_method` 和 `po2_tolerance` 控制 Power-of-2 转换，`align_bias_scale` 和 `bias_bitwidth` 控制 bias 对齐。显式传入的值优先于配置文件。如果两项都启用，先执行转换，再对 bias 做最终对齐。
+**校准参数不能绕过创建时的配置检查。** 例如，关闭输入或权重量化、保留整数 bias 时，先在 JSON1 中设 `defaults.bias_alignment.enabled=false`。否则创建模拟器或应用 JSON2 就可能报错，等校准时再传 `align_bias_scale=False` 已经太晚。
+
+本轮校准开始后，如果校准、转换或评估回调中断，请排除错误并重新完整运行 `compute_encodings`。若数据来自一次性迭代器，请重新创建迭代器。校准未完成时不能直接导出。
 
 ## 导出
 
@@ -117,17 +122,12 @@ PyTorch  rx.export_onnx_json(sim, output_dir, filename_prefix, *, dummy_input_sh
 ONNX     rx.export_onnx_json(sim, output_dir, filename_prefix)
 ```
 
-```python
-files = rx.export_onnx_json(sim, output_dir="output", filename_prefix="model")
-print(files["onnx"], files["encodings"])
-```
+导出编译器制品时，普通激活须按张量量化。PyTorch 默认复用 `dummy_input` 的形状，包括批量大小。如果部署时用不同的静态形状，请显式指定 `dummy_input_shape`。
 
-PyTorch 和 ONNX 都返回字典。`onnx` 和 `encodings` 的值都是 `pathlib.Path`，分别指向部署模型和配套的编译器 JSON。默认运行目录带时间戳，后续步骤请直接使用返回的路径。如果模型引用了外置权重，交付时还要保留相应的数据文件。
+两端都返回字典。`files["onnx"]` 和 `files["encodings"]` 是 `pathlib.Path`，请按这两个路径取同次导出的模型和编译器 JSON。若模型引用外置权重，交付时保留相对路径和数据文件。ONNX 还返回 `coverage`、`onnx_shapes` 和 `quantization_rules`。
 
-PyTorch 还可指定 `dummy_input_shape` 和 `opset`（默认 18）。省略 `dummy_input_shape` 时，导出器复用创建模拟器时的样例输入。ONNX 的返回字典还包含 `coverage`、`onnx_shapes` 和 `quantization_rules`。
-
-同名函数的参数和返回值取决于导入路径。上面的 `rx_quant` 接口都返回字典。如果直接调用[底层导出接口](export.md#导出入口)，`aimet_torch.rx_export.export_onnx_json` 返回两个字符串组成的元组，`aimet_onnx.rx_ptq.export_onnx_json` 则需要额外传入原模型。
+注意同名[底层接口](export.md#导出入口)的差异。`aimet_torch.rx_export.export_onnx_json` 返回两个字符串组成的元组，`aimet_onnx.rx_ptq.export_onnx_json` 需要额外传入原模型。
 
 ## 延伸阅读
 
-模型包含循环层时，使用与设备匹配的应用包。要验证部署模型，请看 [ONNX 重载与验证](../guides/onnx.md#输出)。要继续训练，请看 [PyTorch 训练恢复](export.md#权重和编码恢复)。
+[ONNX 重载与验证](../guides/onnx.md#输出) · [PyTorch 训练恢复](export.md#权重和编码恢复)

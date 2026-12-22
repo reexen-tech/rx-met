@@ -101,8 +101,11 @@ else:
         calibration.mkdir()
         (calibration / "sample.npy").write_bytes(b"sample")
         output = self.root / "onnx output"
+        base = self.root / "base config.json"
+        base.write_text("{}")
         commands = self.verify(
             "--model", str(model), "--dataset-dir", str(calibration),
+            "--base-config", str(base),
             "--output-dir", str(output), "--gpu-device", "2", "cu126",
             script="verify_onnx_ptq_example.sh",
         )
@@ -111,11 +114,59 @@ else:
             "/opt/rx-met/examples/quick_start_onnx_ptq.py",
             "--model", "/model/sample model.onnx", "--calib-dir", "/datasets/calib",
             "--output-dir", "/output", "--device", "cuda",
+            "--base-config", "/config/base_config.json",
         ])
+        self.assertIn(str(base) + ":/config/base_config.json:ro", run)
+        self.assertFalse(any("node_override_config" in arg for arg in run))
         self.assertIn("--read-only", run)
         self.assertIn(str(calibration) + ":/datasets/calib:ro", run)
         self.assertIn(str(output / "cu126") + ":/output", run)
         self.assertEqual(run[run.index("--gpus") + 1], "device=2")
+
+    def test_kws_example_mounts_both_explicit_configs_read_only(self):
+        self.installed("cu126")
+        (self.root / "_background_noise_").mkdir()
+        base = self.root / "base config.json"
+        overrides = self.root / "node overrides.json"
+        base.write_text("{}")
+        overrides.write_text("{}")
+        commands = self.verify(
+            "--dataset-dir", str(self.root), "--output-dir", str(self.root / "kws output"),
+            "--base-config", str(base), "--node-override-config", str(overrides),
+            "--rnn-type", "lstm", "cu126", script="verify_kws_example.sh",
+        )
+        run, = [command for command in commands if command[0] == "run"]
+        self.assertIn(str(base) + ":/config/base_config.json:ro", run)
+        self.assertIn(str(overrides) + ":/config/node_override_config.json:ro", run)
+        self.assertEqual(run[run.index("python3") + 1:], [
+            "-", "lstm", "--base-config", "/config/base_config.json",
+            "--node-override-config", "/config/node_override_config.json",
+        ])
+
+    def test_examples_require_a_base_config_before_starting_docker(self):
+        for script, options in (("verify_kws_example.sh", []),
+                                ("verify_onnx_ptq_example.sh", ["--model", "model.onnx"])):
+            with self.subTest(script=script):
+                result = subprocess.run(
+                    [str(ROOT / "scripts/release" / script), "--dataset-dir", str(self.root), *options],
+                    env=self.env, text=True, capture_output=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--base-config", result.stderr)
+                self.assertFalse(self.log.exists())
+
+    def test_missing_override_file_is_not_silently_skipped(self):
+        base = self.root / "base.json"
+        base.write_text("{}")
+        result = subprocess.run(
+            [str(ROOT / "scripts/release/verify_kws_example.sh"), "--dataset-dir", str(self.root),
+             "--config-file", str(base), "--quant-config", str(self.root / "missing.json")],
+            env=self.env, text=True, capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--node-override-config", result.stderr)
+        self.assertIn("missing.json", result.stderr)
+        self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":

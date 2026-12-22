@@ -1,8 +1,10 @@
 """The ONNX example accepts explicit models and discovers successful KWS exports."""
 
-from pathlib import Path
+import contextlib
+import io
 import json
 import os
+from pathlib import Path
 import runpy
 import subprocess
 import sys
@@ -16,10 +18,27 @@ from onnx import helper
 
 from examples import quick_start_onnx_ptq as example
 from aimet_onnx.rx_ptq import pipeline
+from tests.examples import BASE_CONFIG_FILE
 from tests.support import onnx as fixtures
 
 
 class OnnxExampleCliTest(unittest.TestCase):
+    def test_base_config_is_required_even_with_node_overrides(self):
+        with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+            example.parse_args(["--node-override-config", "nodes.json"])
+        self.assertIn("--base-config", errors.getvalue())
+
+    def test_invalid_config_is_rejected_before_model_discovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            invalid = root / "bad.json"
+            invalid.write_text("[]")
+            for path, error in ((root / "missing.json", FileNotFoundError), (invalid, ValueError)):
+                for configs in (["--base-config", str(path)],
+                                ["--base-config", str(BASE_CONFIG_FILE), "--node-override-config", str(path)]):
+                    with self.subTest(configs=configs), self.assertRaisesRegex(error, path.name):
+                        example.main(["--output-dir", directory, *configs])
+
     def test_scaled_gemm_is_normalized_before_example_calibration(self):
         fixture = fixtures.OnnxFixture(self)
         model = fixtures.make_graph()
@@ -124,6 +143,7 @@ class OnnxExampleCliTest(unittest.TestCase):
                                RX_MET_ONNX_PTQ_OUTPUT_DIR="/removed/output", RX_MET_ONNX_PTQ_DEVICE="invalid")
             result = subprocess.run([
                 sys.executable, example.__file__, "--device", "cpu", "--model", str(root / "scalar.onnx"),
+                "--base-config", str(BASE_CONFIG_FILE),
                 "--calib-dir", str(calibration), "--output-dir", str(output), "--prefix", "scalar",
             ], capture_output=True, text=True, env=environment)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -139,6 +159,7 @@ class OnnxExampleCliTest(unittest.TestCase):
 
     def test_cpu_accepts_explicit_kws_model_and_feed_paths(self):
         args = example.parse_args([
+            "--base-config", "base.json",
             "--model", "/models/att_mh_rnn_kws_ptq.onnx", "--device", "cpu",
             "--calib-dir", "/shared/calib", "--validation-dir", "/shared/val",
             "--output-dir", "/output/cpu", "--prefix", "kws_ptq",
@@ -148,7 +169,8 @@ class OnnxExampleCliTest(unittest.TestCase):
         self.assertEqual(args.calib_dir, Path("/shared/calib"))
         self.assertEqual(args.device, "cpu")
         self.assertEqual(args.prefix, "kws_ptq")
-        self.assertEqual(args.node_overrides, example.NODE_OVERRIDE_CONFIG_FILE)
+        self.assertEqual(args.base_config, Path("base.json"))
+        self.assertIsNone(args.node_overrides)
         self.assertEqual(args.calib_limit, 2)
         self.assertEqual(args.validation_limit, 3)
 
@@ -173,7 +195,8 @@ class OnnxExampleCliTest(unittest.TestCase):
                     "outputs": {"exports/att_mh_rnn_kws_ptq.onnx": {}},
                 }))
                 with patch.object(Path, "cwd", return_value=root):
-                    args = example.parse_args([] if kind == "gru" else ["--rnn-type", kind])
+                    options = [] if kind == "gru" else ["--rnn-type", kind]
+                    args = example.parse_args(["--base-config", "base.json", *options])
                     model = example.resolve_model_path(args)
                 self.assertEqual(model, outputs / kind / "20261118_120002_000000/exports/att_mh_rnn_kws.onnx")
 
@@ -189,15 +212,16 @@ class OnnxExampleCliTest(unittest.TestCase):
                 if record is not None:
                     (run / "run.json").write_text(record)
             with patch.object(Path, "cwd", return_value=root):
+                args = example.parse_args(["--base-config", "base.json"])
                 with self.assertRaisesRegex(FileNotFoundError, "--model"):
-                    example.resolve_model_path(example.parse_args([]))
-                explicit = example.parse_args(["--model", "/models/custom.onnx"])
+                    example.resolve_model_path(args)
+                explicit = example.parse_args(["--base-config", "base.json", "--model", "/models/custom.onnx"])
                 self.assertEqual(example.resolve_model_path(explicit), Path("/models/custom.onnx"))
                 (output / "exports").mkdir()
                 expected = output / "exports/att_mh_rnn_kws.onnx"
                 expected.touch()
                 (output / "run.json").write_text(json.dumps({"status": "success"}))
-                self.assertEqual(example.resolve_model_path(example.parse_args([])), expected)
+                self.assertEqual(example.resolve_model_path(args), expected)
 
     def test_defaults_and_explicit_options_ignore_removed_environment(self):
         environment = {
@@ -209,13 +233,14 @@ class OnnxExampleCliTest(unittest.TestCase):
             root = Path(directory)
             with patch.object(Path, "cwd", return_value=root):
                 namespace = runpy.run_path(example.__file__, run_name="onnx_defaults_test")
-                args = namespace["parse_args"]([])
+                args = namespace["parse_args"](["--base-config", "base.json"])
                 self.assertIsNone(args.model)
                 self.assertEqual(args.rnn_type, "gru")
                 self.assertEqual(args.data_dir, Path("/datasets/speech_commands_v0.02"))
                 self.assertEqual(args.output_dir, root / "output/quick_start_onnx_ptq")
                 self.assertEqual(args.device, "cuda")
                 args = namespace["parse_args"]([
+                    "--base-config", "base.json",
                     "--model", "/models/custom.onnx",
                     "--data-dir", "/custom/data", "--output-dir", "/custom/output", "--device", "cpu",
                 ])

@@ -67,9 +67,8 @@ flowchart LR
     FP[浮点 PyTorch 模型] --> Prepare[prepare_model]
     Prepare --> Sim[QuantizationSimModel]
     Base[QuantSim 基础配置] --> Sim
-    Sim -->|可选| Mixed[节点级量化覆盖]
-    Mixed --> Calibrate[compute_encodings 校准]
-    Sim --> Calibrate
+    Mixed[节点级量化覆盖] -->|可选| Sim
+    Sim --> Calibrate[compute_encodings 校准]
     Calibrate -->|按需| Bias[INT32 bias 对齐]
     Bias --> PTQEval[PTQ 评估]
     Calibrate --> PTQEval
@@ -89,7 +88,7 @@ flowchart LR
 流程接口遵循以下约束：
 
 1. `prepare_model` 在 QuantSim 创建前完成模型图规范化。
-2. 基础配置在创建 QuantSim 时加载，需要节点覆盖时在校准前应用。
+2. 创建 QuantSim 时显式指定 JSON1，并按需传入 JSON2，合并后校验。已有模拟器仍可在校准前动态应用节点规则。
 3. `compute_encodings` 使用代表性数据收集激活范围，参数编码从模型权重和偏置计算。
 4. 目标后端需要累加器编码时，启用 bias 对齐。整网接口会自动完成对齐，无需再手动调用 `align_bias_scale()`。普通 Conv/Linear 的 bias 默认使用 INT32，scale 按 `Sb = Sx * Sw` 计算。
 5. Power-of-2 按目标后端要求选用。转换后按需重新对齐 bias，再评估。省略转换时沿用 affine PTQ 网格。
@@ -121,8 +120,7 @@ flowchart LR
     Data[NPY / NPZ 校准样本] --> Inputs
     Inputs --> Sim[创建 ONNX QuantSim]
     BaseConfig[QuantSim 基础配置] --> Sim
-    Sim -->|可选| MixedConfig[节点级量化覆盖]
-    MixedConfig --> Calibration[校准]
+    MixedConfig[节点级量化覆盖] -->|可选| Sim
     Sim --> Calibration
     Calibration -->|按需| Bias[INT32 bias 对齐]
     Bias --> PTQEval[PTQ 评估]
@@ -168,8 +166,7 @@ QuantGRU 的 CUDA `quant_storage_dtype` 选择独立的 FP32 或 INT32 载体计
 与载体选择分开。执行边界与替代旧共享前向方案的理由见
 [GRU 独立 carrier 决策](../adr/0007-gru-independent-carriers-and-activation.md)。
 
-`GRU_config` 和 `LSTM_config` 在 JSON1 中定义类型规则。`apply_node_override_config()` 按
-JSON2 的 `layer_name_config` 覆盖指定实例，并把合并后的配置交给对应算子。Python 接口调用原生扩展，扩展再
+`GRU_config` 和 `LSTM_config` 在 JSON1 中定义类型规则。构造器按 JSON2 的 `layer_name_config` 覆盖指定实例，并把合并后的配置交给对应算子。Python 接口调用原生扩展，扩展再
 调用 CPU/CUDA 实现。量化参数导出与整模型导出通过 `src/aimet_torch/rx_export`
 汇合。
 
@@ -193,12 +190,14 @@ JSON2 的 `layer_name_config` 覆盖指定实例，并把合并后的配置交�
 
 ## 8. 配置接口
 
+两个示例脚本都要求 `--base-config`，`--node-override-config` 可选。下表中的 JSON 是供用户选择的模板。新建 RX 量化任务必须显式传入 `base_config_file`。配置文件可以省略个别字段，具体初值由库提供。
+
 | 配置 | 配置文件 | 使用方式 |
 | --- | --- | --- |
 | Python 兼容范围与包依赖 | `pyproject.toml` | Python 构建模块 |
 | CPU/CUDA 变体与精确依赖 | `docker/variants.json` | 依赖工具和 Docker 构建模块 |
-| QuantSim 基础配置 | `examples/config/base_config.json` | PyTorch 与 ONNX QuantSim |
-| 节点例外 | `examples/config/node_override_config.json` | PyTorch 与 ONNX 按名称逐字段覆盖，整类原生配置见 JSON1 |
+| QuantSim 基础配置模板 | `examples/config/base_config.json` | PyTorch 与 ONNX QuantSim |
+| 节点例外模板 | `examples/config/node_override_config.json` | PyTorch 与 ONNX 按名称逐字段覆盖，整类原生配置见 JSON1 |
 
 `scripts/dependencies.py lock` 根据 `docker/variants.json` 生成
 `docker/docker-bake.hcl` 和 `docker/requirements/*.lock`。生成文件由一致性测试校验。

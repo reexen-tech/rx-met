@@ -2,7 +2,7 @@
 
 PyTorch 和 ONNX 使用同一套量化规则。要设置全网默认值或修改一类算子，请写入**基础配置（JSON1）**。如果只有个别节点需要例外，再用**节点配置（JSON2）**覆盖相应字段。
 
-调用 Python API 时，两份文件都可以省略。省略 JSON1 时，库会使用内置规则。
+新建 RX 整模型量化任务必须显式指定 JSON1，JSON2 可选。
 
 | 要解决的问题 | 直接跳到 |
 | --- | --- |
@@ -59,9 +59,10 @@ for override in (False, True):
     torch.manual_seed(7)
     model = torch.nn.Sequential(torch.nn.Linear(4, 2)).eval()
     samples = [torch.randn(1, 4) for _ in range(8)]
-    sim = rx.QuantizationSimModel(model, samples[0], base_config_file="base.json")
-    if override:
-        rx.apply_node_override_config(sim, node_override_config_file="nodes.json")
+    sim = rx.QuantizationSimModel(
+        model, samples[0], base_config_file="base.json",
+        node_override_config_file="nodes.json" if override else None,
+    )
     sim.model.eval()
     rx.compute_encodings(sim, samples)
     sim.model.cpu().eval()
@@ -83,11 +84,25 @@ PY
 
 ## 使用随包示例
 
-KWS 和 ONNX 示例默认同时加载 [base_config.json](../../examples/config/base_config.json) 和 [node_override_config.json](../../examples/config/node_override_config.json)。其中的基础配置启用 TE、关闭 VE，并选择 `min_max` 校准。这些设置会覆盖库的初值。要修改配置，请先把文件复制到可写目录。
+运行 KWS 或 ONNX 示例脚本时，**必须用 `--base-config` 指定 JSON1**。两个脚本都不会自动读取随包文件。要试用模板，可以直接指定 [基础配置](../../examples/config/base_config.json) 的路径。要修改模板，先在可写目录复制一份。
 
-在原命令后加上 `--base-config base.json --node-override-config nodes.json`，把两个文件名换成副本的实际路径。如果只需要基础规则，可以把节点文件的内容改成 `{"layer_name_config": {}}`。
+```bash
+cp /opt/rx-met/examples/config/base_config.json .
+```
 
-上例中的 `0` 是示例线性层的名字。换用其他模型时，请按[实际名称](#在模型中核对)填写。例如，随包的 KWS 配置用 `grus.0` 调整 GRU 的输出，用 `lstms.0` 调整 LSTM 的 `cell_state`。
+| 需求 | 在示例命令后追加 |
+| --- | --- |
+| 只用基础配置 | `--base-config base_config.json` |
+| 覆盖个别节点 | `--base-config base_config.json --node-override-config nodes.json` |
+
+第二种情况需要准备 `nodes.json`，可参考[节点例外模板](../../examples/config/node_override_config.json)。请把 KWS 节点名改成你模型中的实际名称。省略 `--node-override-config` 时，不读取 JSON2，也不需要空文件。
+
+**模板里的设置和库默认值**
+
+- 示例模板明确选择 `min_max`，开启 TE、关闭 VE，并把 Sigmoid 输出格式设为无符号。只有选择这份模板才应用其中的规则。
+- 未在 JSON1 指定的字段沿用默认值，例如省略校准方法时使用 `percentile`。要明确使用全部内置初值，可以将 `{}` 保存为 JSON1 文件并传入路径。库不会自动读取模板。
+
+校准前先看终端的配置摘要。确认 JSON1 路径正确，JSON2 显示预期路径或“未使用”。摘要中的输入、输出和权重位宽是**全局默认值**。[逐算子报告](#在模型中核对)会列出类型规则与节点例外覆盖后的结果。
 
 ## 覆盖顺序
 
@@ -96,7 +111,7 @@ KWS 和 ONNX 示例默认同时加载 [base_config.json](../../examples/config/b
 | JSON1 | `defaults.activations` 设置激活，`defaults.params` 按角色设置参数，`op_group` 控制普通算子分组，`op_type` 覆盖指定类型。原生 GRU、LSTM 的类型规则写在顶层。 [base_config.json](../../examples/config/base_config.json) |
 | JSON2 | `layer_name_config` 按完整名称设置单个节点，或用通配规则设置一组节点。 [node_override_config.json](../../examples/config/node_override_config.json) |
 
-PyTorch 和 ONNX 分别从 `aimet_torch.rx_quant` 和 `aimet_onnx.rx_quant` 导入同名接口。调用 `QuantizationSimModel(model, dummy_input, base_config_file=...)` 时加载 JSON1，省略路径或传入 `None` 则使用 RX 内置规则。需要节点例外时，在校准前调用 `apply_node_override_config(sim, node_override_config_file=...)`。相对路径均从当前工作目录解析。
+两端都在 `QuantizationSimModel` 构造器中用 `base_config_file` 加载 JSON1，并用可选的 `node_override_config_file` 指定 JSON2。已有模拟器仍可在校准前调用 `apply_node_override_config`。相对路径从当前工作目录解析。
 
 普通算子的配置逐字段生效。优先级从低到高依次为前端初值、JSON1 的 `defaults`、`op_group`、`op_type`，最后是 JSON2 中匹配的节点规则。参数只继承同一角色的设置。
 
@@ -104,7 +119,7 @@ PyTorch 和 ONNX 分别从 `aimet_torch.rx_quant` 和 `aimet_onnx.rx_quant` 导�
 
 省略可继承的字段与将它设为 `null` 效果相同。省略整个量化点或配置块时，其中可继承的字段也沿用上一级的值。显式填写的 `false` 和 `0` 仍然生效。
 
-直接使用内置规则时，PyTorch 可用 `default_output_bw=16` 和 `default_param_bw=8` 设置 A16W8 初值，ONNX 对应 `activation_type="int16"` 和 `param_type="int8"`。
+JSON1 未指定相关位宽时，PyTorch 可用 `default_output_bw=16` 和 `default_param_bw=8` 设置 A16W8 初值，ONNX 对应 `activation_type="int16"` 和 `param_type="int8"`。
 
 JSON1 和 JSON2 都允许在文件顶层或具体规则中添加说明。`description` 描述用途，`common` 或 `comment` 补充说明，`examples` 存放示例。解析器会跳过这些字段。
 
@@ -1290,7 +1305,7 @@ QuantSim 先查主注册表，找不到时再查旧版伪量化包装的注册�
 
 | 旧写法 | 当前写法 |
 | --- | --- |
-| `config_file="default"` 或 `htp_v*` 等预设别名 | 使用文件路径。采用 RX 内置默认值时，省略该参数或传入 `None`。 |
+| `config_file="default"` 或 `htp_v*` 等预设别名 | 使用文件路径。若想沿用内置初值，请将 `{}` 保存为 JSON1，显式指定 `base_config_file`。 |
 | JSON1 `defaults.ops`、激活的 `is_symmetric` | 激活默认值移入 `defaults.activations`，共同对称开关拆成 `input_symmetric` 和 `output_symmetric`。 |
 | JSON1 顶层 `params`、旧 `defaults.params` 的公共属性 | 将实际生效的属性分别移入 `defaults.params.<角色>`。默认或类型层的 `per_channel_quantization` 也移到各参数角色下。 |
 | JSON1 `defaults.unsigned_symmetric` | 旧值为 `true` 时，对受影响的端口和角色设置 `input_signed`、`output_signed` 或参数的 `signed` 为 `false`。对称性使用对应的对称字段单独设置。 |

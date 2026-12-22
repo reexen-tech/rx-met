@@ -2,19 +2,20 @@
 
 将 PTQ 接入自己的项目时，可参照下方示例从 aimet_onnx.rx_quant 导入各阶段接口。
 用模型自己的前处理准备校准样本。每份 feed 是按 ONNX 输入名组织的 NumPy 数组字典，
-包含一次前向所需的全部输入。用首份 feed 创建 QuantSim，按需应用节点级量化覆盖，再将
+包含一次前向所需的全部输入。用首份 feed、基础配置和可选节点覆盖创建 QuantSim，再将
 校准 feeds 交给 compute_encodings。JSON1 控制整模型校准后的 Po2 转换和普通层 bias 对齐。
 export_onnx_json 导出产物，load_onnx_ptq_artifacts 加载后可继续推理和评估任务精度。
 已有 ONNX 和校准目录的项目也可直接调用 aimet_onnx.rx_ptq.run_onnx_ptq。
 
 在 KWS 示例的工作目录中自动读取最近一次成功的 GRU ONNX 导出：
 
-    python3 examples/quick_start_onnx_ptq.py
+    python3 examples/quick_start_onnx_ptq.py --base-config examples/config/base_config.json
 
 对指定模型和预处理样本执行量化：
 
-    python3 examples/quick_start_onnx_ptq.py --model /models/model.onnx --calib-dir /data/calib
+    python3 examples/quick_start_onnx_ptq.py --base-config /models/base.json --model /models/model.onnx --calib-dir /data/calib
 
+--base-config 必填。仅在指定 --node-override-config 时加载节点覆盖。
 --model 指定实际模型，--rnn-type lstm 可自动选择 LSTM 导出。
 省略 --calib-dir 时，从 /datasets/speech_commands_v0.02
 计算校准和验证用的 MFCC，适用于 input: float32 [1,49,20] 的语音模型。
@@ -34,8 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
-_HERE = Path(__file__).resolve().parent
-_ROOT = _HERE.parent
+_ROOT = Path(__file__).resolve().parents[1]
 _SRC = _ROOT / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
@@ -53,14 +53,12 @@ from aimet_onnx.rx_ptq import (
     write_onnx_ptq_metadata,
 )
 from aimet_common.run_context import execution
+from aimet_common.rx_config import read_document
 
 
 # ============================================================================
 # 全局配置（命令行参数也可以覆盖模型、样本与设备）
 # ============================================================================
-# 基础量化规则和节点覆盖配置。
-BASE_CONFIG_FILE = _HERE / "config" / "base_config.json"
-NODE_OVERRIDE_CONFIG_FILE = _HERE / "config" / "node_override_config.json"
 OUTPUT_DIR = Path.cwd() / "output" / "quick_start_onnx_ptq"
 DEVICE = "cuda"
 CALIB_LIMIT = None
@@ -134,10 +132,10 @@ def parse_args(argv=None):
     parser.add_argument("--device", choices=("cpu", "cuda"), default=DEVICE)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     parser.add_argument("--prefix", help="导出文件名前缀")
-    parser.add_argument("--base-config", "--config-file", type=Path,
-                        default=BASE_CONFIG_FILE, help="基础配置 JSON1")
+    parser.add_argument("--base-config", "--config-file", type=Path, required=True,
+                        help="基础量化配置 JSON1（必填）")
     parser.add_argument("--node-override-config", "--quant-config", dest="node_overrides", type=Path,
-                        default=NODE_OVERRIDE_CONFIG_FILE, help="节点级量化覆盖 JSON2，默认使用随附示例")
+                        help="节点级量化覆盖 JSON2（可选，省略时只使用 JSON1）")
     parser.add_argument("--calib-limit", type=int, default=CALIB_LIMIT)
     parser.add_argument("--validation-limit", type=int)
     args = parser.parse_args(argv)
@@ -244,9 +242,10 @@ def main(argv=None) -> None:
 
 def _run_onnx_ptq(run, args) -> None:
     """依次完成浮点对照、PTQ、Po2、模型导出和重载评估。"""
-    # 只使用 JSON1 时，可随节点覆盖步骤一起省略此检查。
-    if not args.node_overrides.is_file():
-        raise FileNotFoundError(f"节点覆盖配置不存在: {args.node_overrides}")
+    # 提取 MFCC 前检查文件，算子和节点规则由 QuantSim 结合模型图校验。
+    read_document(args.base_config, "--base-config (JSON1)")
+    if args.node_overrides is not None:
+        read_document(args.node_overrides, "--node-override-config (JSON2)")
     model_path = resolve_model_path(args)
     calib_dir = args.calib_dir
     prefix = args.prefix or f"{model_path.stem}_ptq"
@@ -258,8 +257,6 @@ def _run_onnx_ptq(run, args) -> None:
     print(f"providers:  {providers}")
 
     with run.step("prepare_data", "加载 ONNX 模型和样本"):
-        if not args.base_config.is_file():
-            raise FileNotFoundError(f"基础配置不存在: {args.base_config}")
         if calib_dir is None:
             run.note_inputs(dataset=args.data_dir)
             calib_dir, _ = prepare_kws_inputs(
@@ -288,7 +285,7 @@ def _run_onnx_ptq(run, args) -> None:
         )
         print_accuracy_report("FP32 验证", fp32_evaluation)
 
-    # 合并 JSON1 和 JSON2 后，统一检查各节点的 bias 对齐条件。
+    # 结合 JSON1 和可选的 JSON2，统一检查各节点的 bias 对齐条件。
     sim = QuantizationSimModel(
         original_model, feeds[0], base_config_file=args.base_config,
         node_override_config_file=args.node_overrides,

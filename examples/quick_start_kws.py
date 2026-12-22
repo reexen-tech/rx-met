@@ -1,8 +1,8 @@
 """
 PyTorch 量化脚本参考实现：用 RX-MET 量化 kws_streaming 的 att_mh_rnn 关键词分类器。
 
-编写自己的脚本时，先读 _run_kws()。它从浮点训练开始，创建 QuantizationSimModel，
-按需应用节点级量化覆盖，再在 compute_encodings() 中校准所有启用的量化器。
+编写自己的脚本时，先读 _run_kws()。浮点训练结束后，_create_kws_sim() 用基础配置和可选的
+节点覆盖创建 QuantizationSimModel，再由 compute_encodings() 校准所有启用的量化器。
 示例演示累加器 bias 对齐、Power-of-2 转换和 QAT 微调，保存主权重、导出
 ONNX 和配套编码 JSON，并重建 QuantSim 加载权重和编码、评估任务精度。已有浮点检查点、
 只做 PTQ 时，读 _run_kws_ptq()。源码仓库中的 docs/guides/pytorch.md 提供自有模型的接入模板。
@@ -27,10 +27,10 @@ v0.02 使用 12 类（10 个关键词、_silence_、_unknown_），按文件名 
 对应 /datasets/speech_commands_v0.02/。在 RX-MET CUDA 容器的工作目录运行：
 
     cd /workspace
-    python3 examples/quick_start_kws.py --rnn-type gru --data-dir /datasets/speech_commands_v0.02
+    python3 examples/quick_start_kws.py --base-config examples/config/base_config.json --rnn-type gru
 
-将 --rnn-type 改为 lstm 即可运行 LSTM 示例。两种模式从 examples/config/base_config.json
-读取 GRU_config / LSTM_config。有节点例外时，可传入 node_override_config.json。
+将 --rnn-type 改为 lstm 即可运行 LSTM 示例。两种模式都需要用 --base-config 指定基础配置，
+仅在指定 --node-override-config 时加载节点覆盖。
 默认浮点训练与 QAT 各 1 epoch。输出写入当前目录下的
 output/quick_start_kws/gru/ 或 lstm/。运行条件与产物说明见 examples/README.md。
 """
@@ -50,8 +50,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-_HERE = Path(__file__).resolve().parent
-_ROOT = _HERE.parent
+_ROOT = Path(__file__).resolve().parents[1]
 _SRC = _ROOT / "src"
 for path in (_ROOT, _SRC):
     if str(path) not in sys.path:
@@ -61,13 +60,13 @@ from itertools import islice
 
 from aimet_torch.rx_quant import (
     QuantizationSimModel,
-    apply_node_override_config,
     compute_encodings,
     export_onnx_json,
 )
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
 from aimet_torch.utils_rx import freeze_quantizer_parameters, set_train_mode_freeze_bn
 from aimet_common.run_context import execution
+from aimet_common.rx_config import read_document
 from examples.common.kws_data import (
     FEATURE_SHAPE,
     LABELS,
@@ -113,8 +112,6 @@ QAT_LR = 1e-4
 
 MAX_CALIB_BATCHES = 100
 
-BASE_CONFIG_FILE = _HERE / "config" / "base_config.json"
-NODE_OVERRIDE_CONFIG_FILE = _HERE / "config" / "node_override_config.json"
 OUTPUT_DIR = Path.cwd() / "output" / "quick_start_kws"
 
 
@@ -309,11 +306,10 @@ def parse_args(argv=None):
                         help="Speech Commands v0.02 目录（默认 /datasets/speech_commands_v0.02）")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR,
                         help="输出根目录；默认当前目录下的 output/quick_start_kws，自动追加 gru/ 或 lstm/")
-    parser.add_argument("--base-config", "--config-file", type=Path, default=BASE_CONFIG_FILE,
-                        help="全模型通用规则 JSON1")
-    parser.add_argument("--node-override-config", "--quant-config", dest="node_overrides",
-                        type=Path, default=NODE_OVERRIDE_CONFIG_FILE,
-                        help="节点级量化覆盖 JSON2，默认使用随附示例")
+    parser.add_argument("--base-config", "--config-file", type=Path, required=True,
+                        help="基础量化配置 JSON1（必填）")
+    parser.add_argument("--node-override-config", "--quant-config", dest="node_overrides", type=Path,
+                        help="节点级量化覆盖 JSON2（可选，省略时只使用 JSON1）")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--ptq-only", action="store_true",
                         help="加载浮点检查点，执行校准、可选 Po2、导出和恢复；不训练")
@@ -371,6 +367,16 @@ def prepare_ptq_feeds(data_dir: Path, output_dir: Path, samples_per_class: int):
     return output_dir / "calib", output_dir / "val"
 
 
+def _create_kws_sim(model, dummy_input, args):
+    """校准和重载时使用相同的量化配置，最后绑定 KWS 注意力分支的共享网格。"""
+    sim = QuantizationSimModel(
+        model, dummy_input, base_config_file=args.base_config,
+        node_override_config_file=args.node_overrides,
+    )
+    configure_attention_quantizers(sim.model)
+    return sim
+
+
 def _run_kws_ptq(args, run):
     """以浮点检查点为起点执行 PTQ、Po2、导出和重载评估。"""
     from aimet_common.evaluation import classification_accuracy
@@ -412,12 +418,7 @@ def _run_kws_ptq(args, run):
     # 将函数式算子展开为可设置量化器的模块，使用真实 MFCC 形状构建 QuantSim。
     prepared = prepare_model(model.cpu()).to(DEVICE).eval()
     dummy = torch.from_numpy(feeds[0]["input"]).to(DEVICE)
-    sim_options = dict(dummy_input=dummy, base_config_file=args.base_config)
-    sim = QuantizationSimModel(prepared, **sim_options)
-    # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时，省略此步骤和重载处的对应调用。
-    apply_node_override_config(sim, node_override_config_file=args.node_overrides, verbose=False)
-    # KWS 注意力分支需要共享网格，覆盖节点后再绑定。
-    configure_attention_quantizers(sim.model)
+    sim = _create_kws_sim(prepared, dummy, args)
     sim.model.eval()
 
     # 可选回调只读评估各阶段。只需要最终网格时省略 on_stage_end。
@@ -440,10 +441,7 @@ def _run_kws_ptq(args, run):
     # 复用模型准备和量化配置，使恢复端按相同的模块名建立量化点。
     fresh = prepare_model(_new_model(args.rnn_type).eval())
     load_checkpoint(fresh, checkpoint, args.rnn_type, DEVICE, speech_features=frontend)
-    restored = QuantizationSimModel(fresh, **sim_options)
-    # 保存侧应用过节点级覆盖时，重载前应用相同的 JSON2。
-    apply_node_override_config(restored, node_override_config_file=args.node_overrides, verbose=False)
-    configure_attention_quantizers(restored.model)
+    restored = _create_kws_sim(fresh, dummy, args)
     # 加载所有对应的编码并锁定，直接评估导出时确定的量化网格。
     load_quantizer_encodings(restored.model, load_path=str(enc_path), skip_if_not_found=False,
                              allow_overwrite=False, verbose=False)
@@ -487,12 +485,13 @@ def main(argv=None):
 def _run_kws(args, run):
     """按运行模式选择 PTQ-only 流程或含浮点训练和 QAT 的完整流程。"""
     global DEVICE
+    # 训练前检查配置文件和 JSON 语法，具体量化规则由 QuantSim 结合模型校验。
+    read_document(args.base_config, "--base-config (JSON1)")
+    if args.node_overrides is not None:
+        read_document(args.node_overrides, "--node-override-config (JSON2)")
     DEVICE = torch.device(args.device)
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("此示例需要 CUDA GPU，请在 rx-met GPU 镜像中使用 --gpus 启动容器")
-    # 只使用 JSON1 时，可随节点覆盖步骤一起省略此检查。
-    if not args.node_overrides.is_file():
-        raise FileNotFoundError(f"节点覆盖配置不存在: {args.node_overrides}")
     if args.ptq_only:
         return _run_kws_ptq(args, run)
     output_dir = run.exports
@@ -531,12 +530,7 @@ def _run_kws(args, run):
     dummy_input = sample_input.to(DEVICE)
 
     # dummy_input 提供样例输入，JSON1 决定基础量化点和精度。
-    sim = QuantizationSimModel(prepared_model, dummy_input, base_config_file=args.base_config)
-
-    # 个别节点需要不同位宽或量化开关时应用 JSON2。只用 JSON1 时，省略此步骤和重载处的对应调用。
-    apply_node_override_config(sim, node_override_config_file=args.node_overrides, verbose=False)
-    # KWS 特有步骤。让注意力分支使用同一量化网格。
-    configure_attention_quantizers(sim.model)
+    sim = _create_kws_sim(prepared_model, dummy_input, args)
 
     # 可选评估使用独立验证集，校准数据只遍历一次。
     accuracy = {}
@@ -574,9 +568,7 @@ def _run_kws(args, run):
     fresh_model = _new_model(args.rnn_type).eval()
     fresh_prepared = prepare_model(fresh_model)
     load_checkpoint(fresh_prepared, qat_state_pth, args.rnn_type, DEVICE, speech_features=frontend)
-    fresh_sim = QuantizationSimModel(fresh_prepared, dummy_input, base_config_file=args.base_config)
-    apply_node_override_config(fresh_sim, node_override_config_file=args.node_overrides, verbose=False)
-    configure_attention_quantizers(fresh_sim.model)
+    fresh_sim = _create_kws_sim(fresh_prepared, dummy_input, args)
     load_quantizer_encodings(
         fresh_sim.model, load_path=str(artifacts["encodings"]),
         skip_if_not_found=False, allow_overwrite=False, verbose=False,

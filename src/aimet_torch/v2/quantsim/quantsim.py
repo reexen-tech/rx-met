@@ -249,6 +249,7 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
             unless otherwise specified in the config file. (Default: 8)
         in_place (bool, optional): If True, then the given model is modified in-place into a quantized model. (Default: `False`)
         config_file (str or Path, optional): Path to the JSON1 rules file. `None` uses the RX defaults.
+        node_override_config_file (str, Path or dict, optional): JSON2 rules merged before validation.
         default_data_type (QuantizationDataType, optional): Default data type to use for quantizing all
             inputs, outputs and parameters unless otherwise specified in the config file.
             Possible options are QuantizationDataType.int and QuantizationDataType.float.
@@ -270,6 +271,7 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
         config_file: Optional[Union[str, os.PathLike[str]]] = None,
         default_data_type: QuantizationDataType = QuantizationDataType.int,
         *,
+        node_override_config_file=None,
         _rx_whole_model=False,
         percentile_value=None,
     ):
@@ -277,7 +279,7 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
 
         from aimet_torch.rx_rules import _onnx_type
 
-        rx_rules = QuantizationRules(resolve_json1_path(config_file),
+        rx_rules = QuantizationRules(resolve_json1_path(config_file), node_override_config_file,
                                      operator_types=(_onnx_type(m) for m in model.modules()))
         if _rx_whole_model:
             self._rx_calibration = dict(quant_scheme=quant_scheme, percentile_value=percentile_value)
@@ -475,9 +477,11 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
                 default_data_type=default_data_type,
             )
 
+        from aimet_common.run_context import get_run
+        if node_override_config_file is not None:
+            get_run(self).snapshot_config(node_override_config_file, "config_file")
         if static_matmul_rewrites:
             # 将角色和形状映射写入同次 SDK 运行记录，用户无需从新图猜测原端口含义。
-            from aimet_common.run_context import get_run
             get_run(self).snapshot_config(
                 {'version': 1, 'operators': static_matmul_rewrites}, 'static_matmul')
 

@@ -4,6 +4,15 @@
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，正式版本遵循
 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Changed
+
+- 新建整模型量化任务时，PyTorch 和 ONNX 的 `rx_quant.QuantizationSimModel` 以及 ONNX 的 `create_onnx_ptq_sim`、`run_onnx_ptq` 都要求显式指定 `base_config_file`。可同时传入 `node_override_config_file`，工具合并后再校验。原分步覆盖接口继续可用。
+- 迁移旧调用时，请传入已有 JSON1 文件的路径。若要沿用原内置初值，可显式传入内容为 `{}` 的 JSON 文件。已有制品的重载仍可使用内嵌规则。
+- KWS 和 ONNX PTQ 示例及其发布验证脚本现在要求用 `--base-config` 指定基础配置。沿用随包配置时，传入 `--base-config examples/config/base_config.json`。如需继续使用示例的节点例外，还要加上 `--node-override-config examples/config/node_override_config.json`。省略该选项时只应用基础规则。
+- 整网校准前，终端和 `run.log` 会显示配置来源、默认位宽、TE/VE 分组开关，以及本次采用的校准、Po2 和 bias 对齐策略。
+
 ## [1.2.1] - 2026-12-21
 
 ### Added
@@ -135,7 +144,7 @@
 - **自动运行记录**：自动写入 `run.log` 和 `run.json`，记录详细日志、运行状态、版本、配置快照和产物 SHA-256，无需用户初始化 logger。`verbose` 只控制终端详细程度；失败保留日志和中间文件，成功清理临时工作目录。
 - **ONNX PTQ 验证**：报告完整验证集上 FP32、PTQ、Po2 和恢复后的 Top-1 与输出误差；导出补全中间张量的 shape/dtype，并检查恢复后的量化输出和编译器编码。
 - **公共运行环境**：提供可复用的 `rx-quant-env` `202610`，支持 `cpu`、`cu118`、`cu126`、`cu130`，以及独立的环境构建、验证、加载和离线导出命令。
-- **Bias 编码说明**：补充普通层 INT32 乘积 scale 对齐与原生 GRU/LSTM 低位宽 bias 编码的差异及部署约束，见[QuantLSTM 集成说明](docs/explanation/bias.md#bias-编码差异)。
+- **Bias 编码说明**：补充普通层 INT32 乘积 scale 对齐与原生 GRU/LSTM 低位宽 bias 编码的差异及部署约束，见[Bias 编码差异](docs/explanation/bias.md#bias-编码差异)。
 
 ### Changed
 

@@ -182,6 +182,8 @@ class PortPolicyTest(unittest.TestCase):
         }
         config = self.config_file
         config.write_text(json.dumps(base))
+        empty_base = config.with_name("empty.json")
+        empty_base.write_text("{}")
         for per_channel_input in (True, False):
             with self.subTest(per_channel_input=per_channel_input):
                 override = {"layer_name_config": {"0": {
@@ -213,7 +215,7 @@ class PortPolicyTest(unittest.TestCase):
                 np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=2e-5)
                 raw = config.with_name("activation.encodings")
                 os._export_encodings(str(raw))
-                restored = create_onnx_ptq_sim(source, feed, quant_scheme="min_max")
+                restored = create_onnx_ptq_sim(source, feed, base_config_file=empty_base, quant_scheme="min_max")
                 load_encodings_to_sim(restored, str(raw), strict=False)
                 np.testing.assert_array_equal(restored.session.run(None, {"x": x_eval.numpy()})[0], actual)
                 with self.assertRaisesRegex(ValueError, "compiler.*per-channel activation"):

@@ -71,12 +71,12 @@ class PublicRuleBoundaryTest(unittest.TestCase):
         path.write_text(json.dumps(base))
         return path
 
-    def sim(self, source, feed, base=None, overrides=None):
+    def sim(self, source, feed, base, overrides=None):
         return pipeline.create_onnx_ptq_sim(
             source,
             feed,
-            config_file=self.config_file(base) if base is not None else None,
-            bitwidth_config_file=overrides,
+            base_config_file=self.config_file(base),
+            node_override_config_file=overrides,
             quant_scheme="tf",
         )
 
@@ -457,7 +457,7 @@ class PublicRuleBoundaryTest(unittest.TestCase):
             [value("gate_out", [2, 4])],
         )
         feed = {"x": self.x}
-        active = self.sim(source, feed)
+        active = self.sim(source, feed, base={})
         active.compute_encodings([feed])
         raw = self.root / "legacy.encodings"
         active._export_encodings(str(raw))
@@ -510,6 +510,7 @@ class PublicRuleBoundaryTest(unittest.TestCase):
         sim = self.sim(
             source,
             feed,
+            base={},
             overrides={
                 "layer_name_config": {
                     "fc": {"output_bitwidth": 16},
@@ -523,7 +524,7 @@ class PublicRuleBoundaryTest(unittest.TestCase):
         self.assertNotIn("0", expected["activation_encodings"]["fc2"].get("input", {}))
         raw = self.root / "port.encodings"
         sim._export_encodings(str(raw))
-        restored = self.sim(source, feed)
+        restored = self.sim(source, feed, base={})
         load_encodings_to_sim(restored, str(raw), strict=False)
         self.assertEqual(
             CompilerEncodingConverter(restored, source).convert()[0], expected
@@ -545,10 +546,10 @@ class PublicRuleBoundaryTest(unittest.TestCase):
                 "fc2": {"input_bitwidth": 8},
             }
         }
-        staged = self.sim(source, feed, overrides=split)
+        staged = self.sim(source, feed, base={}, overrides=split)
         self.assertIn(("fc2", 0), staged._rx_input_quantizers)
         apply_onnx_mixed_precision_bitwidth(staged, {}, verbose=False)
-        fresh = self.sim(source, feed)
+        fresh = self.sim(source, feed, base={})
         self.assertEqual(staged._rx_input_quantizers, fresh._rx_input_quantizers)
         self.assertEqual(grids(staged), grids(fresh))
         for sim in (staged, fresh):
@@ -571,7 +572,7 @@ class PublicRuleBoundaryTest(unittest.TestCase):
             "input_per_channel_quantization": True, "input_channel_axis": 0,
             "output_per_channel_quantization": True, "output_channel_axis": 0,
         }}}
-        for base_config, axis, count in ((None, None, 1), (base, 0, 2)):
+        for base_config, axis, count in (({}, None, 1), (base, 0, 2)):
             with self.subTest(base_axis=axis):
                 staged = self.sim(source, feed, base=base_config)
                 apply_onnx_mixed_precision_bitwidth(staged, override, verbose=False)
@@ -596,7 +597,7 @@ class PublicRuleBoundaryTest(unittest.TestCase):
     def test_linear_output_alias_conflicts_are_atomic(self):
         source = make_graph(matmul_add=True)
         feed = {"x": self.x[:1]}
-        sim = self.sim(source, feed)
+        sim = self.sim(source, feed, base={})
         for first, second in (
             ({"output_bitwidth": 8}, {"output_bitwidth": 16}),
             ({"output_signed": True}, {"output_signed": False}),
@@ -630,7 +631,7 @@ class PublicRuleBoundaryTest(unittest.TestCase):
         source = make_graph(matmul_add=True)
         feed = {"x": self.x[:1]}
         output = {"output_per_channel_quantization": True, "output_channel_axis": 1}
-        canonical = self.sim(source, feed, overrides={"layer_name_config": {"fc": output}})
+        canonical = self.sim(source, feed, base={}, overrides={"layer_name_config": {"fc": output}})
         canonical.compute_encodings([feed])
         expected = activation_grid(canonical, "y")
         self.assertEqual(expected[:2], (True, 1))
@@ -639,7 +640,7 @@ class PublicRuleBoundaryTest(unittest.TestCase):
         for names in ({"add": output}, {"fc": output, "add": output},
                       {"fc": output, "add": {**output, "output_channel_axis": -1}}):
             with self.subTest(names=names):
-                sim = self.sim(source, feed, overrides={"layer_name_config": names})
+                sim = self.sim(source, feed, base={}, overrides={"layer_name_config": names})
                 sim.compute_encodings([feed])
                 self.assertEqual(activation_grid(sim, "y"), expected)
                 np.testing.assert_array_equal(sim.session.run(None, feed)[0], expected_output)
@@ -765,10 +766,10 @@ class PublicRuleBoundaryTest(unittest.TestCase):
         source = model([helper.make_node("Sigmoid", ["x"], ["y"], name="gate")],
                        [value("x", [2, 4])], [value("y", [2, 4])])
         feed = {"x": self.x}
-        active = self.sim(source, feed, overrides={"layer_name_config": {
+        active = self.sim(source, feed, base={}, overrides={"layer_name_config": {
             "gate": {"is_input_quantized": False}}})
         donor = pipeline.create_onnx_ptq_sim(
-            source, feed, activation_type="int16", quant_scheme="min_max")
+            source, feed, base_config_file=self.config_file({}), activation_type="int16", quant_scheme="min_max")
         for sim in (active, donor):
             sim.compute_encodings([feed])
         raw = self.root / "raw.encodings"
@@ -810,7 +811,7 @@ class PublicRuleBoundaryTest(unittest.TestCase):
         feed = {"x": np.array([[-1., .4], [.1, 1.2]], np.float32)}
 
         def sim(axis):
-            return self.sim(source, feed, overrides={"layer_name_config": {"gate": {
+            return self.sim(source, feed, base={}, overrides={"layer_name_config": {"gate": {
                 "output_per_channel_quantization": True, "output_channel_axis": axis,
             }}})
 
@@ -848,7 +849,7 @@ class PublicRuleBoundaryTest(unittest.TestCase):
         source = model([helper.make_node("Gather", ["x", "indices"], ["y"], name="gather")],
                        [value("x", [2, 4]), indices], [value("y", [1, 4])])
         feed = {"x": self.x, "indices": np.array([0], dtype=np.int64)}
-        sim = self.sim(source, feed)
+        sim = self.sim(source, feed, base={})
         sim.compute_encodings([feed])
         expected = sim.session.run(None, feed)[0]
         before = grids(sim), set(sim._rx_disabled_input_ports), set(sim._rx_disabled_output_ports)

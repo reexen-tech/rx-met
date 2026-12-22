@@ -72,7 +72,7 @@ model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn)
 
 1. 创建与原层形状、方向、bias 和布局一致的 QuantGRU 或 QuantLSTM，严格加载浮点权重。
 2. 调用 `prepare_model()`。创建 `QuantizationSimModel` 时通过 `base_config_file` 传入 JSON1 路径。普通算子的类型规则写在 `op_type` 下，循环层的类型规则写在顶层 `GRU_config` 或 `LSTM_config` 中。原生循环层保留为叶节点，自行管理输入、输出和参数量化。整数 QuantSim 默认开启内部量化，浮点 QuantSim 保留已有的开关状态。
-3. 如果个别节点需要例外，在校准前应用 JSON2 中的 `layer_name_config`。字段说明见[循环层配置](../reference/configuration.md#quantgru-和-quantlstm)。
+3. 如果个别节点需要例外，在上一步的构造器中传入 `node_override_config_file`，应用 JSON2 中的 `layer_name_config`。字段说明见[循环层配置](../reference/configuration.md#quantgru-和-quantlstm)。
 4. 调用一次 `compute_encodings` 校准整模型。原生收集器使用同一套量化方案和百分位，跳过已锁定的参数。发生异常时，工具会恢复校准标志。新建的原生循环层默认使用 affine 网格。`defaults.bias_alignment.enabled` 控制 bias 对齐，循环层在算子内部处理两路 bias 和累加器之间的缩放。
 5. 用 `defaults.power_of_2.enabled` 控制整网 Po2。关闭时，原生层保留按自身 `quantization_config.power_of_2.enabled` 得到的校准结果。开启时，普通量化器和原生层都使用全局 `method` 和 `tolerance`，即使模型只有循环层，工具也会执行并验证转换。默认方法为 `"cover_range"`，容差为 `0.02`。设为 `tolerance=0.0` 可关闭容差分支。
 6. 在 CPU 上可以直接评估和导出。在 CUDA 上还可冻结量化参数，用已校准的网格做 QAT。

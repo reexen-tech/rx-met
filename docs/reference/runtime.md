@@ -62,7 +62,7 @@ configure_output(timestamp_output=False)
 
 ## 步骤与耗时
 
-调用 `rx_quant` 的四个核心 API 时，工具会自动记录各步耗时和导出路径。记录包括创建 QuantSim、整模型校准和导出。如果还应用了节点规则、执行了 Po2 转换或对齐了 bias，也会记录相应步骤。
+工具自动记录创建模拟器、校准、导出和实际执行的 Po2 转换与 bias 对齐耗时。在构造器中传入 JSON2，合并规则的时间计入 `create_sim`。只有单独调用 `apply_node_override_config` 时，才会单列 `node_overrides` 步骤。
 
 导出不会自动触发重载。调用恢复接口后，ONNX 会记录重载校验结果，Torch 的 `load_quantizer_encodings` 会记录加载和跳过的数量。
 
@@ -75,6 +75,12 @@ configure_output(timestamp_output=False)
 - `on_stage_end` 的 PTQ、Po2 评估回调单独计时。所有耗时为主机经过时间，不额外执行 CUDA 同步。
 
 如需将任务自己的耗时和指标记入同一目录，可参考两个 quick_start 示例，在 `with execution(output_dir) as run` 内用 `with run.step("evaluate_fp32", "浮点模型评估")` 包裹任务代码。库已经记录的核心步骤无需重复包裹。
+
+## 追溯量化配置
+
+1. 校准前核对终端或 `run.log` 的 JSON1 和 JSON2 来源。未使用节点例外时会显示“未使用”。摘要列出全局默认位宽和 TE/VE 开关，分组“继承”表示没有显式分组设置。
+2. 查看 `run.json` 的 `config`。基础配置快照名为 `quantsim`，节点配置快照名为 `config_file`。每项的 `source` 是源文件路径，`path` 指向本次运行的副本，`sha256` 用于校验该副本。原文件后来有改动时，以快照为准。直接传入 JSON2 字典时，没有源文件路径。若同一次运行又应用了内容不同的 JSON2，第一份仍为 `config_file`，新快照名会附加内容摘要的前 12 位。
+3. 查看 `quantization_report.json` 中的 `effective_config` 和[逐算子报告](#逐算子量化报告)。前者记录实际执行的校准、Po2 和 bias 策略，后者列出各节点最终生效的位宽和字段来源。
 
 ## 输出文件
 

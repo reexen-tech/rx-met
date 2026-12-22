@@ -110,13 +110,22 @@ def resolve_json1_path(config_file: str | PathLike[str] | None, *, argument_name
     if config_file is None:
         return None
     if not isinstance(config_file, (str, PathLike)):
-        raise TypeError(f"{argument_name} 请填写 JSON1 文件路径或 None。")
+        raise TypeError(f"{argument_name} 请填写 JSON1 文件路径。")
     path = Path(config_file)
     if not path.is_file():
         raise FileNotFoundError(
-            f"{argument_name} 指定的 JSON1 文件不存在：{path.resolve()}。请修正路径或省略参数以使用内置设置。"
+            f"{argument_name} 指定的 JSON1 文件不存在：{path.resolve()}。请修正路径。"
         )
     return path.resolve()
+
+
+def require_base_config(base_config_file, config_file=None) -> Path:
+    """New RX quantization runs require an explicit JSON1 file, including via the legacy alias."""
+    value = resolve_config_alias(base_config_file, config_file, "base_config_file", "config_file")
+    path = resolve_json1_path(value, argument_name="base_config_file")
+    if path is None:
+        raise TypeError("请显式传入 base_config_file，指定基础量化配置 JSON1 的文件路径。")
+    return path
 
 
 def read_document(source, label):

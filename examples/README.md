@@ -7,20 +7,29 @@
 - 为 PyTorch 模型编写量化代码时，可从 [quick_start_kws.py](quick_start_kws.py) 看如何把量化接入训练循环。
 - 已有静态 ONNX 时，可从 [quick_start_onnx_ptq.py](quick_start_onnx_ptq.py) 看如何用校准数据做 PTQ。
 
-这两份示例在模型外完成数据前处理，导出的 ONNX 接收前处理后的特征。接入自己的模型和数据时，由开发者在代码中实现相应的前处理，将与模型输入形状和 dtype 匹配的数据交给 rx-met 校准。校准与实际推理应使用相同的前处理。
+这两份示例在模型外完成数据前处理，导出的 ONNX 接收前处理后的特征。接入自己的模型时，校准与实际推理应使用相同的前处理，输入形状和 dtype 须与模型匹配。
+
+## 选择配置文件
+
+按[安装指南](../docs/getting-started.md#运行完整示例)将整个 `examples/` 目录复制到容器的 `/workspace`。以下命令都从 `/workspace` 执行。
+
+- **必填 `--base-config`**。用随包的[基础配置（JSON1）](config/base_config.json)试跑，或指定自己的文件。JSON1 设置校准方法、Po2 转换、bias 对齐和算子量化规则。
+- **可选 `--node-override-config`**。只需基础规则时省略此项。要调整个别节点的位宽或量化开关，可参考[节点例外（JSON2）](config/node_override_config.json)，按准备后的 PyTorch 模块名或 ONNX 节点名填写。
 
 ## 两端共用的量化步骤
 
-按模型类型从 `aimet_torch.rx_quant` 或 `aimet_onnx.rx_quant` 导入同名接口。以下从已经准备好的模型和输入开始。
+两个示例都先创建 QuantSim，再校准和导出。两端都要在构造时传入 `base_config_file`，节点例外用可选参数 `node_override_config_file`。下面用已经准备好的 PyTorch 模型和输入演示如何加载随包配置。
 
 ```python
 from aimet_torch.rx_quant import (
-    QuantizationSimModel, apply_node_override_config, compute_encodings, export_onnx_json,
+    QuantizationSimModel, compute_encodings, export_onnx_json,
 )
 
-sim = QuantizationSimModel(model, dummy_input, base_config_file="examples/config/base_config.json")
-# 可选。需按实例修改位宽或量化开关时，在校准前应用 JSON2。
-apply_node_override_config(sim, node_override_config_file="examples/config/node_override_config.json")
+sim = QuantizationSimModel(
+    model, dummy_input,
+    base_config_file="examples/config/base_config.json",
+    node_override_config_file="examples/config/node_override_config.json",  # 可选
+)
 sim.model.eval()
 report = compute_encodings(sim, calibration_data)
 sim.model.cpu().eval()
@@ -29,7 +38,7 @@ artifacts = export_onnx_json(sim, output_dir="output", filename_prefix="model")
 
 库会自动输出量化步骤、每步耗时、校准样本数、转换结果和导出路径。无需额外初始化日志或编写计时器。调用重载接口时，库也会记录恢复结果。示例保留模型与数据准备、任务精度和训练 Loss，详见[运行记录](../docs/reference/runtime.md#步骤与耗时)。
 
-Torch 使用评估模式，校准样本为张量或按位置传参的元组，导出前将模型切到 CPU。ONNX 使用输入名到 NumPy 数组的字典。需要比较中间精度时传入 `on_stage_end(stage, sim)`，用独立验证集只读评估各阶段。
+Torch 使用评估模式，校准样本为张量或按位置传参的元组，导出前将模型切到 CPU。ONNX 使用输入名到 NumPy 数组的字典。需要比较中间精度时，给 `compute_encodings` 传入回调 `on_stage_end(stage, sim)`，用独立验证集只读评估各阶段。
 
 ## KWS：GRU / LSTM
 
@@ -39,21 +48,25 @@ Torch 使用评估模式，校准样本为张量或按位置传参的元组，�
 
 | 代码位置 | 在自己的量化脚本中如何使用 |
 | --- | --- |
-| `prepare_model()` 和 `QuantizationSimModel` | 用样例输入创建 QuantSim。KWS 的 FX 排除项和注意力共享网格按网络结构设置。 |
-| 节点级量化覆盖（可选） | 校准前调用 `apply_node_override_config(sim, ...)` 应用 JSON2，再调用 KWS 专用的 `configure_attention_quantizers(sim.model)`。 |
+| `prepare_model()` 和 `QuantizationSimModel` | 按网络结构设置 FX 排除项，准备模型后用样例输入创建 QuantSim。 |
+| 注意力分支 | 校准前调用 KWS 专用的 `configure_attention_quantizers(sim.model)` 共享网格。如有 JSON2，先应用节点例外。 |
 | 校准和 PTQ 评估 | 调用 `compute_encodings(sim, calibration_data)` 校准所有启用的量化器。用回调评估 PTQ 和可选 Po2 阶段。 |
 | QAT 微调 | 需要 QAT 时，参考 `freeze_quantizer_parameters` 和 `qat_finetune()`，使用项目自己的训练数据、损失函数和优化器微调 `sim.model`。 |
 | 导出和恢复 | 用 `export_onnx_json` 导出浮点 ONNX 与配套编码。另存主权重，按相同配置重建 QuantSim，加载权重和编码后继续推理。 |
 
-**试跑 GRU 示例。** 按应用包 README 复制示例并启动 CUDA 容器。将 [Speech Commands v0.02](https://storage.googleapis.com/download.tensorflow.org/data/speech_commands_v0.02.tar.gz) 解压到宿主机挂载的数据目录，然后在容器的 `/workspace` 执行：
+**试跑 GRU 示例。** 将 [Speech Commands v0.02](https://storage.googleapis.com/download.tensorflow.org/data/speech_commands_v0.02.tar.gz) 解压到宿主机挂载的数据目录。在 CUDA 容器中运行以下命令，使用随包的基础配置和节点例外。
 
 ```bash
 python3 examples/quick_start_kws.py \
+  --base-config examples/config/base_config.json \
+  --node-override-config examples/config/node_override_config.json \
   --rnn-type gru \
   --data-dir /datasets/speech_commands_v0.02
 ```
 
-本例默认浮点训练和 QAT 各 1 个 epoch，结果在 `output/quick_start_kws/gru/<execution-id>/`。其中 `exports/att_mh_rnn_kws.onnx` 与 `exports/att_mh_rnn_kws.json` 配套使用。试跑 LSTM 时，将 `gru` 改为 `lstm`。
+试跑 LSTM 时，将 `gru` 改为 `lstm`。只用基础配置时，删去 `--node-override-config` 所在行即可。脚本重载时会复用本次选择的配置。
+
+GRU 示例默认浮点训练和 QAT 各 1 个 epoch，结果在 `output/quick_start_kws/gru/<execution-id>/`。其中 `exports/att_mh_rnn_kws.onnx` 与 `exports/att_mh_rnn_kws.json` 配套使用。
 
 ### 从浮点检查点运行 PTQ
 
@@ -75,16 +88,21 @@ Log 输出量化又可能将负无穷截为有限值，因此最终输出有限�
 从 [quick_start_onnx_ptq.py](quick_start_onnx_ptq.py) 的 `_run_onnx_ptq()` 开始读。它以已有的静态 ONNX 为输入，逐步调用 `aimet_onnx.rx_quant` 中的接口。示例沿用语音模型只是为了提供具体的输入、输出和精度指标，模型可以来自其他项目。
 
 1. **准备输入。** 示例用 `load_onnx_ptq_inputs` 读取模型和已完成前处理的样本。写自己的数据加载器时，每次前向将处理后的数组组织成 `{输入名: NumPy 数组}` 字典，各输入的形状（含 batch 维）和 dtype 与 ONNX 一致。验证数据和评估指标按自己的任务准备。
-2. **创建 QuantSim。** 用 `QuantizationSimModel` 传入模型、第一份输入和基础配置。
-3. **节点级量化覆盖（可选）。** 需要调整特定节点时，在校准前调用 `apply_node_override_config(sim, ...)`。
-4. **校准。** 用 `compute_encodings(sim, feeds)` 为启用的量化器生成编码，包括 bias。Po2 转换和累加器 bias 对齐按目标后端需要选用。
-5. **导出和加载。** 用 `export_onnx_json` 导出 ONNX 和编译器量化参数，再用 `load_onnx_ptq_artifacts` 加载同次导出的模型和编码。示例在有分类验证标签时计算 Top-1。换成其他任务时，可用 `evaluate_onnx_dataset` 返回的输出计算自己的指标。
+2. **创建 QuantSim。** 将基础配置与可选的节点例外一起传给构造函数。这样可在创建时按合并后的规则检查 bias 对齐条件。
 
-两个脚本默认用随附的 JSON2 展示节点级量化覆盖。只使用基础配置时，可省略源码中的覆盖步骤和对应文件检查。KWS 的重载使用保存侧实际应用的配置。
+   ```python
+   from aimet_onnx.rx_quant import QuantizationSimModel
 
-校准方案、百分位、Po2 策略和 bias 对齐位宽在同一份基础配置中设置。[示例基础配置](config/base_config.json)
+   sim = QuantizationSimModel(
+       original_model, feeds[0],
+       base_config_file=args.base_config,
+       node_override_config_file=args.node_overrides,
+       providers=choose_providers(args.device),
+   )
+   ```
 
-通过 `defaults.power_of_2.enabled` 和 `defaults.bias_alignment.enabled` 独立开关自动转换。两个开关都关闭时保留校准网格。
+3. **校准。** 用 `compute_encodings(sim, feeds)` 为启用的量化器生成编码，包括 bias。在 JSON1 中用 `defaults.power_of_2.enabled` 和 `defaults.bias_alignment.enabled` 分别控制 Po2 转换和 bias 对齐。两个开关都关闭时保留校准网格。
+4. **导出和加载。** 用 `export_onnx_json` 导出 ONNX 和编译器量化参数，再用 `load_onnx_ptq_artifacts` 加载同次导出的模型和编码。示例在有分类验证标签时计算 Top-1。换成其他任务时，可用 `evaluate_onnx_dataset` 返回的输出计算自己的指标。
 
 已有静态 ONNX 和预处理好的校准样本目录时，也可从 `aimet_onnx.rx_ptq` 调用 `run_onnx_ptq()`。该接口默认使用 CPU provider 并执行 bias 对齐。目标后端使用独立 bias 网格时，传入 `align_bias_scale=False`。示例的 `choose_providers()` 展示了如何选择 CUDA provider。
 
@@ -92,18 +110,20 @@ Log 输出量化又可能将负无穷截为有限值，因此最终输出有限�
 FP32 常量权重和偏置；共享参数的这类用法暂时报错，详见
 [全连接量化边界](../docs/explanation/onnx.md#全连接量化边界)。已有非单位系数模型的旧编码需要重新校准。
 
-**试跑 ONNX 示例。** 在包含已复制的 `examples/` 目录和 `output/quick_start_kws/gru/` 成功运行记录的工作目录中，将 Speech Commands v0.02 挂载到 `/datasets/speech_commands_v0.02`，执行：
+**试跑 ONNX 示例。** 完成上面的 GRU 训练和导出后，在同一工作目录中运行以下命令，沿用 Speech Commands 挂载目录，仅应用基础配置。
 
 ```bash
-python3 examples/quick_start_onnx_ptq.py
+python3 examples/quick_start_onnx_ptq.py \
+  --base-config examples/config/base_config.json
 ```
 
-脚本自动选择 `output/quick_start_kws/gru/` 下最近一次成功运行的 `exports/att_mh_rnn_kws.onnx`，并提取校准和验证用的 MFCC。`--rnn-type lstm` 改为查找 LSTM 运行，`--model /models/model.onnx` 可直接指定已有模型。每次量化运行位于 `output/quick_start_onnx_ptq/<execution-id>/`，模型、编码和评估 metadata 写入 `exports/`。
+脚本自动选择 `output/quick_start_kws/gru/` 下最近一次成功运行的 `exports/att_mh_rnn_kws.onnx`，并提取校准和验证用的 MFCC。传入 `--rnn-type lstm` 可改为查找 LSTM 导出。若运行的是 KWS 的 `--ptq-only` 模式，请用 `--model` 指定该次运行的 `exports/att_mh_rnn_kws_ptq.onnx`。量化结果写入 `output/quick_start_onnx_ptq/<execution-id>/exports/`，包含模型、编码和评估元数据。
 
 使用自己的模型和预处理样本时，指定模型及校准目录：
 
 ```bash
 python3 examples/quick_start_onnx_ptq.py \
+  --base-config examples/config/base_config.json \
   --model /models/model.onnx \
   --calib-dir /datasets/my_model/calib
 ```

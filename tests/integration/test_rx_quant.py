@@ -68,6 +68,56 @@ class UnifiedTest(unittest.TestCase):
             sim = api.QuantizationSimModel(convolution(), sample, base_config_file=self.config, providers=self.providers)
         return sim, sample
 
+    def test_frontends_require_a_base_config_path(self):
+        for api in (tq, oq):
+            model = torch.nn.Sequential(torch.nn.Conv1d(1, 2, 1)).eval() if api is tq else convolution()
+            sample = self.x if api is tq else self.feed
+            for kwargs in ({}, {"base_config_file": None}, {"base_config_file": {}},
+                           {"node_override_config_file": {"layer_name_config": {}}}):
+                with self.subTest(api=api.__name__, kwargs=kwargs), self.assertRaisesRegex(TypeError, "base_config_file"):
+                    api.QuantizationSimModel(model, sample, **kwargs)
+            with self.subTest(api=api.__name__), self.assertRaisesRegex(FileNotFoundError, "base_config_file"):
+                api.QuantizationSimModel(model, sample, base_config_file=self.config)
+
+    def test_torch_constructor_merges_node_overrides_before_bias_preflight(self):
+        model = torch.nn.Sequential(torch.nn.Conv1d(1, 2, 1)).to(self.device).eval()
+        sample = self.x.to(self.device)
+        self.config.write_text(json.dumps({
+            "defaults": {"bias_alignment": {"enabled": True},
+                         "params": {"bias": {"is_quantized": True, "bitwidth": 8}}},
+            "op_type": {"Conv": {"is_input_quantized": False, "output_bitwidth": 12}},
+        }))
+        with self.assertRaisesRegex(ValueError, r"输入量化已关闭 .*op_type\.Conv\.is_input_quantized"):
+            tq.QuantizationSimModel(model, sample, base_config_file=self.config)
+
+        nodes = {"layer_name_config": {"0": {"is_input_quantized": True, "input_bitwidth": 16}}}
+        sim = tq.QuantizationSimModel(model, sample, base_config_file=self.config, node_override_config_file=nodes)
+        self.assertEqual(sim.model[0].input_quantizers[0].bitwidth, 16)
+        self.assertEqual(sim.model[0].output_quantizers[0].bitwidth, 12)
+        self.assertEqual(sim.model[0].param_quantizers["bias"].bitwidth, 8)
+        tq.compute_encodings(sim, [sample])
+        self.assertEqual(sim.model[0].param_quantizers["bias"].bitwidth, 32)
+
+    def test_constructor_and_stepwise_overrides_produce_identical_grids(self):
+        self.config.write_text("{}")
+        nodes = self.root / "nodes.json"
+        nodes.write_text(json.dumps({"layer_name_config": {"*": {"output_bitwidth": 16}}}))
+        for api in (tq, oq):
+            with self.subTest(api=api.__name__):
+                if api is tq:
+                    model = torch.nn.Sequential(torch.nn.Conv1d(1, 2, 1)).to(self.device).eval()
+                    sample = self.x.to(self.device)
+                else:
+                    model, sample = convolution(), self.feed
+                combined = api.QuantizationSimModel(model, sample, base_config_file=self.config,
+                                                    node_override_config_file=nodes)
+                with self.assertWarns(DeprecationWarning):
+                    staged = api.QuantizationSimModel(model, sample, config_file=self.config)
+                api.apply_node_override_config(staged, nodes, verbose=False)
+                for sim in (combined, staged):
+                    api.compute_encodings(sim, [sample])
+                self.assertEqual(grids(combined), grids(staged))
+
     def test_linear_group_uses_normalized_type(self):
         from tests.support.onnx import make_graph
 

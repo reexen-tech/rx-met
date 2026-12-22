@@ -13,8 +13,10 @@ from .rx_ptq.validation import validate_quantizer_state
 __all__ = ["QuantizationSimModel", "apply_node_override_config", "compute_encodings", "export_onnx_json"]
 
 
-def QuantizationSimModel(model, dummy_input, *, base_config_file=None, **kwargs):
-    return create_onnx_ptq_sim(model, dummy_input, base_config_file=base_config_file, **kwargs)
+def QuantizationSimModel(model, dummy_input, *, base_config_file=None, node_override_config_file=None, **kwargs):
+    """Create a QuantSim from a required JSON1 file and optional JSON2 node overrides."""
+    return create_onnx_ptq_sim(model, dummy_input, base_config_file=base_config_file,
+                               node_override_config_file=node_override_config_file, **kwargs)
 
 
 def export_onnx_json(sim, output_dir, filename_prefix):
@@ -38,6 +40,9 @@ def _restore(q, width, signed, symmetric, strict, encodings):
 
 
 class _OnnxWorkflow(Workflow):
+    def constructor_widths(self):
+        return self.sim._activation_type.to_legacy_repr()[1], self.sim._param_type.to_legacy_repr()[1]
+
     def preflight(self):
         po2._bias_alignment_candidates(self.sim, (), calibrated=False)
 
