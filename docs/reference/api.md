@@ -8,7 +8,7 @@
 | 2. [校准](#校准并检查结果) | `rx.compute_encodings` | 校准报告 `report` |
 | 3. [导出](#导出) | `rx.export_onnx_json` | 包含模型和编码路径的字典 `files` |
 
-运行以下任一示例前，请在工作目录准备 `base_config.json`。这份最小配置显式选择校准方法，其他字段沿用库的默认值。也可以传入自己的[基础配置](configuration.md#基础配置)。
+运行以下任一示例前，请在工作目录准备 `base_config.json`。这份最小配置显式选择校准方法，其他字段沿用库的默认值。也可以传入自己的[基础配置](quant_config.md#基础配置)。
 
 ```json
 {"defaults": {"calibration": {"method": "min_max"}}}
@@ -96,7 +96,7 @@ stats = rx.apply_node_override_config(sim, node_override_config_file="nodes.json
 print(stats)  # PyTorch 看 name_matched_count，ONNX 看 name_matched
 ```
 
-分步调用要求基础配置本身能通过创建时的校验。如果节点规则会改变输入、权重或 bias 的启停条件，请优先在构造时传入。实际位宽见[节点配置和字段来源](configuration.md#在模型中核对)。
+分步调用要求基础配置本身能通过创建时的校验。如果节点规则会改变输入、权重或 bias 的启停条件，请优先在构造时传入。实际位宽见[节点配置和字段来源](quant_config.md#在模型中核对)。
 
 ## 校准并检查结果
 

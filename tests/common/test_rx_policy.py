@@ -14,7 +14,7 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual({p.name for p in (root / "examples/config").glob("*.json")},
                          {"base_config.json", "node_override_config.json"})
         examples = set()
-        guide = (root / "docs/reference/configuration.md").read_text(encoding="utf-8")
+        guide = (root / "docs/reference/quant_config.md").read_text(encoding="utf-8")
         for block in re.findall(r"```json\n(.*?)\n```", guide, re.DOTALL):
             with self.subTest(block=block):
                 doc = json.loads(block)

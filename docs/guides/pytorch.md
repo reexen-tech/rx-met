@@ -1,8 +1,8 @@
 # 接入自己的 PyTorch 模型
 
-如果你已经有 PyTorch 浮点模型、权重和代表性数据，可以按下文完成校准、PTQ、导出和恢复。需要进一步微调时，在导出前加入 QAT。开始前，按[安装指南](../getting-started.md)进入匹配的 CPU 或 CUDA 容器。如果只想复现项目自带的模型，可以直接运行 [KWS 示例](../../examples/README.md)。
+**已有浮点模型和校准数据时，先完成第 1 至 4 步。** 若 PTQ 精度达标，直接[导出](#6-导出部署图并保存主权重)并[验证恢复](#7-严格恢复并比较结果)。需要微调时，导出前加上 [CUDA QAT](#5-可选cuda-qat)。[分阶段训练](#8-分阶段量化训练)是独立示例。
 
-下面的代码片段按执行顺序排列，适用于**接收单个 Tensor、输出分类 logits** 的模型。请在自己的 Python 模块 `my_project` 中提供模型和数据加载函数，并按项目的检查点格式调整加载代码。rx-met 不包含这个模块。多输入、多输出模型或其他任务还需调整前向调用、损失函数和评估指标。
+请先按[安装指南](../getting-started.md)进入容器。下面以单个 Tensor 输入、输出分类 logits 的模型为例，第 0 维为 batch，部署时每次推理一个样本。请在 `my_project` 中提供模型和数据加载函数，多输入、多输出或其他任务还需修改前向调用、损失函数和评估指标。只想运行现成模型时，可直接使用 [KWS 示例](../../examples/README.md)。
 
 ## 1. 准备模型、权重与数据
 
@@ -55,9 +55,11 @@ checkpoint = torch.load(fp_checkpoint, map_location="cpu", weights_only=True)
 model.load_state_dict(checkpoint["model"], strict=True)
 calibration_iter = iter(calibration_loader)
 dummy_input = next(calibration_iter)[0].to(device)
+# 校准仍使用首批完整数据，导出时使用目标批量。
+deployment_input = dummy_input[:1]
 ```
 
-请按项目实际路径和检查点格式调整 `checkpoint["model"]`。在工作目录的 `config/` 中准备 `base_config.json`（JSON1）。仅当个别节点需要不同的规则时，才提供 `node_override_config.json`（JSON2）。校准与恢复使用同一套配置。可从[随包模板](../reference/configuration.md#使用随包示例)开始修改，库不会自动读取这些文件。
+请按项目实际路径和检查点格式调整 `checkpoint["model"]`。在工作目录的 `config/` 中准备 `base_config.json`（JSON1）。仅当个别节点需要不同的规则时，才提供 `node_override_config.json`（JSON2）。校准与恢复使用同一套配置。可从[随包模板](../reference/quant_config.md#使用随包示例)开始修改，库不会自动读取这些文件。
 
 本模板用分类 Top-1 作为任务指标；其他任务替换此函数：
 
@@ -103,24 +105,15 @@ sim = create_sim(prepared)
 
 选择能覆盖实际前向路径的 `dummy_input`。如果模型含有依赖输入数据的 Python 分支或自定义模块，请核对导出图是否覆盖要部署的计算。不要跳过量化器来掩盖导出错误。
 
-应用节点规则后，检查需要量化的输入是否都有对应的量化器，尤其是多输入算子的第二路及后续输入。恢复时也要重现所有自定义开关和输入量化策略，请将这些操作集中在 `create_sim()` 中。按节点调整位宽时，使用 `sim.model.named_modules()` 查到的完整模块名填写 JSON2 的 `layer_name_config`。详见[节点覆盖配置](../reference/configuration.md#节点覆盖配置)。
+应用节点规则后，检查需要量化的输入是否都有对应的量化器，尤其是多输入算子的第二路及后续输入。恢复时也要重现所有自定义开关和输入量化策略，请将这些操作集中在 `create_sim()` 中。按节点调整位宽时，使用 `sim.model.named_modules()` 查到的完整模块名填写 JSON2 的 `layer_name_config`。详见[节点覆盖配置](../reference/quant_config.md#节点覆盖配置)。
 
 ### 静态矩阵乘法
 
-如果准备好的 FX 图中有一侧为静态矩阵的 MatMul，QuantSim 会在创建量化器之前将支持的计算转换为不带 bias 的 Linear。按默认设置 `in_place=False`，转换发生在模型副本上。如果常量在左侧，工具会自动转置激活和输出，模型对外的输入输出形状保持不变。
+当 FX 图中 MatMul 的一侧是可解析的静态浮点矩阵时，QuantSim 会把支持的计算转成无 bias 的 Linear。默认 `in_place=False`，只转换模型副本。左常量路径自动转置激活和输出，外部形状不变。独立可训练权重仍可训练，固定张量和 buffer 保持冻结。
 
-矩阵权重按普通参数量化，粒度由基础配置和节点覆盖决定。设置 `per_channel_quantization=True` 后，权重按输出通道量化，激活仍按张量量化。
+支持二维矩阵、前导维全为 1 的广播矩阵及可解析的静态形状或转置视图。两侧都动态、前向会写入的 buffer 或被调用的叶子模块状态保持原计算。任一模块或全局注册了前向或反向 hook 时，整网跳过转换。共享可训练权重、批量维度不为 1 的常量等不支持的情况会报错。
 
-支持的输入包括二维浮点矩阵、前导维全部为 1 的广播矩阵，以及工具能解析的静态形状或转置视图。独立的可训练参数仍可训练，固定 Tensor 和 buffer 仍保持冻结。前向计算会写入的 buffer 和被调用的叶子模块状态保留原来的计算方式。
-
-动态矩阵相乘时不做转换。只要模型中任一模块或全局注册了 forward/backward hook，整个模型都会跳过静态 MatMul 规范化，因为 hook 可能修改状态。遇到共享可训练权重、批量维度不为 1 的常量等不支持的情况，工具会明确报错。
-
-要核对转换结果，请查看运行目录中的 `config/static_matmul.json`。它记录了已转换的节点、原常量的来源、形状、方向和权重轴。
-
-转换后用 JSON1 的 `op_type.Gemm` 配置整类规则，JSON2 按实际模块名覆盖权重或激活端口。
-配置和校准行为见[静态 MatMul 配置](../reference/configuration.md#静态-matmul-的角色配置)。转换后的量化模型状态
-具有新的权重与量化器名称；旧逐张量网格需要重新校准，不能直接用来恢复新的逐通道配方。
-导出图和检查点的对应关系见[静态 MatMul 导出](../reference/export.md#静态-matmul)。
+在 `config/static_matmul.json` 中核对转换节点、常量来源、形状、方向和权重轴。转换后用 JSON1 的 `op_type.Gemm` 或 JSON2 的实际模块名配置。权重可按输出通道量化，普通激活导出时须按张量量化。从旧逐张量网格切换到逐通道权重时须重新校准。
 
 ## 3. 校准并评估 PTQ
 
@@ -139,10 +132,9 @@ print(evaluate(sim.model))
 
 在 JSON1 中分别用 `defaults.power_of_2.enabled` 和 `defaults.bias_alignment.enabled` 控制 Po2 转换和 bias 对齐。两者都开启时，工具先转换 scale，再按最终的 `Sb = Sx * Sw` 对齐普通层 bias。关闭对齐后，独立 bias 仍参与校准和已启用的 Po2 转换。原生 GRU/LSTM 在算子内部处理 bias 编码和重缩放。
 
-查看报告的 `po2` 和 `bias_align` 即可核对两步的结果。跳过的步骤对应 `None`。如果转换失败，工具会恢复到本轮校准完成时的网格。如果校准中断，需要重新完成校准。
+查看报告的 `po2` 和 `bias_align`，跳过的步骤对应 `None`。**本轮校准开始后，若校准、转换、对齐或评估回调失败，请排除错误并重新完整运行 `compute_encodings`。** 一次性迭代器要重新创建。普通量化器和原生循环层的回滚时点不同，不能直接导出失败调用留下的模拟器。
 
-局部校准仍使用 `aimet_torch.v2.nn.compute_encodings(sim.model)`，由调用方决定何时手动转换。各选项的优先级见[校准与转换设置](../reference/configuration.md#校准与转换设置)。
-
+局部校准仍使用 `aimet_torch.v2.nn.compute_encodings(sim.model)`，由调用方决定何时手动转换。各选项的优先级见[校准与转换设置](../reference/quant_config.md#校准与转换设置)。
 
 ## 5. 可选：CUDA QAT
 
@@ -176,7 +168,7 @@ QAT 沿用校准好的固定网格，无需每个 batch 重新校准。CPU 版�
 
 ## 6. 导出部署图并保存主权重
 
-先记录模型在一批固定验证样本上的输出，留作恢复后的比较基准。再把模型切到 CPU 导出。导出器默认创建独立的运行目录，请使用 `export_onnx_json()` 返回的实际文件路径，不要直接在 `output_root` 下拼接文件名。
+先记录一批固定验证样本的输出，再把模型切到 CPU 导出。省略 `dummy_input_shape` 时，导出器会复用创建模拟器的 `dummy_input`，将首批校准数据的 batch 固定进 ONNX。本例显式传入单样本输入。请按部署所需形状调整 `deployment_input`，并检查导出图的实际输入。
 
 ```python
 sim.model.to(device).eval()
@@ -186,7 +178,10 @@ with torch.no_grad():
 
 master_model = sim.get_original_model(sim.model, qdq_weights=False).cpu().eval()
 sim.model.cpu().eval()
-artifacts = export_onnx_json(sim, output_dir=output_root, filename_prefix="model")
+artifacts = export_onnx_json(
+    sim, output_dir=output_root, filename_prefix="model",
+    dummy_input_shape=deployment_input,
+)
 onnx_path, encodings_path = artifacts["onnx"], artifacts["encodings"]
 weights_path = Path(onnx_path).parent / "model.weights.pth"
 torch.save({"model": master_model.state_dict()}, weights_path)
@@ -195,11 +190,9 @@ print("Encodings:", encodings_path)
 print("Master weights:", weights_path)
 ```
 
-主权重文件是本教程显式保存的 PyTorch 检查点，与该次 ONNX/JSON 放在一起，
-供后续恢复；部署使用同次导出的 ONNX 和 `.json`。
-有外置前处理、网络变体等业务状态时，也要放入检查点并在恢复时校验。
-导出严格检查不替代设备推理或任务精度验证，失败时已写出的文件只用于排查。
-接口参数、编码格式、文件用途和图覆盖规则见[导出与恢复参考](../reference/export.md)。
+导出器默认创建独立的运行目录，请使用返回的实际文件路径。部署时交付同次导出的 ONNX 和 `.json`，若 ONNX 引用外置权重，一并保留引用文件及其相对路径。本例另存的主权重用于 PyTorch 恢复。有外置前处理或网络变体时，也要保存并校验对应状态。
+
+导出失败时，已写出的文件只用于排查。涉及 GELU、BatchNorm 或 FX 参数时，详见[图准备与后处理](../reference/export.md#图准备与后处理)。
 
 ## 7. 严格恢复并比较结果
 
@@ -230,7 +223,7 @@ torch.testing.assert_close(restored_output, expected_output, atol=1e-5, rtol=1e-
 print("Restored:", evaluate(restored_sim.model))
 ```
 
-本例沿用了 KWS 示例的输出容差。换用其他模型时，请根据输出的数值范围确定验收标准。对 FP32、PTQ、实际启用的 Po2 或 QAT 阶段以及恢复后的模型，都要比较固定样本的输出，并记录独立验证集上的任务指标。
+`atol=1e-5` 和 `rtol=1e-4` 是本教程选用的示例容差。请根据模型的输出范围调整。要比较各阶段的变化，可为 FP32、PTQ 和启用的 Po2、QAT 阶段保存相同输入的输出与独立验证指标。
 
 导出记录中的 `success` 只表示导出完成。主权重保存和恢复断言发生在导出之后。请确认脚本正常退出、恢复断言通过，并检查任务指标是否达到预期。
 

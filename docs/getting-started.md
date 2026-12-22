@@ -1,10 +1,10 @@
 # 安装并运行第一次量化
 
-首次安装时，请根据设备选择应用包和配套的运行环境（runtime）。如果已经进入装有 rx-met 的容器，可以直接[运行最小示例](#运行最小示例)。其他任务见[用户文档](README.md)。
+**目标是在容器里导出 `demo.onnx` 和 `demo.json`。** 只需要 Linux x86_64 主机、Docker 和匹配的 rx-met 应用包与运行环境（runtime）。已经进入容器可直接[运行最小示例](#运行最小示例)。
 
 ## 支持平台与版本要求
 
-rx-met 支持 Linux x86_64。只做校准和训练后量化（PTQ）可以选 CPU 版。要训练浮点模型或做量化感知训练（QAT），请选择与 GPU 和驱动匹配的 CUDA 版。
+只做校准和训练后量化（PTQ），可以选 CPU 版。浮点训练和量化感知训练（QAT）需要 CUDA 版。选 CUDA 镜像时核对宿主机驱动版本和 GPU 架构，支持的架构见包内 `manifest.json`。
 
 | 镜像变体 | 系统 / Python | CUDA | PyTorch | ONNX Runtime | 最低 NVIDIA 驱动版本 |
 |------|------|------|------|------|------|
@@ -13,68 +13,38 @@ rx-met 支持 Linux x86_64。只做校准和训练后量化（PTQ）可以选 CP
 | `cu126` | Ubuntu 22.04 / 3.10 | 12.6 | 2.8.0 | 1.23.2 | 560.35.05 |
 | `cu130` | Ubuntu 24.04 / 3.12 | 13.0 | 2.10.0 | 1.27.0 | 580.126.20 |
 
-宿主机需要 Bash、GNU coreutils、GNU findutils、`flock`（util-linux）和 Docker CLI。安装器通过 Unix socket 连接本机 Docker 服务，不支持远程 Docker context，也不支持通过 TCP 或 SSH 设置的 `DOCKER_HOST`。
-
-加载 runtime 归档需要 `gzip`。如果要在线下载归档，还需要 `curl`。离线安装无需在宿主机上安装 Python 或编译器。
-
-使用 CUDA 版时，宿主机还需安装 NVIDIA 驱动和 NVIDIA Container Toolkit。镜像已包含 CUDA 运行环境，因此选镜像时要核对宿主机的驱动版本和 GPU 计算能力。`nvcc --version` 只能告诉你本地 CUDA Toolkit 的版本。`cu130` 包含 `sm_120` 目标。
-
-本指南使用传统的 ONNX 导出接口。`cu126` 和 `cu130` 还提供实验性的 ExportedProgram API，普通量化流程无需使用它。
-
-CPU 镜像提供 `onnxruntime`，CUDA 镜像提供 `onnxruntime-gpu`。QuantGRU 和 QuantLSTM 则从挂载的应用目录加载。应用包中的 `manifest.json` 列出了依赖版本和支持的 GPU 架构。
-
-ONNX PTQ 示例默认使用 `CUDAExecutionProvider`。在 CPU 上运行时，请加上 `--device cpu`。如果模型含有 GRU 或 LSTM，算子还须与 ONNX Runtime 匹配，详见[原生循环层运行时要求](guides/onnx.md#gru--lstm-原生适配)。
-
----
+宿主机需有 Bash、GNU coreutils、GNU findutils、`flock` 和能通过 Unix socket 连接本机服务的 Docker CLI。不支持远程 Docker context 或通过 TCP、SSH 设置的 `DOCKER_HOST`。CUDA 版还需 NVIDIA 驱动和 NVIDIA Container Toolkit，镜像内已包含 CUDA 运行环境。
 
 ## 加载并启动镜像
 
-在宿主机上解压应用包，进入解压目录。安装器会优先复用本机 Docker 中已有的匹配镜像。
-
-如果本机没有匹配镜像，又要离线安装，请把公共运行环境目录 `rx-quant-env-<环境版本>/` 与产品目录 `rx-met-v<版本>/` 放在同一父目录下。也可以在下面的安装命令后加上 `--runtime-image FILE`，直接指定镜像归档。
+**1. 在宿主机安装。** 在产品目录 `rx-met-v<版本>/` 内解压所选应用包，进入含 `install.sh` 的目录。若本机没有匹配的镜像，离线安装前先把 `rx-quant-env-<环境版本>/` 放在产品目录旁。
 
 ```bash
 ./install.sh
 ```
 
-安装完成后，记下安装器打印的应用目录和镜像标签。在宿主机上创建一个可写的工作目录，将下面命令中的示例路径和镜像标签换成实际值。
+默认复用本机匹配的镜像。没有时，安装器查找随附的归档和缓存。加载归档需要 `gzip`，离线安装不需要宿主机 Python 或编译器。
 
-如果只运行[最小示例](#运行最小示例)，可以删去挂载 `/models` 和 `/datasets` 的两行。使用 CPU 包时还需去掉 `--gpus device=0`。
+- 要指定归档，使用 `./install.sh --runtime-image /实际路径/runtime.docker.tar.gz`。即使已有匹配镜像，安装器也会加载该文件。
+- 禁止下载时加 `--offline`。只有发布方配置了 HTTPS 地址且本地没有匹配镜像或归档时，安装器才会尝试用 `curl` 下载。
 
-```bash
-RUNTIME_IMAGE='替换为安装器启动命令中的镜像版本标签'
-docker run --gpus device=0 --rm -it --pull=never \
-  --shm-size=2g \
-  --user "$(id -u):$(id -g)" \
-  -e HOME=/tmp \
-  -e USER="$(id -un)" \
-  -e LOGNAME="$(id -un)" \
-  -e PYTHONPATH=/opt/rx-met/python \
-  -v /path/to/installed-version:/opt/rx-met:ro \
-  -v /path/to/workspace:/workspace \
-  -v /path/to/models:/models:ro \
-  -v /path/to/datasets:/datasets:ro \
-  -w /workspace \
-  "$RUNTIME_IMAGE" bash
-```
-
-应用、模型和数据目录都以 `:ro` 只读挂载。请把代码和输出放在可写的工作目录中。`--user` 指定容器内的用户身份，PyTorch 使用 `USER` 和 `LOGNAME` 初始化缓存目录。
-
-如果访问 CIFS 或 NFS 上的数据需要额外的用户组权限，可在同一条 Docker 命令中加入 `--group-add "$(stat -c '%g' /path/to/datasets)"`，让容器内的非 root 用户也能以数据目录所属组的身份访问文件。
-
-进入容器后，用下面的命令检查 Python 能否加载项目包和依赖。
+**2. 启动容器。** 安装器会打印安装目录和适用于该变体的 `docker run` 命令。在宿主机创建工作目录，再按下表替换命令中的路径，执行修改后的命令。
 
 ```bash
-python3 -c "import torch, aimet_torch, aimet_onnx, quant_gru, quant_lstm; print(torch.__version__, torch.version.cuda)"
+mkdir -p "$HOME/rx-met-user"
 ```
 
-命令正常退出且输出的版本与所选镜像一致，说明基础环境可用。CPU 版的 CUDA 版本显示为 `None`。如果导入失败，请分别检查提供第三方依赖的 runtime 和挂载到容器的应用目录。
+| 命令中的挂载项 | 首次运行怎样填 |
+| --- | --- |
+| `/workspace` | 把 `/path/to/workspace` 换成 `$HOME/rx-met-user`，保留双引号和写权限。代码和输出都保存在这里。 |
+| `/models`、`/datasets` | 最小示例可以删除这两行。运行自己的模型时，换成宿主机上对应的目录，保留 `:ro`。 |
+| `/opt/rx-met` | 使用安装器填好的应用目录，保持只读。保留 `PYTHONPATH=/opt/rx-met/python`。 |
+
+CUDA 命令默认使用 `--gpus device=0`，CPU 命令不带该参数。保留 `--user`、`USER` 和 `LOGNAME`。容器启动后应位于 `/workspace`。
 
 ## 运行最小示例
 
-在容器的 `/workspace` 目录运行以下命令。示例创建一个 PyTorch 线性层，在 CPU 上用随机输入校准并导出模型，无需训练或下载数据。
-
-随机输入只能用来检查接口。正式校准时，请选用能代表实际输入分布的样本，并按部署时的方式预处理。
+在容器中执行下面的命令。这里显式选择应用包中的 `base_config.json`，在 CPU 上用 8 批随机数据校准一个线性层。正式校准请换成有代表性的样本，并使用与部署时相同的前处理。
 
 ```bash
 python3 - <<'PY'
@@ -100,17 +70,17 @@ for key in ("onnx", "encodings"):
 PY
 ```
 
-若导入 `rx_quant` 时报错，先确认容器挂载了与本文档同版本的应用目录，并检查 `PYTHONPATH` 是否包含 `/opt/rx-met/python`。
-
 ### 怎样判断成功
 
-校准报告应显示 8 个批次。最后两行会打印 `demo.onnx` 和 `demo.json` 的实际路径。部署时，请把这次导出的两个文件一起交给编译器。要重载模型或继续训练，请看[权重与编码恢复](reference/export.md#权重和编码恢复)。
+校准报告显示 8 个批次，脚本检查两个文件都非空，并打印它们的路径。示例生成的 `demo.onnx` 和 `demo.json` 要配套使用。这个检查只验证接口和导出流程，不评估模型精度。
+
+接入自己的模型可查 [Python API](reference/api.md)。要修改位宽并验证覆盖效果，请看 [JSON 配置](reference/quant_config.md)。
 
 ## 运行完整示例
 
-上面的 Python 示例只传入了 JSON1。下面的 KWS 和 ONNX 脚本都要求显式传入 `--base-config`。只有需要节点例外时才传 `--node-override-config`。见[如何选择配置文件](reference/configuration.md#使用随包示例)。
+上面的 Python 示例只传入了 JSON1。下面的 KWS 和 ONNX 脚本都要求显式传入 `--base-config`。只有需要节点例外时才传 `--node-override-config`。见[如何选择配置文件](reference/quant_config.md#使用随包示例)。
 
-如果已按发布包 README 在宿主机复制了示例，进入容器后直接切换到 `/workspace` 即可。否则请执行以下命令，把示例复制到可写目录。这里的路径与[示例说明](../examples/README.md)一致。
+如果尚未复制示例，请在容器内执行以下命令。已复制的用户直接进入 `/workspace`。
 
 ```bash
 cp -a /opt/rx-met/examples /workspace/
@@ -123,21 +93,25 @@ cd /workspace
 | CPU/CUDA 上只做 KWS 校准与 PTQ | [固定检查点 PTQ](../examples/README.md#从浮点检查点运行-ptq)，需要与 GRU 或 LSTM 类型匹配的浮点检查点和数据 |
 | 对已有 ONNX 模型做 PTQ | [量化已有 ONNX 模型](../examples/README.md#onnx-ptq量化已有模型)，准备静态 ONNX 和匹配的校准样本 |
 
-完整的 KWS 示例默认先训练浮点模型 1 个 epoch，再做 1 个 epoch 的 QAT。这个设置用于演示流程，无法据此判断充分训练后的精度。
-
-示例会重新加载导出的模型，用验证数据运行推理。KWS 还会比较重载前后的输出。要查找这些结果，请看[运行目录与日志](reference/runtime.md)。
+完整 KWS 示例默认先训练浮点模型 1 个 epoch，再做 1 个 epoch 的 QAT。示例会重载模型并评估分类精度。PTQ-only 有标签时才报告各阶段的精度。**重载成功不保证输出逐元素一致。** 要做数值回归，需保留同一批输入的参考输出并[显式比较](guides/pytorch.md#7-严格恢复并比较结果)。
 
 ## 常见问题（FAQ）
 
-以下条目适用于当前应用包与其匹配的公共 runtime。
-
 ### 镜像和运行环境
+
+导入失败时，先核对挂载的应用版本和 `PYTHONPATH`，再在容器中检查依赖。命令应打印与所选镜像匹配的 PyTorch 和 CUDA 版本，CPU 版的 CUDA 版本显示为 `None`。
+
+```bash
+python3 -c "import torch, aimet_torch, aimet_onnx, quant_gru, quant_lstm; print(torch.__version__, torch.version.cuda)"
+```
 
 | 现象 | 可能的原因 | 排查方法 |
 | --- | --- | --- |
 | `import quant_gru` 失败 | 应用挂载或 Python 搜索路径不正确 | 按应用包 README 检查只读挂载与 PYTHONPATH，并运行 install.sh 自检 |
 | `libpymo` 或 QuantGRU 报 CUDA 动态库缺失 | 镜像归档损坏，或容器中的 Torch/CUDA 包被替换 | 执行 `python3 -m pip check`，使用应用包指定的公共 runtime 并保留其固定 Torch/CUDA 依赖 |
 | CUDA runtime 中 `torch.cuda.is_available()` 为 `False` | 容器缺少 GPU 映射，或宿主机驱动、Container Toolkit 异常 | 检查 Docker 的 GPU 参数（如 `--gpus all`）、宿主机的 `nvidia-smi` 输出和 Container Toolkit，再核对驱动版本是否满足镜像要求。CPU 版返回 `False` 属于正常情况 |
+
+CIFS/NFS 目录需要额外组权限时，在启动命令中加入 `--group-add "$(stat -c '%g' /path/to/datasets)"`，使用实际数据目录的路径。
 
 ### PyTorch 量化和重载
 
@@ -154,10 +128,9 @@ cd /workspace
 | 找不到 `CUDAExecutionProvider` | 选用了 CPU runtime，或 CUDA 运行环境不兼容 | 在 CPU 上使用 `--device cpu`。在 GPU 上检查 runtime 与宿主机驱动是否兼容 |
 | 校准样本无法加载 | NPY/NPZ 的输入名、shape、dtype 或数值不符合模型要求 | 按 [ONNX 输入要求](guides/onnx.md#量化自己的-onnx-模型)生成数据。多输入模型建议每份样本保存为一个 NPZ 文件，用完整输入名作键 |
 
----
-
 ## 卸载与回滚
 
-每个版本都安装在独立目录中。升级时，挂载新版本的目录，按该版本的 manifest 选择 runtime 并启动新容器。回滚时，换回旧目录和与之匹配的 runtime。
+应用默认安装在 `$HOME/.local/share/rx-met/` 下，各版本各有一个目录。使用 `--prefix` 时，以安装器打印的路径为准。
 
-卸载前先确认没有容器仍在使用该版本的目录。工作目录、数据和输出通过独立挂载保存。
+- **回滚**时，重新挂载旧版本目录，使用该版本 `manifest.json` 指定的 runtime 启动新容器。
+- **卸载**时，先确认没有容器在使用该版本，再移除对应的安装目录。其余版本、挂载的工作目录和数据可以保留。其他应用可能仍在使用公共 runtime 镜像。

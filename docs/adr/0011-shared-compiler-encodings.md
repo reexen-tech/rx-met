@@ -1,4 +1,4 @@
-# 统一编译器编码处理与导出入口名称
+# 0011 统一编译器编码处理与导出入口名称
 
 - 状态：已接受
 - 日期：2026-10-20
@@ -9,7 +9,10 @@
 
 ## 决策
 
-两个前端的导出函数都命名为 export_onnx_json，分别放在 aimet_torch.rx_export 和 aimet_onnx.rx_ptq 中。为兼容已有调用，Torch 沿用原参数和默认值，仍返回由两个字符串路径组成的元组。ONNX 返回包含 onnx、encodings 和 coverage 的字典。旧接口 export_onnx_compiler_artifacts 保留原参数，仍返回字典。
+两个前端的导出函数统一命名为 `export_onnx_json`，保留各自的调用约定。
+
+- `aimet_torch.rx_export` 沿用原参数和默认值，仍返回两个字符串路径组成的元组。
+- `aimet_onnx.rx_ptq` 返回包含 `onnx`、`encodings` 和 `coverage` 的字典。旧接口 `export_onnx_compiler_artifacts` 保留原参数，仍返回字典。
 
 `aimet_common.compiler_encodings` 负责公共编码格式和纯数据校验，不导入 Torch 或 ONNX Runtime。两个前端分别负责导出模型、映射节点和转换各自的量化网格，共用的部分调用公共实现。当时只有 Torch 路径处理 GRU/LSTM 的特殊规则。
 
@@ -19,7 +22,9 @@
 以上记录该决策形成时的接口和分工。后续 ONNX PTQ 已支持独立的 GRU/LSTM 原生适配，
 导出接口也加入了 `onnx_shapes` 报告；当前行为见 [ONNX PTQ 编译器产物](../guides/onnx.md)。
 
-2026-10-21 更新了零点约定。新导出的文件统一采用 `schema_version=4`。普通算子不再沿用旧的加性约定，所有记录都按 `real=scale*(q-zero_point)` 解释零点。
+## 2026-10-21 零点约定与旧文件迁移
+
+新导出的编译器文件统一采用 `schema_version=4`。普通算子不再沿用旧的加性约定，所有记录都按 `real=scale*(q-zero_point)` 解释零点。
 
 Torch 原生量化器的内部 offset 取反。原始 AIMET 编码使用索引域，按目标整数下界计算 `qmin-offset`。原生 GRU/LSTM 已使用标准零点，保留原值。转换只改变编码的表示方式，实际 scale、整数网格和量化计算都不变。
 
@@ -29,6 +34,8 @@ Torch 原生量化器的内部 offset 取反。原始 AIMET 编码使用索引�
 
 Torch 先规范化编译器编码，再恢复内部网格。原始阶段文件的 additive offset 保持不变。公共模块统一校验普通算子和原生算子的 dtype、数值、数组、整数域及实数范围。循环算子的专用字段和容器仍由算子库维护，独立阶段文件继续使用 schema 3。
 
+## 整数符号与原始编码
+
 支持 INT 和 UINT 后，`aimet_common.quantization_grid.IntegerGrid` 会显式记录 dtype、整数范围、scale 和标准零点。各框架分别记录符号，默认使用 INT。选择对称量化不会改变符号。
 
 公共模块负责转换源 offset 和校验网格，前端负责读写原生量化器。重载普通算子的编译器编码时，工具按 dtype 和实际范围恢复整数域，不从 `is_symmetric` 推断。遇到尚不支持的模式会报错。
@@ -36,15 +43,13 @@ Torch 先规范化编译器编码，再恢复内部网格。原始阶段文件�
 Torch 原始 legacy 格式恢复官方的 offset_internal+qmin，携带 offset_domain、signed
 和整数范围，INT32 平移使用 int64。普通 RX 导出由显式源元数据转换，旧 RX 目标域
 offset 继续保留兼容。ONNX 原始文件保存 signed，严格重载先检查符号冲突。
-JSON2 的 *_signed 配置与 *_symmetric 分别应用，共享量化器的冲突在修改前检测。
+JSON2 的 `*_signed` 配置与 `*_symmetric` 分别应用，共享量化器的冲突在修改前检测。
 
-2026-10-21 编码格式更新：普通层记录保留源量化器的 enc_type，原生算子接口为全部
-整数记录生成 n，并将顶层 input/output 统一为端口编号字典。内部量化点的 output
-继续使用单元素列表；加载端兼容旧列表及缺少 n 的文件。n 使用已有舍入指数规则，
-不改变 scale 或实际整数网格。
+## 2026-10-21 端口结构与指数
 
-ONNX Po2 工作流要求 scale 和 n 严格匹配。Torch 既有导出仍允许 affine scale，保留
-其舍入指数行为，避免迁移入口时改变已有导出前提。
+普通层记录保留源量化器的 `enc_type`。原生算子接口为全部整数记录生成 `n`，将顶层 `input` 和 `output` 统一为端口编号字典。内部量化点的 `output` 继续使用单元素列表。加载端兼容旧列表及缺少 `n` 的文件。
+
+`n` 沿用已有的舍入指数规则，不改变 scale 或实际整数网格。ONNX Po2 工作流要求 scale 和 `n` 严格匹配。Torch 导出仍允许仿射网格，以兼容已有调用。
 
 ## 验证
 

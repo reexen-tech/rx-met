@@ -40,7 +40,7 @@
 
 ### Upgrade notes
 
-- 从 1.2.0 升级时，请先核对[量化配置](docs/reference/configuration.md)。未知字段由告警改为报错，未知算子类型也会阻止加载。合法规则未匹配节点时会告警并继续。只改位宽不会重新启用已关闭的量化点。
+- 从 1.2.0 升级时，请先核对[量化配置](docs/reference/quant_config.md)。未知字段由告警改为报错，未知算子类型也会阻止加载。合法规则未匹配节点时会告警并继续。只改位宽不会重新启用已关闭的量化点。
 - GRU/LSTM 的 RX 配置统一使用 `operator_config.bias`，旧键 `bias_ih`、`bias_hh`、`bw`、`br` 会报错。两路偏置各自计算 scale，阶段文件和编译器 JSON 仍用单条 `.bias` 编码。若旧文件把偏置拆成 `.bias_ih` 和 `.bias_hh`，请用原模型和统一配置重新生成编码。
 - PyTorch 的 `load_quantizer_encodings()` 默认锁定导入网格。如需重新校准，加载时显式传入 `allow_overwrite=True`。恢复混合量化阶段前，请先应用保存时的量化点配置。
 - 从源码构建混合量化 CUDA 支持时，需重新编译对应的 QuantGRU 或 QuantLSTM 扩展。直接链接 QuantGRU 的项目请将 `libgru_quant_shared.so` 改为 `libquant_gru_shared.so`。
@@ -75,7 +75,7 @@
 
 ### Upgrade notes
 
-- 从 1.1.2 升级时，按随包模板迁移旧配方。新版分别处理端口启停和位宽，迁移后请核对生效值。 [随包配置示例](docs/reference/configuration.md#使用随包示例)
+- 从 1.1.2 升级时，按随包模板迁移旧配方。新版分别处理端口启停和位宽，迁移后请核对生效值。 [随包配置示例](docs/reference/quant_config.md#使用随包示例)
 - ONNX PTQ 标准流程要求 bias 对齐。带非单位 Gemm 系数的旧 ONNX 产物需要重新校准并导出。PyTorch 静态 MatMul 改用逐通道权重网格时需要重新校准。
 - 恢复采用浮点循环层的旧阶段时，先应用量化禁用配置。LSTM Po2 使用配套的原生扩展。
 
@@ -144,7 +144,7 @@
 - **自动运行记录**：自动写入 `run.log` 和 `run.json`，记录详细日志、运行状态、版本、配置快照和产物 SHA-256，无需用户初始化 logger。`verbose` 只控制终端详细程度；失败保留日志和中间文件，成功清理临时工作目录。
 - **ONNX PTQ 验证**：报告完整验证集上 FP32、PTQ、Po2 和恢复后的 Top-1 与输出误差；导出补全中间张量的 shape/dtype，并检查恢复后的量化输出和编译器编码。
 - **公共运行环境**：提供可复用的 `rx-quant-env` `202610`，支持 `cpu`、`cu118`、`cu126`、`cu130`，以及独立的环境构建、验证、加载和离线导出命令。
-- **Bias 编码说明**：补充普通层 INT32 乘积 scale 对齐与原生 GRU/LSTM 低位宽 bias 编码的差异及部署约束，见[Bias 编码差异](docs/explanation/bias.md#bias-编码差异)。
+- **Bias 编码说明**：补充普通层 INT32 乘积 scale 对齐与原生 GRU/LSTM 低位宽 bias 编码的差异及部署约束，见[Bias 编码差异](docs/explanation/quantization.md#bias-编码差异)。
 
 ### Changed
 

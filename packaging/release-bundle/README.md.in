@@ -99,4 +99,4 @@ $HOME/rx-met-user/output/quick_start_kws/gru/<execution-id>/
 
 示例数据下载、CPU 用法、LSTM 和自定义 ONNX 模型量化见[示例文档](examples/README.md)。
 
-[量化 JSON 配置](docs/reference/configuration.md)包含完整示例、字段、算子名和验证方法。随包文件为 [基础规则](examples/config/base_config.json) 和 [节点例外](examples/config/node_override_config.json)。
+[量化 JSON 配置](docs/reference/quant_config.md)包含完整示例、字段、算子名和验证方法。随包文件为 [基础规则](examples/config/base_config.json) 和 [节点例外](examples/config/node_override_config.json)。

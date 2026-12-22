@@ -28,14 +28,14 @@ from release import delivery, environment_archives
 BUNDLE_DOCS = (
     'README.md',
     'getting-started.md',
-    'explanation/bias.md',
+    'explanation/quantization.md',
     'explanation/onnx.md',
     'guides/onnx.md',
     'guides/pytorch.md',
     'guides/recurrent.md',
     'reference/api.md',
     'reference/compiler.md',
-    'reference/configuration.md',
+    'reference/quant_config.md',
     'reference/export.md',
     'reference/runtime.md',
 )

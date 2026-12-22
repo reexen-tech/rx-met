@@ -32,6 +32,4 @@ eval Conv→BN 遵守 Torch 的源参数域：Conv 参数先 QDQ，BN 以浮点�
 
 使用相同固定网格的真实 Torch QuantSim 参考，并覆盖 native 共享分支、纯移动链、
 真实生产者域、GELU 两公式、共享字面量和 ConvBN 源参数域。Po2、导出和重载
-分别验证；不能被旧编译器表达的域需要可复现的拒绝回归。
-
-本次不修改一般 JSON2 优先级、InstanceNorm alias 或 LSTM 旧字段兼容策略。
+分别验证。导出拒绝场景分别见[共享常量](../../tests/onnx/test_scalar_constants.py)和 [Conv→BN](../../tests/onnx/test_conv_bn.py) 回归测试。

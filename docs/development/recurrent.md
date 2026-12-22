@@ -21,16 +21,23 @@
 
 ## 实现归属与统一接入
 
-rx-met 从 `operators/quant-lstm/` 构建 LSTM 算子包。该目录下的 `pytorch/lstm_aimet.py` 集中处理与框架的交互，不依赖 AIMET 本身。
+rx-met 从 `operators/quant-lstm/` 构建 LSTM 算子包。独立导入算子无需安装 AIMET。
+使用含 `defaults` 或 `op_type` 的整网配置，或用 `is_quantized` 控制内部量化点时，
+`load_bitwidth_config()` 需要 `aimet_common`。
+
+LSTM 与框架的接口集中在 [lstm_aimet.py](../../operators/quant-lstm/pytorch/lstm_aimet.py)。
 
 - `load_bitwidth_config()` 解析 `LSTM_config`，与 GRU 使用同名配置入口。
 - `calibration_context()` 管理收集、完成校准、锁定及异常恢复。
 - `validate_po2()` 预检策略和当前状态；`enable_po2()` 负责本算子的 scale 转换与数值审计。
-- `export_quant_params_to_aimet_format()` / `load_quant_params_from_aimet_format()`
-  负责编码，工具包不解析 h/c 状态、内部算子和门顺序。
+- `export_quant_params_to_aimet_format()` 和 `load_quant_params_from_aimet_format()`
+  负责导出和恢复编码。
 - `normalize_quant_lstm_onnx()` 负责节点及参数命名，共享 initializer 安全复制。
 
-GRU 和 LSTM 统一在 `src/aimet_torch/native_recurrent.py` 注册。模型准备、ConnectedGraph、QuantSim 包装、配置与 Po2 转换、阶段参数管理、校准和导出都会读取注册信息或调用公共接口。新增同类算子时，无需在这些位置逐一添加类型分支。
+GRU 和 LSTM 在 [native_recurrent.py](../../src/aimet_torch/native_recurrent.py) 注册。
+模型准备、ConnectedGraph、QuantSim 包装、配置、校准、Po2 转换、阶段参数管理和导出共用注册信息或算子接口。
+常规调用由注册模块分发，算子处理 h/c 状态、内部量化点和门顺序。
+关闭部分量化点时，[混合前向](../../src/aimet_common/rx_mixed_recurrent.py)也会解析内部编码、处理状态并重排门参数。
 
 GRU 通过 `calibration_context()` 管理校准，通过 `enable_po2()` 转换 scale。`aimet_configure()` 专用于定点执行，PTQ 流程不调用它。原生算子用 `owns_quantization=True` 声明自己负责量化，通用配置会跳过这些模块，避免重复量化。
 
@@ -38,10 +45,9 @@ QuantLSTM 的 `load_quant_config()`、`percentile_value`、量化参数锁和模
 
 ## 编码与升级
 
-循环层的端口编码、双向参数排列、h/c 状态网格、bias 合并和原生格式区别见
-[循环算子编码接口](../../operators/quant-lstm/docs/aimet_integration.md#编码与-onnx)。
-
-如果旧版算子库对编码的解释不同，单独替换 JSON 无法保证结果一致。升级源码或迁移旧版 LSTM 窄范围编码前，请核对 [LSTM 升级说明](../../operators/quant-lstm/docs/installation.md#21-升级已有安装)和[编码兼容性](../../operators/quant-lstm/docs/aimet_integration.md#编码与-onnx)。
+若新旧算子库对编码的解释不同，单独替换 JSON 无法保证结果一致。
+升级源码或迁移旧版 LSTM 窄范围编码前，先查 [LSTM 升级说明](../../operators/quant-lstm/docs/installation.md#21-升级已有安装)，
+再按[循环算子编码接口](../../operators/quant-lstm/docs/aimet_integration.md#编码与-onnx)核对端口编码、双向参数排列、h/c 状态网格、bias 合并和原生格式差异。
 
 相关实现见 [普通层 bias 对齐](../../src/aimet_torch/utils_rx.py)、
 [ONNX bias 对齐](../../src/aimet_onnx/rx_ptq/po2.py)、

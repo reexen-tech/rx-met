@@ -1,19 +1,12 @@
 # rx-met 系统架构
 
-rx-met 从 PyTorch 模型或已有的 ONNX 模型开始量化。下文沿这两条路径说明各模块如何传递模型、配置和编码，再介绍原生库、运行环境和应用包的构建关系。安装与运行见[用户指南](../getting-started.md)，配置字段见[量化配置](../reference/configuration.md)，设计取舍见[架构决策](../adr/)。
+[PyTorch 流程](#4-pytorch-量化流程) · [ONNX 流程](#5-onnx-ptq-流程) · [循环层](#6-quantgru--quantlstm-集成) · [制品关系](#10-制品关系) · [架构决策](#13-架构决策)
 
 ## 1. 目标与范围
 
-rx-met 面向 Linux x86_64 CPU 和 NVIDIA GPU 上的小模型量化，目标包括：
+rx-met 在 Linux x86_64 上量化小模型。PyTorch 模型可以做 PTQ 或 QAT，已有 ONNX 模型可以直接做 PTQ。两端共享[配置规则](../reference/quant_config.md)、量化算法、Power-of-2 转换和编译器编码格式。
 
-- 为 PyTorch 模型提供 PTQ、QAT、混合精度、Power-of-2 和 ONNX 导出流程。
-- 为已有 ONNX 模型提供直接 PTQ 和编译器制品导出流程。
-- 通过 QuantGRU / QuantLSTM 提供可校准、可训练的量化循环算子。
-- 复用共享量化算法和配置，保持 PyTorch、ONNX 与部署制品的一致性。
-- 通过版本化 Docker 镜像提供可复现的构建和运行环境。
-
-发布变体包括 `cpu`、`cu118`、`cu126` 和 `cu130`。CPU 支持校准与 PTQ，浮点训练和
-QAT 使用 CUDA。大模型量化由其他项目负责。
+CPU 和 CUDA 都支持校准与 PTQ。浮点训练和 QAT 需要 CUDA。四个发布变体的驱动与依赖要求见[安装指南](../getting-started.md)。大模型量化由其他项目负责。
 
 ## 2. 系统上下文
 
@@ -92,13 +85,16 @@ flowchart LR
 3. `compute_encodings` 使用代表性数据收集激活范围，参数编码从模型权重和偏置计算。
 4. 目标后端需要累加器编码时，启用 bias 对齐。整网接口会自动完成对齐，无需再手动调用 `align_bias_scale()`。普通 Conv/Linear 的 bias 默认使用 INT32，scale 按 `Sb = Sx * Sw` 计算。
 5. Power-of-2 按目标后端要求选用。转换后按需重新对齐 bias，再评估。省略转换时沿用 affine PTQ 网格。
-6. KWS 的 QAT 阶段冻结最终选定的量化参数和 BatchNorm 状态；只做 PTQ 时直接导出。
+6. KWS 的 QAT 阶段冻结最终选定的量化参数和 BatchNorm 状态。`--ptq-only` 从浮点检查点开始，跳过浮点训练和 QAT，支持 CPU 和 CUDA。
 7. KWS 在导出前将 QuantSim 模型切换到 CPU 和 eval 模式，导出器以 CPU 上的浮点模型生成 ONNX 图。
 8. 重载流程使用相同的模型准备参数、配置文件、默认位宽和量化方案。
 
-KWS 的 `--ptq-only` 模式从浮点检查点开始，跳过浮点训练和 QAT，支持 CPU 和 CUDA。`export_onnx_json()` 只返回 ONNX 和编码的路径，KWS 示例另行保存主权重。
+`export_onnx_json()` 返回 ONNX 和编码的路径。KWS 另存的主权重检查点不含 QuantSim 内部状态。
+重载时，先加载主权重，再创建 QuantSim 并加载编译器编码。
 
-主权重检查点不含 QuantSim 的内部状态。重载时，先加载主权重，再创建 QuantSim 并加载编译器编码。PTQ-only 模式会将重载结果与导出前保存在内存中的最终输出比较，把评估指标和恢复误差写入元数据。
+KWS 在重载后重新评估模型。完整训练流程打印各阶段分类精度。
+`--ptq-only` 在内存中保留各阶段的输出，有标签时才将分类精度写入元数据。
+两个流程都不逐元素比较重载前后的输出，也不记录逐元素恢复误差。
 
 QuantGRU 和 QuantLSTM 与普通层在同一次 `compute_encodings` 调用中校准。循环层按 `GRU_config` 或 `LSTM_config` 中的位宽和粒度设置，自行收集内部算子的取值范围。
 
@@ -106,13 +102,17 @@ QuantGRU 和 QuantLSTM 与普通层在同一次 `compute_encodings` 调用中校
 
 ## 5. ONNX PTQ 流程
 
-[ONNX 示例](../../examples/quick_start_onnx_ptq.py)和 [ONNX PTQ 库](../../src/aimet_onnx/rx_ptq/)共用校准与导出逻辑。示例默认在 `output/quick_start_kws/<gru|lstm>/` 下查找最近一次成功导出的 ONNX 文件。`--rnn-type` 默认为 `gru`。也可以用 `--model` 指定模型，用 `--calib-dir` 指定预处理好的样本。省略校准目录时，标准 KWS 模型可以直接从 Speech Commands 抽样并提取 MFCC。
+[ONNX 示例](../../examples/quick_start_onnx_ptq.py)和 [ONNX PTQ 库](../../src/aimet_onnx/rx_ptq/)共用校准与导出逻辑。
+示例可以自动查找完整 KWS 训练流程导出的模型。使用 `--ptq-only` 导出的模型时，需用 `--model` 显式指定。
+模型路径和样本准备见 [ONNX PTQ 指南](../guides/onnx.md)。
 
-KWS 示例从 `examples/common/kws_model.py` 加载模型、图准备和检查点定义。输入维度、类别数、数据加载和 MFCC 前处理由 `examples/common/kws_data.py` 提供。ONNX 示例直接复用这个数据模块，两个示例分别组织自己的量化步骤。
+KWS 的模型、图准备和检查点定义在 `examples/common/kws_model.py`。
+两个示例共用 `examples/common/kws_data.py` 中的数据加载和 MFCC 前处理。
+ONNX 示例可直接使用预处理好的样本，也可为标准 KWS 模型从 Speech Commands 提取 MFCC。
 
 CPU 和 CUDA 验证脚本会调用量化库，保存各阶段的输出。ONNX 验证脚本通过 `run_onnx_ptq(on_evaluation=...)` 获取这些结果。
 
-下图展示示例和 `run_onnx_ptq()` 的执行顺序。校准后，普通层 bias 对齐和 Po2 转换可以分别开关。示例在 `compute_encodings()` 中读取配置并执行转换。关闭 Po2 的方法见 [ONNX PTQ](../guides/onnx.md)。两种调用方式都支持导出与恢复。
+示例和 `run_onnx_ptq()` 都在 `compute_encodings()` 中执行校准后的转换。普通层 bias 对齐和 Po2 转换可以分别开关。
 
 ```mermaid
 flowchart LR
@@ -138,7 +138,7 @@ flowchart LR
 
 `run_onnx_ptq()` 提供端到端接口，先校准启用的 bias，默认随后执行累加器对齐。目标后端采用独立
 bias 网格时传入 `align_bias_scale=False`，需要 affine PTQ 时传入 `enable_po2=False`。
-metadata 只记录实际执行的评估阶段，恢复验证比较导出前最终量化状态的输出。
+metadata 只记录实际执行的评估阶段。
 
 `CompilerEncodingConverter` 将每个启用的量化器映射到节点输入、输出或参数，生成 `schema_version: 4` 的编码。所有算子都用 `real = scale * (q - zero_point)` 还原实数。导出时，工具既检查是否漏掉了量化器，也检查编码中有没有找不到对应图对象的键。
 
@@ -161,9 +161,9 @@ QuantGRU 位于 [`operators/quant-gru`](../../operators/quant-gru/)，通过
 - MinMax、SQNR 和 Percentile 校准。
 - per-tensor、per-gate 和 per-channel 权重、偏置量化。
 
-QuantGRU 的 CUDA `quant_storage_dtype` 选择独立的 FP32 或 INT32 载体计算路径；CPU
-目前仍使用整数核心。激活采用真实函数还是 PWL 由构建开关 `USE_REAL_ACTIVATION` 决定，
-与载体选择分开。执行边界与替代旧共享前向方案的理由见
+QuantGRU 开启全部量化点时，CUDA 按 `quant_storage_dtype` 选择 FP32 或 INT32 载体，CPU 使用整数核心。
+这条路径的激活函数由构建开关 `USE_REAL_ACTIVATION` 选择真实函数或 PWL，与载体选择分开。
+关闭部分量化点后，混合前向使用真实门函数。执行边界与设计理由见
 [GRU 独立 carrier 决策](../adr/0007-gru-independent-carriers-and-activation.md)。
 
 `GRU_config` 和 `LSTM_config` 在 JSON1 中定义类型规则。构造器按 JSON2 的 `layer_name_config` 覆盖指定实例，并把合并后的配置交给对应算子。Python 接口调用原生扩展，扩展再
@@ -283,8 +283,7 @@ flowchart LR
 
 - [ADR 0001：使用独立的 ONNX PTQ 编译器适配器](../adr/0001-direct-onnx-ptq-compiler-adapter.md)
 - [ADR 0002：输出使用真实 Power-of-2 scale 的编译器 encodings](../adr/0002-compiler-native-encodings-and-po2.md)
-- [独立 runtime 与应用 bundle](../adr/0003-runtime-and-application-bundles.md)
-- [统一编译器编码处理与导出入口名称](../adr/0003-shared-compiler-encodings.md)
+- [ADR 0003：独立 runtime 与应用 bundle](../adr/0003-runtime-and-application-bundles.md)
 - [ONNX 全连接的单一输出量化边界](../adr/0004-onnx-linear-quantization-boundary.md)
 - [GRU carrier 共用整数目标前向（已被 0007 替代）](../adr/0005-gru-shared-integer-forward.md)
 - [FX 展开模块的参数量化归属](../adr/0006-fx-parameter-quantization.md)
@@ -292,5 +291,6 @@ flowchart LR
 - [ONNX 输入与复合表达式的量化域归属](../adr/0008-onnx-quantization-domain-ownership.md)
 - [显式量化配置与旧编码的有效状态](../adr/0009-explicit-quantization-overrides.md)
 - [静态 MatMul 的权重角色与内部规范化](../adr/0010-static-matmul-weight-roles.md)
+- [ADR 0011：统一编译器编码处理与导出入口名称](../adr/0011-shared-compiler-encodings.md)
 
 新增模块或改变公开接口时，应同步更新本文档。非显然的设计取舍通过新 ADR 记录。

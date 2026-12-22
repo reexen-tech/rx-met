@@ -13,15 +13,17 @@ PyTorch 的 `nn.Linear` 算完 `xW+b` 后只量化一次输出，RX 导出器将
 
 ## 决策
 
-创建 QuantSim 前，ONNX PTQ 先识别可以安全合并的常量全连接计算。二维输入转换为 Gemm，高维静态输入依次经过 Reshape、Gemm 和 Reshape。两端的 Reshape 只改变形状，不增加量化点。整个全连接层只有一个输出网格，由最终输出量化器管理。
+创建 QuantSim 前，ONNX PTQ 将可安全合并的 MatMul 和 Add 转为 Gemm。整个全连接层只在加完 bias 后量化一次输出。
+
+二维输入直接进入 Gemm。高维静态输入先展平，经过 Gemm 后再用 Reshape 恢复形状。首版用 Reshape 展平。[现行实现](../../src/aimet_onnx/rx_ptq/linear.py)在输入直接来自 Reshape 时改用 Flatten，避免 ONNX Runtime 将两个形状变换合并。两端的形状变换均不增加量化点。
 
 首版只合并标准 ONNX 域中的 FP32 计算。输入的各维度必须是固定的正整数，权重和 bias 必须是形状分别为 `[K,N]` 和 `[N]` 的 initializer。中间结果不能分给其他分支，也不能作为模型输出。
 
 如果无法确认这些条件，工具会保留原图的计算方式。目标后端不支持时，导出会报错。不能通过改写 JSON 或强行统一 scale 绕过检查。
 
-规范图、原节点别名和形状映射保存在 ONNX metadata 中。输入、参数和最终输出的
-配置映射到实际量化器，导出、重载和验证共同使用规范图。显式内部端口配置、
-不可等价保留的 supergroup 与共享 bias 累加器网格冲突在修改前拒绝。
+ONNX 的 `model.graph` 保存规范图，`metadata_props` 保存映射版本和分组信息，包括原节点别名和形状映射。导出、重载和验证使用同一张规范图。
+
+输入、参数和最终输出的配置映射到实际量化器。显式内部端口配置、不可等价保留的 supergroup 与共享 bias 累加器网格冲突在修改前拒绝。
 
 全连接边界不依赖 Po2；bias 校准遵守已有配置，启用乘积 scale 对齐时继续满足
 `Sb = Sx * Sw`，保留显式关闭 bias 的设置。

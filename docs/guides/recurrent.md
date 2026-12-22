@@ -1,19 +1,10 @@
 # 接入 QuantGRU 和 QuantLSTM
 
-QuantGRU 和 QuantLSTM 负责循环层内部的量化。AIMET 管理模型的其余部分，并提供统一的校准、QAT 和整模型导出接口。下面按替换、校准、导出和恢复的顺序说明它们如何配合。算子自身的字段、编码布局和方法含义见各自的接口参考。
-
-| 当前任务 | 阅读入口 |
-| --- | --- |
-| 在已安装的 rx-met 中接入自己的模型 | [PyTorch 模型量化](pytorch.md)，循环层要求见下文 |
-| 运行 KWS | [运行示例](../../examples/README.md) |
+要从 PyTorch 模型导出 GRU 或 LSTM 的门内编码，请在加载浮点权重后、调用 `prepare_model()` 前替换循环层。已有 ONNX 模型可直接使用 [ONNX PTQ 的原生适配](onnx.md#gru--lstm-原生适配)，无需手动替换。
 
 ## 使用与配置
 
-应用包已包含与运行环境匹配的算子 wheel，无需另行编译。要通过 PyTorch 量化 GRU 或 LSTM 并导出编译器所需的内部编码，请先将 `torch.nn.GRU` 或 `torch.nn.LSTM` 分别替换为 `QuantGRU` 或 `QuantLSTM`。`prepare_model()` 会保留已经替换好的循环层，但不会替你执行替换。
-
-对普通 GRU/LSTM，AIMET 默认只在算子的调用边界对输入、初始状态、参数、输出和最终状态执行量化与反量化（QDQ）。QuantGRU 和 QuantLSTM 还会在每个时间步校准并量化门控、中间结果和状态更新，导出对应的 `internal_ops` 编码。编译器导出时会检查已量化的标准 GRU/LSTM 节点是否有这些原生编码。只有普通输入、输出和参数编码时，检查会失败。
-
-内部量化点继承适用的全局设置和类型规则。要调整个别量化点，可用 `GRU_config.operator_config` 或 `LSTM_config.operator_config` 覆盖。例如，LSTM 的 `cell_state` 继承全局输出的位宽、符号和对称性，但单独统计自己的 scale 和零点。
+应用包已包含匹配的算子 wheel。`prepare_model()` 保留已替换的循环层，不会自动替换 `torch.nn.GRU` 或 `torch.nn.LSTM`。
 
 | 约束 | QuantGRU / QuantLSTM |
 | --- | --- |
@@ -25,13 +16,11 @@ QuantGRU 和 QuantLSTM 负责循环层内部的量化。AIMET 管理模型的其
 
 上表中的 bias 可选仅指常规 PyTorch 前向计算。导出 ONNX 时，QuantLSTM 可以不带 bias，QuantGRU 则要求 `bias=True`，即使关闭量化也一样。
 
-如果原 GRU 没有 bias，可以在创建 QuantSim 前改用 `bias=True`，将两个 bias 参数都置零，先验证浮点结果是否等价。这样做仍会引入 bias 量化点，必须重新校准并验证量化结果。
+若要导出原来没有 bias 的 GRU，请给**每个方向**补上全零的输入偏置和循环偏置。单向共两个张量，双向共四个。新偏置会引入量化点，替换后须核对浮点结果，再重新校准。
 
-在 CPU 上做普通前向计算时，无需额外关闭梯度。推理时建议使用 `torch.no_grad()` 或 `torch.inference_mode()` 来减小开销。
+### 替换已加载权重的循环层
 
-如果已有 ONNX 模型，可以直接做 ONNX PTQ，无需执行下面的替换步骤。工具会识别支持的标准 GRU/LSTM 节点并调用原生适配器。输入要求见 [ONNX GRU/LSTM 适配](onnx.md#gru--lstm-原生适配)。
-
-下面的代码替换一个已加载浮点权重的 `nn.GRU` 或 `nn.LSTM`。请将 `model.encoder.rnn` 换成模型中实际的循环层属性。有多个循环层时，逐层替换。替换后，权重、方向、bias、布局、设备、参数冻结状态和训练模式均保持不变。
+将 `model.encoder.rnn` 改成实际属性名，有多个循环层时逐层替换。函数默认保留 bias 设置、方向、布局、设备、已有参数的冻结状态和训练模式。对无偏置 GRU，传入 `for_onnx=True` 时会补齐零偏置并冻结新增参数。
 
 ```python
 import torch
@@ -39,7 +28,7 @@ from torch import nn
 from quant_gru import QuantGRU
 from quant_lstm import QuantLSTM
 
-def replace_recurrent_layer(original):
+def replace_recurrent_layer(original, *, for_onnx=False):
     if type(original) not in (nn.GRU, nn.LSTM):
         raise TypeError("expected nn.GRU or nn.LSTM")
     if original.num_layers != 1 or original.dropout != 0:
@@ -50,42 +39,49 @@ def replace_recurrent_layer(original):
     if weight.dtype != torch.float32:
         raise ValueError("requires float32 weights")
     module_type = QuantGRU if isinstance(original, nn.GRU) else QuantLSTM
+    add_bias = for_onnx and isinstance(original, nn.GRU) and not original.bias
     replacement = module_type(
         original.input_size, original.hidden_size,
-        num_layers=1, bias=original.bias, batch_first=original.batch_first,
+        num_layers=1, bias=original.bias or add_bias, batch_first=original.batch_first,
         dropout=0, bidirectional=original.bidirectional,
     ).to(device=weight.device, dtype=weight.dtype)
-    replacement.load_state_dict(original.state_dict(), strict=True)
+    state = original.state_dict()
+    if add_bias:
+        for name, parameter in replacement.named_parameters():
+            if name.startswith("bias_"):
+                state[name] = torch.zeros_like(parameter)
+                parameter.requires_grad_(False)
+    replacement.load_state_dict(state, strict=True)
     for name, parameter in original.named_parameters():
         replacement.get_parameter(name).requires_grad_(parameter.requires_grad)
     replacement.train(original.training)
     return replacement
 
-model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn)
+model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn, for_onnx=True)
 ```
 
-先替换循环层，再准备模型、创建 QuantSim 和优化器。单独创建的原生算子默认使用浮点计算，`prepare_model()` 不会改变其量化开关。
+单独创建的原生算子默认使用浮点计算。用固定输入核对替换前后的输出、最终状态和任务指标，浮点累加结果可能存在微小差异。CPU 前向前请调用 `eval()`，可用 `torch.no_grad()` 或 `torch.inference_mode()` 减小开销。
 
-校准前，先在浮点模式下用固定输入比较替换前后的输出、状态和任务指标。使用 CPU 时，前向计算前要调用 `eval()`。不同实现的浮点累加结果不保证逐位相同。
+### 整模型校准与训练
 
-整模型按以下顺序接入：
+对普通 GRU/LSTM，AIMET 默认只在算子的调用边界对输入、初始状态、参数、输出和最终状态执行量化与反量化（QDQ）。QuantGRU 和 QuantLSTM 还会在每个时间步校准并量化门控、中间结果和状态更新，导出对应的 `internal_ops` 编码。编译器导出时会检查已量化的标准 GRU/LSTM 节点是否有这些原生编码。只有普通输入、输出和参数编码时，检查会失败。
 
-1. 创建与原层形状、方向、bias 和布局一致的 QuantGRU 或 QuantLSTM，严格加载浮点权重。
-2. 调用 `prepare_model()`。创建 `QuantizationSimModel` 时通过 `base_config_file` 传入 JSON1 路径。普通算子的类型规则写在 `op_type` 下，循环层的类型规则写在顶层 `GRU_config` 或 `LSTM_config` 中。原生循环层保留为叶节点，自行管理输入、输出和参数量化。整数 QuantSim 默认开启内部量化，浮点 QuantSim 保留已有的开关状态。
-3. 如果个别节点需要例外，在上一步的构造器中传入 `node_override_config_file`，应用 JSON2 中的 `layer_name_config`。字段说明见[循环层配置](../reference/configuration.md#quantgru-和-quantlstm)。
-4. 调用一次 `compute_encodings` 校准整模型。原生收集器使用同一套量化方案和百分位，跳过已锁定的参数。发生异常时，工具会恢复校准标志。新建的原生循环层默认使用 affine 网格。`defaults.bias_alignment.enabled` 控制 bias 对齐，循环层在算子内部处理两路 bias 和累加器之间的缩放。
-5. 用 `defaults.power_of_2.enabled` 控制整网 Po2。关闭时，原生层保留按自身 `quantization_config.power_of_2.enabled` 得到的校准结果。开启时，普通量化器和原生层都使用全局 `method` 和 `tolerance`，即使模型只有循环层，工具也会执行并验证转换。默认方法为 `"cover_range"`，容差为 `0.02`。设为 `tolerance=0.0` 可关闭容差分支。
-6. 在 CPU 上可以直接评估和导出。在 CUDA 上还可冻结量化参数，用已校准的网格做 QAT。
-7. 配套保存主权重和编码。重建模型后，用相同输入比较恢复前后的输出和任务指标。
+内部量化点继承适用的全局设置和类型规则。要调整个别量化点，可用 `GRU_config.operator_config` 或 `LSTM_config.operator_config` 覆盖。例如，LSTM 的 `cell_state` 继承全局输出的位宽、符号和对称性，但单独统计自己的 scale 和零点。
+
+1. 调用 `prepare_model()`。创建 `QuantizationSimModel` 时通过 `base_config_file` 传入 JSON1 路径。普通算子的类型规则写在 `op_type` 下，循环层的类型规则写在顶层 `GRU_config` 或 `LSTM_config` 中。原生循环层保留为叶节点，自行管理输入、输出和参数量化。整数 QuantSim 默认开启内部量化，浮点 QuantSim 保留已有的开关状态。
+2. 如果个别节点需要例外，在上一步的构造器中同时传入 `node_override_config_file`，按 JSON2 的 `layer_name_config` 覆盖相应字段。
+3. 调用一次 `compute_encodings` 校准整模型。原生收集器使用同一套量化方案和百分位，跳过已锁定的参数。发生异常时，工具会恢复校准标志。新建的原生循环层默认使用 affine 网格。`defaults.bias_alignment.enabled` 控制 bias 对齐，循环层在算子内部处理两路 bias 和累加器之间的缩放。
+4. 用 `defaults.power_of_2.enabled` 控制整网 Po2。关闭时，原生层保留按自身 `quantization_config.power_of_2.enabled` 得到的校准结果。开启时，普通量化器和原生层都使用全局 `method` 和 `tolerance`，即使模型只有循环层，工具也会执行并验证转换。默认方法为 `"cover_range"`，容差为 `0.02`。设为 `tolerance=0.0` 可关闭容差分支。
+5. 在 CPU 上可以直接评估和导出。在 CUDA 上还可冻结量化参数，用已校准的网格做 QAT。
 
 整模型配置在校准前应用。对于已校准或锁定的 GRU 和 LSTM，重复应用相同配置仍可保留
-当前网格，改变位宽、缩放策略或量化开关会报错。整模型配置的字段与限制见[循环层配置](../reference/configuration.md#quantgru-和-quantlstm)。
+当前网格，改变位宽、缩放策略或量化开关会报错。整模型配置的字段与限制见[循环层配置](../reference/quant_config.md#quantgru-和-quantlstm)。
 
 ## 导出和恢复约定
 
 `export_onnx_json()` 生成含标准 GRU/LSTM 节点的 ONNX 模型和符合公共 schema 4 的 `.json` 文件。部署时必须配对使用同一次导出的文件。ONNX 描述浮点计算，整数部署还要求后端能读取编码并支持相应的内部量化点。编码文件不含主权重，也不能代替算子独立的原生参数检查点。
 
-整模型保存、检查点类型和严格恢复步骤见[导出与恢复](../reference/export.md)。
+使用 `sim.get_original_model(sim.model, qdq_weights=False).state_dict()` 保存主权重，另存配套编码。即使保存了完整的 `sim.model.state_dict()`，原生循环层仍需单独恢复编码。
 
 `save_quantizer_encodings()` 和 `export_onnx_json()` 按层的量化开关筛选编码。
 关闭量化的层保留标准浮点 ONNX 节点。启用量化的层须校准或加载有效参数后才能导出。
@@ -96,3 +92,5 @@ model.encoder.rnn = replace_recurrent_layer(model.encoder.rnn)
 恢复时请沿用保存时的模型结构、准备方式和配置。如果某个循环层在保存时使用浮点计算，请在创建整数 QuantSim 后、加载编码前重新应用该层的禁用配置，或显式设置 `use_quantization=False`。恢复旧版本保存的浮点阶段时也要这样做。
 
 如果旧版算子库对编码的解释不同，只替换 JSON 无法保证结果一致。请使用配套的应用包和运行环境。
+
+按原结构和配置严格加载权重、恢复编码后，用相同输入比较保存前后的输出和任务指标。完整示例见 [PyTorch 模型量化](pytorch.md)和[运行 KWS](../../examples/README.md)。

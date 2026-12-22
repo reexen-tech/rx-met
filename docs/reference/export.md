@@ -1,8 +1,8 @@
 # 导出与恢复参考
 
-部署、恢复训练和接续校准需要的文件各不相同。先按下表选择文件，再查看对应的导出和恢复步骤。
+部署和重载 ONNX QuantSim 时，使用同一次导出的 ONNX、编译器 JSON 及模型引用的外置权重。恢复 PyTorch 量化训练时，准备模型检查点、配套编码和原配置。
 
-首次接入请看 [PyTorch 模型量化](../guides/pytorch.md)。已有 ONNX 模型的校准和循环层限制见 [ONNX PTQ](../guides/onnx.md)。配置字段和匹配规则见[量化配置](configuration.md)。
+[导出前检查](#导出前提与校验) · [恢复主权重](#主权重检查点) · [恢复 QuantSim](#quantsim-state_dict) · [恢复阶段编码](#分阶段编码保存与恢复)
 
 ## 制品与用途
 
@@ -10,155 +10,40 @@
 | --- | --- |
 | 主权重检查点 | 保存模型权重及业务所需的网络类型、前处理状态等信息，供 PyTorch 重建模型 |
 | `<prefix>.onnx` | 不含 Q/DQ 的部署图，保存计算结构和模型参数 |
+| 外置权重（如 `<prefix>.data`） | 仅在 ONNX 引用外置数据时需要。交付和重载时保留所有引用文件及其相对位置 |
 | `<prefix>.json` | 与同次 ONNX 配套的公共编译器编码，当前为 schema 4 |
 | 阶段编码 JSON | `save_quantizer_encodings()` 保存的全部或部分量化网格，供分阶段校准和训练恢复 |
 
-部署或重载 ONNX QuantSim 时，请使用同次导出的 `.onnx` 和编译器 `.json`。以导出接口返回的路径为准，忽略旧目录中 AIMET 遗留的 `.encodings` 或 `.aimet.encodings`。要恢复 PyTorch 训练，还需要主权重检查点。运行报告和配置日志见[运行目录与日志](runtime.md)。
+以导出接口返回的路径为准。旧目录中的 `.encodings` 和 `.aimet.encodings` 可忽略。`.meta.json` 和[运行记录](runtime.md)用于诊断和评估。
 
-### 形状算子的继承编码
+## 导出前提与校验
 
-`Flatten`、`Reshape` 等算子只改变形状。输入已经量化时，编译器仍需知道输出用哪个网格。例如，在 `Conv → Flatten` 中，rx-mlir 可以根据 Conv 的输出网格确定 Flatten 的量化类型。
+1. 普通激活使用逐张量网格。逐通道激活仅用于 QuantSim 评估。若已启用，请将相应的 `input_per_channel_quantization` 或 `output_per_channel_quantization` 改为 `false`，重新创建模拟器并校准。权重可以逐通道量化。
+2. 要导出原生循环层，QuantGRU 必须有 bias，即使关闭量化也一样。QuantLSTM 支持 `bias=False`。无偏置 GRU 的处理方法见[循环层约束](../guides/recurrent.md#使用与配置)。
+3. 确保所有启用的量化点都已校准或加载有效编码。两端的 `rx_quant.compute_encodings` 根据配置执行 Po2 转换和 bias 对齐。默认按最终的 `Sb = Sx * Sw` 对齐到 INT32，原生循环层在内部对齐两路 bias。导出和恢复也支持 affine 编码，不会自动重新校准或转换。
+4. PyTorch 需要 QAT 时，先用校准好的网格训练。导出前将 `sim.model` 移到 CPU 并切换到 `eval()` 模式，确认样例输入的静态形状符合部署要求。
 
-因此，PyTorch 导出的编译器 JSON 可以省略这类继承来的端口编码。ONNX PTQ 则会为能推导出网格的浮点数据端口显式写入编码。目前两种导出方式仍有这一区别。
+两端都会把预期编码写入 ONNX 元数据，核对图结构、节点名、形状以及端口和 initializer 的对应关系。每个启用的端口、参数和原生内部量化点都要有匹配的编码，各通道的 scale 必须为有限正数。关闭量化的端口和参数保留浮点值，标量常量和控制输入保持原值。
 
-如果 `load_onnx_ptq_artifacts()` 能沿图推导出继承的网格，文件中就可以省略对应记录。已经写入的编码必须与恢复结果逐项一致。独立量化点仍须提供自己的编码。
+校验失败时，先按报错中的字段路径定位，例如 `encodings.activation_encodings.module_add.output.0`。Torch 允许保留可追溯到原图、后来被简化掉的节点编码。形状算子的例外见[继承编码](#形状算子的继承编码)。
+
+文件校验通过后仍须验证任务精度。失败时已写出的文件只用于排查，不应作为通过验证的部署制品。
 
 ## 导出入口
 
-整模型流程优先使用 [rx_quant API](api.md#导出)，两端都返回包含路径的字典。以下是需要自行控制输入和原图时使用的底层接口。
+整模型流程调用对应框架的 `rx_quant.export_onnx_json(sim, output_dir, filename_prefix)`。从返回字典的 `onnx` 和 `encodings` 获取实际路径。PyTorch 默认复用创建模拟器时的样例输入，若部署批量不同，请显式传入 `dummy_input_shape`。
 
-### PyTorch QuantSim
-
-```python
-from aimet_torch.rx_export import export_onnx_json
-
-onnx_path, encodings_path = export_onnx_json(
-    sim,
-    export_dir="output/export",
-    filename_prefix="model",
-    dummy_input_shape=(1, 49, 20),
-    opset=18,
-)
-```
-
-调用这个接口前，`sim` 必须已完成校准。请按 `forward` 的实际输入设置 `dummy_input_shape`。省略时，底层接口会使用为兼容旧调用而保留的默认形状 `(1, 16000, 1)`，它可能与当前模型不符。
-
-`opset` 默认为 18。导出器使用 PyTorch 的传统导出接口（`dynamo=False`），返回元组 `(onnx_path, encodings_path)`。两个值都是字符串，分别指向最终的 ONNX 和 `.json` 文件。
-
-多输入模型可按 `forward` 的位置参数顺序传入多个 shape、Tensor 或 NumPy 数组。
-数组输入保留实际值、dtype 和 shape，并转到 CPU；shape 输入生成浮点零张量。
-单输入模型继续支持一个 shape tuple。例如双输入 Add：
+下面以已完成校准的 PyTorch 模型为例。ONNX 使用相同的调用方式，改从 `aimet_onnx` 导入 `rx_quant`，跳过 `sim.model.cpu().eval()`。
 
 ```python
-onnx_path, encodings_path = export_onnx_json(
-    sim, export_dir, "two_input_add",
-    dummy_input_shape=(left_array, right_array),
-)
+from aimet_torch import rx_quant
+
+sim.model.cpu().eval()
+files = rx_quant.export_onnx_json(sim, output_dir="output", filename_prefix="model")
+onnx_path, encodings_path = files["onnx"], files["encodings"]
 ```
 
-这里的 `left_array`、`right_array` 是模型所需的实际示例输入，`export_dir` 是输出根目录。
-单输入导出时请求 ONNX 输入名 `input`；多输入时由导出器生成输入名，后处理从生成的图
-读取实际输入名和静态 shape。`filename_prefix` 只能是单个文件名，不能包含目录。
-
-### ONNX QuantSim
-
-```python
-from aimet_onnx.rx_ptq import export_onnx_json
-
-artifacts = export_onnx_json(
-    sim,
-    original_model,
-    output_dir="output/export",
-    filename_prefix="model",
-)
-```
-
-此片段接收 ONNX QuantSim 和对应的原模型。返回字典包含：
-
-| 键 | 值 |
-| --- | --- |
-| `onnx` | Clean ONNX 的 `Path` |
-| `encodings` | 最终编译器 `.json` 的 `Path` |
-| `coverage` | 编译器编码覆盖率记录 |
-| `onnx_shapes` | ONNX shape 补全报告 |
-| `quantization_rules` | 供运行报告使用的配置快照 |
-
-重载时，工具根据 ONNX 记录的端口归属恢复独立输入网格和浮点评估时的舍入方式，再从编译器 JSON 读取实际位宽、scale 和 zero point。例如，即使上游输出使用 A16，下游单独关闭量化的输入端口也会保持关闭。
-
-校准方案和百分位优先使用调用时显式传入的值，其次使用 ONNX 中保存的生效值，最后依次使用 JSON1 和 API 默认值。运行 `run_onnx_ptq()` 或 ONNX PTQ 示例还会生成 `.meta.json` 评估报告。
-
-兼容名称 `export_onnx_compiler_artifacts()` 接受同样的参数，返回与 `export_onnx_json()`
-相同的字典。两框架
-共用编译器字段规范化与校验，框架相关的图处理分别维护。ONNX PTQ 的完整输出、
-metadata 和重载验证见 [ONNX PTQ 编译器制品](../guides/onnx.md)。
-
-## 导出前提与校验
-两端的 `rx_quant.compute_encodings` 先校准全部启用的量化器，再根据 JSON1 执行 Po2 转换和普通层 bias 对齐。对齐默认使用 INT32 和最终的 `Sb = Sx * Sw`。原生循环层使用各自的 bias 网格。导出和恢复支持合法的 affine 编码，均不会再次触发校准或转换。
-
-PyTorch 导出前，先完成模型准备、配置和校准，按目标后端要求执行 Po2 转换和 bias 对齐。如需 QAT，请在这些步骤之后训练。最后将 `sim.model` 移到 CPU 并切换到 eval 模式。
-
-QuantGRU 要求 `bias=True` 才能导出，即使关闭量化也一样。QuantLSTM 支持 `bias=False`。原始 GRU 没有 bias 时，请参阅[循环层约束](../guides/recurrent.md#使用与配置)。
-
-Torch 和 ONNX PTQ 都按实际启用的量化器检查导出文件，并在 ONNX 元数据中记录应有的编码项，供后续独立复验。两者都会检查以下内容。
-
-- 输入、输出和参数编码是否完整，包括输入编号、每个通道及原生 GRU/LSTM 内部编码。
-- 编码值是否与模型一致，scale 是否为正数且有限。
-- ONNX 结构和 shape 是否有效、节点名是否重复，以及原生循环层节点是否匹配。
-- 激活编码是否对应 ONNX 的实际端口，参数编码是否对应 initializer。
-- 启用的端口和参数是否都有对应编码，关闭的端口和参数是否保持浮点。可从上游网格
-  推导的形状算子记录允许省略。
-
-缺少编码、通道缺失、编码值不一致或启用的张量量化器未校准时抛出 `RuntimeError`。
-错误会给出模块及字段，例如 `encodings.activation_encodings.module_add.output.0`。
-标量常量和 shape/index 等非量化输入保留原值。Torch 导出校验时，简化消除的节点
-可以保留有原始图来源的编码。
-
-这项校验不替代精度验证。失败时已写出的文件只用于排查，不应作为通过验证的部署制品。
-
-## 图准备与后处理
-
-### Linear 与量化边界
-
-带偏置的高维 Linear 在导出副本中转换为 Reshape → Gemm → Reshape，保留融合计算
-和原有输入、输出、参数编码；无偏置 Linear 保持单个 MatMul。Gemm 使用原模块名，
-权重与偏置名称保持对应，不新增中间量化位置，也不修改训练侧 QuantSim。
-乘一、加零和单输入 Concat 的量化边界保留在最终 ONNX。
-
-### 静态 MatMul
-
-PyTorch QuantSim 在校准前规范化的静态矩阵乘法，导出为标准右常量 MatMul。
-左常量路径通常含输入和输出的 Transpose，常量转置直接折叠进 initializer；不引入
-自定义 ONNX 算子。外部输入输出形状保持，内部节点和权重存储方向可能变化。
-
-内部 Linear 权重为 `[输出通道, 输入通道]`，ONNX 右权重为
-`[输入通道, 输出通道]`。逐通道 scale 的数量和顺序不变，最终编译器参数编码
-显式记录 `axis=1`；方阵也不能依赖 scale 数量猜测轴。
-权重位于 `param_encodings`，动态输入位于算子的 `input[0]`，同一权重边不重复
-生成另一份激活量化。布局变换沿用原量化网格。
-
-恢复量化模型时，先从原浮点模型开始，重复保存时的模型准备和 QuantSim 创建步骤，再加载保存的 `state_dict` 和编码。规范化后的主权重和 QuantSim 状态使用内部结构的键，不能直接严格加载到未经转换的模型。原始浮点检查点仍可在模型准备之前加载。
-
-如果从旧版的双输入逐张量配置改用逐通道权重量化，请重新校准。不能沿用旧的冻结编码，也不能保证旧优化器状态可以直接用于续训。具体转换见运行目录中的 `config/static_matmul.json`。
-
-### GELU
-
-`prepare_model()` 自动把 `nn.GELU` 和 `F.gelu` 替换为显式计算模块，保留
-`approximate="none"` 的 Erf 公式和 `approximate="tanh"` 的近似公式。
-Div/Erf/Add/Mul/Pow/Tanh 按所选公式参与校准与 QAT，标量常量仍豁免。
-准备必须在创建 QuantSim 前完成；旧浮点权重可复用，原模块边界编码不能覆盖新增
-中间量化器，需要重新校准并评估 QAT 精度。
-
-### BatchNorm 与 FX 参数
-
-KWS 使用 `QuantizableBatchNorm2d`，准备时展开为 Sub/Div/Mul/Add，统计量通过算子
-输入参与校准。标准 BatchNorm 未启用统计量量化时，统计量以浮点形式导出。
-导出器按 FX 参数的使用位置，把 reshape/常量折叠后的 initializer 恢复为参数编码名称，
-不通过参数数值猜测归属。
-
-FX 展开模块的参数只由原模块 `param_quantizers` 量化一次，导出通过 `param_encodings`
-覆盖参数边，不再写一份不同的 activation encoding。普通主权重模型提取会移除辅助
-FX 量化调用；提取 QDQ 权重模型时则把实际执行的参数网格应用到副本。
-旧版同时保存无效父参数编码和子输入编码的阶段文件不保证兼容，应从固定 FP 权重重新校准。
+如果需要自行传入原图或控制底层导出器，参阅 [PyTorch 底层接口](#pytorch-quantsim) 或 [ONNX 底层接口](#onnx-quantsim)。
 
 ## 权重和编码恢复
 
@@ -216,7 +101,7 @@ fresh_sim.model.eval()
 
 如果保存的是 `sim.model.state_dict()`，请先按原配置重建 QuantSim，再加载这份状态。普通量化器的参数和形状取决于图结构和实现版本，因此不能把这份状态当作主权重直接加载到普通模型中。
 
-原生循环层还需要完整的量化参数。如果筛选过 PyTorch state dict 中的条目，请确认恢复编码所需的参数仍然齐全。
+即使保存的是完整 `state_dict`，原生 GRU/LSTM 的内部量化状态也需另存。请配套保存编译器 JSON 或阶段编码。加载权重后，对重建的 `sim.model` 调用 `load_quantizer_encodings()` 恢复编码。保存时关闭量化的循环层，要在加载编码前重新禁用。
 
 旧流程若刻意只把量化模型中的主权重部分加载到新 QuantSim，可以使用非严格加载，
 但必须检查返回的 `missing_keys` 只包含预期的量化器参数、`unexpected_keys` 为空，
@@ -224,9 +109,9 @@ fresh_sim.model.eval()
 
 ### 恢复结果验证
 
-用同一批输入比较保存前后的模型输出，同时比较任务指标，记录设备和容差。KWS 使用 `atol=1e-5` 和 `rtol=1e-4` 比较输出，并核对测试精度。其他模型需要根据自身的数值范围确定容差。
+先核对 `load_report["loaded"]`、`load_report["skipped"]` 和启用的量化器。对同一批输入比较恢复前后的模型输出，记录设备、容差和任务指标。[PyTorch 教程](../guides/pytorch.md#7-严格恢复并比较结果)显式调用 `torch.testing.assert_close`，示例容差为 `atol=1e-5`、`rtol=1e-4`。请按模型的数值范围调整。
 
-KWS 的 `--ptq-only` 模式和 `run_onnx_ptq()` 都以导出前最后实际执行的量化阶段为基准，并使用该阶段的 bias 网格。ONNX PTQ 示例还报告重载后的推理样本数，有标签时会报告任务精度。输出归档只包含实际执行的阶段。
+KWS 示例会在恢复后重新评估，有标签时计算分类精度。ONNX PTQ 示例在 `evaluation.reloaded` 记录推理批次数和可选的分类精度。两个脚本都不对恢复前后的输出做逐元素一致性断言。库函数 `run_onnx_ptq()` 另将重载输出与导出前最终量化状态的输出作比较。
 
 若名称不匹配，先核对模型准备方式、配置和默认位宽。继续 QAT 时，请按 [QAT 冻结要求](../guides/pytorch.md#5-可选cuda-qat)设置量化器和 BatchNorm，固定编码后再创建优化器。
 
@@ -252,3 +137,121 @@ KWS 的 `--ptq-only` 模式和 `run_onnx_ptq()` 都以导出前最后实际执�
 该层量化。原生阶段参数、状态和编码回读规则见 [循环算子接入](../guides/recurrent.md)。
 每个阶段应配套保存配置、模型权重和评估结果，并记录可追溯的校准数据版本与前处理。
 精度结论还应注明模型版本、验证集和复现命令。
+
+## 底层导出接口
+
+### PyTorch QuantSim
+
+```python
+from aimet_torch.rx_export import export_onnx_json
+
+onnx_path, encodings_path = export_onnx_json(
+    sim,
+    export_dir="output/export",
+    filename_prefix="model",
+    dummy_input_shape=(1, 49, 20),
+    opset=18,
+)
+```
+
+按 `forward` 的实际输入设置 `dummy_input_shape`。底层接口省略该参数时使用兼容旧调用的默认形状 `(1, 16000, 1)`。
+
+`opset` 默认为 18。导出器使用 PyTorch 的传统导出接口（`dynamo=False`），返回元组 `(onnx_path, encodings_path)`。两个值都是字符串，分别指向最终的 ONNX 和 `.json` 文件。
+
+多输入模型可按 `forward` 的位置参数顺序传入多个 shape、Tensor 或 NumPy 数组。
+数组输入保留实际值、dtype 和 shape，并转到 CPU；shape 输入生成浮点零张量。
+单输入模型继续支持一个 shape tuple。例如双输入 Add：
+
+```python
+onnx_path, encodings_path = export_onnx_json(
+    sim, export_dir, "two_input_add",
+    dummy_input_shape=(left_array, right_array),
+)
+```
+
+这里的 `left_array`、`right_array` 是模型所需的实际示例输入，`export_dir` 是输出根目录。
+单输入导出时请求 ONNX 输入名 `input`；多输入时由导出器生成输入名，后处理从生成的图
+读取实际输入名和静态 shape。`filename_prefix` 只能是单个文件名，不能包含目录。
+
+### ONNX QuantSim
+
+```python
+from aimet_onnx.rx_ptq import export_onnx_json
+
+artifacts = export_onnx_json(
+    sim,
+    original_model,
+    output_dir="output/export",
+    filename_prefix="model",
+)
+```
+
+此片段接收 ONNX QuantSim 和对应的原模型。返回字典包含：
+
+| 键 | 值 |
+| --- | --- |
+| `onnx` | Clean ONNX 的 `Path` |
+| `encodings` | 最终编译器 `.json` 的 `Path` |
+| `coverage` | 编译器编码覆盖率记录 |
+| `onnx_shapes` | ONNX shape 补全报告 |
+| `quantization_rules` | 供运行报告使用的配置快照 |
+
+重载时，工具根据 ONNX 记录的端口归属恢复独立输入网格和浮点评估时的舍入方式，再从编译器 JSON 读取实际位宽、scale 和 zero point。例如，即使上游输出使用 A16，下游单独关闭量化的输入端口也会保持关闭。
+
+校准方案和百分位优先使用调用时显式传入的值，其次使用 ONNX 中保存的生效值，最后依次使用 JSON1 和 API 默认值。运行 `run_onnx_ptq()` 或 ONNX PTQ 示例还会生成 `.meta.json` 评估报告。
+
+兼容名称 `export_onnx_compiler_artifacts()` 接受同样的参数，返回相同的字典。两端共用[编译器编码规范](compiler.md)。从磁盘重载时，用 `load_onnx_ptq_artifacts(artifacts, dummy_input, providers=providers)`，其中 `dummy_input` 是一份按输入名组织的 NumPy 数组字典。完整示例见 [ONNX PTQ](../guides/onnx.md#输出)。
+
+## 图准备与后处理
+
+### Linear 与量化边界
+
+带偏置的高维 Linear 在导出副本中转换为 Reshape → Gemm → Reshape，保留融合计算
+和原有输入、输出、参数编码；无偏置 Linear 保持单个 MatMul。Gemm 使用原模块名，
+权重与偏置名称保持对应，不新增中间量化位置，也不修改训练侧 QuantSim。
+乘一、加零和单输入 Concat 的量化边界保留在最终 ONNX。
+
+### 静态 MatMul
+
+PyTorch QuantSim 在校准前规范化的静态矩阵乘法，导出为标准右常量 MatMul。
+左常量路径通常含输入和输出的 Transpose，常量转置直接折叠进 initializer；不引入
+自定义 ONNX 算子。外部输入输出形状保持，内部节点和权重存储方向可能变化。
+
+内部 Linear 权重为 `[输出通道, 输入通道]`，ONNX 右权重为
+`[输入通道, 输出通道]`。逐通道 scale 的数量和顺序不变，最终编译器参数编码
+显式记录 `axis=1`；方阵也不能依赖 scale 数量猜测轴。
+权重位于 `param_encodings`，动态输入位于算子的 `input[0]`，同一权重边不重复
+生成另一份激活量化。布局变换沿用原量化网格。
+
+恢复量化模型时，先从原浮点模型开始，重复保存时的模型准备和 QuantSim 创建步骤，再加载保存的 `state_dict` 和编码。规范化后的主权重和 QuantSim 状态使用内部结构的键，不能直接严格加载到未经转换的模型。原始浮点检查点仍可在模型准备之前加载。
+
+如果从旧版的双输入逐张量配置改用逐通道权重量化，请重新校准。不能沿用旧的冻结编码，也不能保证旧优化器状态可以直接用于续训。具体转换见运行目录中的 `config/static_matmul.json`。
+
+### GELU
+
+`prepare_model()` 自动把 `nn.GELU` 和 `F.gelu` 替换为显式计算模块，保留
+`approximate="none"` 的 Erf 公式和 `approximate="tanh"` 的近似公式。
+Div/Erf/Add/Mul/Pow/Tanh 按所选公式参与校准与 QAT，标量常量仍豁免。
+准备必须在创建 QuantSim 前完成；旧浮点权重可复用，原模块边界编码不能覆盖新增
+中间量化器，需要重新校准并评估 QAT 精度。
+
+### BatchNorm 与 FX 参数
+
+KWS 使用 `QuantizableBatchNorm2d`，准备时展开为 Sub/Div/Mul/Add，统计量通过算子
+输入参与校准。标准 BatchNorm 未启用统计量量化时，统计量以浮点形式导出。
+导出器按 FX 参数的使用位置，把 reshape/常量折叠后的 initializer 恢复为参数编码名称，
+不通过参数数值猜测归属。
+
+使用 Percentile 校准时，FX 展开的 BatchNorm 和自定义模块的权重、偏置也按配置的百分位校准。
+FX 展开模块的参数只由原模块 `param_quantizers` 量化一次，导出通过 `param_encodings`
+覆盖参数边，不再写一份不同的 activation encoding。普通主权重模型提取会移除辅助
+FX 量化调用；提取 QDQ 权重模型时则把实际执行的参数网格应用到副本。
+旧版同时保存无效父参数编码和子输入编码的阶段文件不保证兼容，应从固定 FP 权重重新校准。
+
+### 形状算子的继承编码
+
+`Flatten`、`Reshape` 等算子只改变形状。输入已经量化时，编译器仍需知道输出用哪个网格。例如，在 `Conv → Flatten` 中，rx-mlir 可以根据 Conv 的输出网格确定 Flatten 的量化类型。
+
+因此，PyTorch 导出的编译器 JSON 可以省略这类继承来的端口编码。ONNX PTQ 则会为能推导出网格的浮点数据端口显式写入编码。目前两种导出方式仍有这一区别。
+
+如果 `load_onnx_ptq_artifacts()` 能沿图推导出继承的网格，文件中就可以省略对应记录。已经写入的编码必须与恢复结果逐项一致。独立量化点仍须提供自己的编码。

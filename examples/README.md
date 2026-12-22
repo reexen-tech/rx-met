@@ -1,6 +1,6 @@
 # 运行示例
 
-[无需数据的第一次运行](../docs/getting-started.md#运行最小示例) · [Python API](../docs/reference/api.md) · [如何配置 JSON](../docs/reference/configuration.md) · [用户文档](../docs/README.md)
+[无需数据的第一次运行](../docs/getting-started.md#运行最小示例) · [Python API](../docs/reference/api.md) · [如何配置 JSON](../docs/reference/quant_config.md) · [用户文档](../docs/README.md)
 
 两份代码示例展示准备模型、校准、可选 QAT、导出和重新加载，并评估量化前后的任务精度。
 
@@ -128,7 +128,7 @@ python3 examples/quick_start_onnx_ptq.py \
   --calib-dir /datasets/my_model/calib
 ```
 
-`--calib-dir` 接收已预处理的 NPY/NPZ 样本。脚本默认从校准目录旁的 `val/` 读取验证样本；该目录不存在时，用校准样本比较数值。使用 CPU 包时加上 `--device cpu`。量化配置见[示例配置说明](../docs/reference/configuration.md#使用随包示例)。
+`--calib-dir` 接收已预处理的 NPY/NPZ 样本。脚本默认从校准目录旁的 `val/` 读取验证样本；该目录不存在时，用校准样本比较数值。使用 CPU 包时加上 `--device cpu`。量化配置见[示例配置说明](../docs/reference/quant_config.md#使用随包示例)。
 
 对采用标准 KWS 前处理、输入为 `input: float32 [1,49,20]` 的模型，可省略 `--calib-dir`，用 `--data-dir` 指定 Speech Commands v0.02，默认路径为 `/datasets/speech_commands_v0.02`。脚本从共享的 [common/kws_data.py](common/kws_data.py) 加载数据和 MFCC 前处理，生成的特征分别写入本次运行的 `mfcc_feeds/calib/` 和 `mfcc_feeds/val/`。
 

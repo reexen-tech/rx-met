@@ -5,17 +5,15 @@
 
 ## 背景
 
-AIMET 原始 encodings 曾用于调试和重载量化模拟器。目标编译器则按节点输入、节点输出和参数组织编码。部署时，量化器实际使用的 scale 必须与 JSON 中的指数 n 一致，即 scale 等于 `1/2^n`。
+AIMET 原始 encodings 曾用于调试和重载量化模拟器。当时的目标编译器按节点输入、节点输出和参数组织编码，要求量化器实际使用的 scale 与 JSON 中的指数 `n` 满足 `scale = 2^(-n)`。
 
 为了让定点计算中偏置与累加结果使用相同的尺度，Conv、Gemm 和 MatMul 的 bias scale 需满足 `Sb = Sx * Sw`。
 
 ## 决策
 
-最终的 `.json` 采用公共编译器格式。`src/aimet_common/compiler_encodings.py` 统一规范和校验字段，各框架负责转换源网格并将编码映射到图中的节点。分工详见[统一编码导出接口](0003-shared-compiler-encodings.md)。
+最终的 `.json` 采用公共编译器格式。`src/aimet_common/compiler_encodings.py` 统一规范和校验字段，各框架负责转换源网格并将编码映射到图中的节点。分工详见[统一编码导出接口](0011-shared-compiler-encodings.md)。
 
-当前标准流程用同次导出的 ONNX 和编译器 JSON 恢复模型，忽略旧 AIMET 编码文件。模拟器重载所需的端口归属信息保存在 ONNX 中。详见[制品说明](../guides/onnx.md#输出)。
-
-Power-of-2 对齐先修改量化器实际使用的 scale，再根据新值计算 `n`。ONNX 默认采用与项目 PyTorch 导出流程相同的 `cover_range` 规则。其他量化器校准完成后，项目的对齐流程会将 Conv、Gemm 和 MatMul 的 bias scale 设为 `Sb = Sx * Sw`。
+Power-of-2 对齐先修改量化器实际使用的 scale，再根据新值计算 `n`。ONNX 与 PyTorch 默认都采用 `cover_range`。最后用输入和权重的最终 scale 计算 bias scale。
 
 ## 理由
 
@@ -29,12 +27,19 @@ Power-of-2 对齐先修改量化器实际使用的 scale，再根据新值计算
 - 如果只在编码里增加 `n`，保留原来的 scale，两者可能表示不同的网格。
 - 如果把 Po2 留作可选的后处理步骤，发布的文件可能不满足当时部署端的定点计算要求。
 
-## 影响与限制
+## 当时的发布要求
 
 - Clean ONNX 和编译器 encodings 必须作为一组制品使用。
 - 编译器格式是项目接口；字段或 schema 版本变化需要兼容性说明和回归测试。
 - Power-of-2 和 bias 对齐可能改变量化误差，发布验证必须比较 FP32、PTQ、Po2 和
   Clean ONNX 输出。
-- 任一量化器缺少节点输入、节点输出或参数映射时，导出立即失败。
+- 已启用的量化器缺少节点输入、节点输出或参数映射时，导出失败。
 
-使用方法和字段说明见 [`docs/guides/onnx.md`](../guides/onnx.md)。
+## 现行 ONNX PTQ
+
+`run_onnx_ptq()` 可分别关闭两项对齐。部署前需确认目标编译器支持所选网格。
+
+- `enable_po2=False` 保留仿射网格。非 Po2 编码的 `n` 只是舍入后的指数，实际网格以 [`scale`](../reference/compiler.md) 为准。
+- `align_bias_scale=False` 保留独立的 bias 网格。启用对齐时，即使关闭 Po2，仍按 `Sb = Sx * Sw` 计算。
+
+重载使用[同次导出的 ONNX 和编译器 JSON](../guides/onnx.md#输出)。端口归属保存在 ONNX 中，旧 AIMET 编码文件不参与重载。

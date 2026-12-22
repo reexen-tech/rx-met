@@ -60,7 +60,7 @@
     "VE": {"is_quantized": false}
   },
   "op_type": {
-    "common": "按算子类型覆盖默认值，省略字段或填写 null 则继承前一级规则。各算子的填写示例见 docs/reference/configuration.md。",
+    "common": "按算子类型覆盖默认值，省略字段或填写 null 则继承前一级规则。各算子的填写示例见 docs/reference/quant_config.md。",
     "Sigmoid": {"output_signed": false}
   },
   "supergroups": []

@@ -3,7 +3,7 @@
 rx-met 是面向 Linux x86_64 CPU 和 NVIDIA GPU 的小模型量化工具包，提供定制 AIMET、
 QuantGRU、QuantLSTM 和可复现的 CPU / 多 CUDA 运行环境。CPU 支持校准与 PTQ；浮点训练和 QAT 使用 GPU。
 
-**[Python API](docs/reference/api.md) · [JSON 配置与算子查询](docs/reference/configuration.md) · [用户文档](docs/README.md)**
+**[Python API](docs/reference/api.md) · [JSON 配置与算子查询](docs/reference/quant_config.md) · [用户文档](docs/README.md)**
 
 ## 快速开始
 
@@ -18,7 +18,7 @@ QuantGRU、QuantLSTM 和可复现的 CPU / 多 CUDA 运行环境。CPU 支持校
 | 查看输出、交付编译器或恢复训练 | [运行报告](docs/reference/runtime.md) · [导出与恢复](docs/reference/export.md) |
 | 跑完整模型、评估精度 | [KWS 与 ONNX 示例](examples/README.md) |
 
-源码构建、测试、架构和发布见[开发文档](docs/development/README.md)。
+源码构建、测试、架构和发布见[开发与发布](CONTRIBUTING.md#开发与发布)。
 
 ## 仓库结构
 

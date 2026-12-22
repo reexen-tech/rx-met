@@ -1,11 +1,16 @@
 # 参与贡献
 
-本文档说明 rx-met 的公开开发、验证和提交要求。完整运行环境以固定 runtime 与匹配的应用包为准；
-本地开发构建和测试本次修改涉及的模块。
+安装现成应用包请看[安装与首次运行](docs/getting-started.md)。本地开发时，构建并测试本次修改涉及的模块。完整运行环境由固定版本的 runtime 和配套应用包提供。
 
-使用现成应用包阅读[用户使用指南](docs/getting-started.md)。维护者先按
-[公共环境](docs/development/environment.md)准备编译与运行依赖，再按
-[应用包发布](docs/development/release.md)构建、验收和交付。
+## 开发与发布
+
+| 任务 | 参考 |
+| --- | --- |
+| 了解各模块怎样传递模型和量化参数 | [架构](docs/explanation/architecture.md) · [架构决策](docs/explanation/architecture.md#13-架构决策) · [Python 包](src/README.md) |
+| 构建公共环境和原生库 | [环境版本与复用](docs/development/environment.md) · [AIMET 原生库](docs/development/native.md) |
+| 修改 GRU 或 LSTM 的实现 | [集成与验证](docs/development/recurrent.md) · [独立算子](operators/README.md) · [LSTM 执行规格](operators/quant-lstm/docs/README.md) |
+| 核对导出文件，运行回归测试 | [脚本与 CPU/GPU 对照](scripts/README.md) · [测试入口](tests/README.md) |
+| 构建并交付应用包 | [发布流程](docs/development/release.md) · [安装模板维护约定](packaging/README.md) · [版本记录](CHANGELOG.md) |
 
 ## 开发环境
 
@@ -73,8 +78,8 @@ python3 -m tests common release
 - 用户可见行为变化时，更新 `README.md` 或 `docs/` 中对应的用户文档。
 - 每项用户任务指定一个主入口，写全前提、操作、结果和验证方法。读者无需打开其他页面即可完成主流程。相关原理、可选分支和其他任务可用链接补充。
 - 整模型调用或返回值变化时，更新 [Python API](docs/reference/api.md) 与[最小示例](docs/getting-started.md#运行最小示例)。
-- 字段、优先级、算子类型映射和示例写在同一篇 [JSON 配置](docs/reference/configuration.md)中。同步核对 `examples/config/` 的两份 JSON。
-- 新增随包页面时，更新[用户索引](docs/README.md)及 `scripts/release/artifacts.py` 的 `BUNDLE_DOCS`，确保离线用户能打开所有相对链接。维护者专用内容从[开发索引](docs/development/README.md)进入。
+- 字段、优先级、算子类型映射和示例写在同一篇 [JSON 配置](docs/reference/quant_config.md)中。同步核对 `examples/config/` 的两份 JSON。
+- 新增随包页面时，更新[用户索引](docs/README.md)及 `scripts/release/artifacts.py` 的 `BUNDLE_DOCS`，确保离线用户能打开所有相对链接。维护者文档从本页的[开发与发布](#开发与发布)进入。
 - 构建、依赖或发布流程变化时，更新 `docs/development/release.md`。
 - 非显然的架构决策使用 `docs/adr/` 记录背景、决策、影响和备选方案。
 - 面向下一个版本的重要变化写入根目录 `CHANGELOG.md` 的 `[Unreleased]`（不存在时新建）。QuantGRU、QuantLSTM 的集成变更也统一记录在这里，算子目录不维护独立版本日志。

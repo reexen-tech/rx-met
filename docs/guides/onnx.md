@@ -93,7 +93,7 @@ base_config = Path("config/base_config.json")
 node_config = Path("config/node_override_config.json")  # 不需要节点例外时改成 None
 ```
 
-如果输入或权重量化已关闭，而 bias 仍要独立做整数量化，创建模拟器前就要把 `defaults.bias_alignment.enabled` 设为 `false`。字段与优先级见[量化 JSON 配置](../reference/configuration.md)。
+如果输入或权重量化已关闭，而 bias 仍要独立做整数量化，创建模拟器前就要把 `defaults.bias_alignment.enabled` 设为 `false`。字段与优先级见[量化 JSON 配置](../reference/quant_config.md)。
 
 ### 3. 评估浮点模型并创建 QuantSim
 
@@ -221,7 +221,7 @@ print(metadata["restored_quantized_vs_pre_export"])
 </details>
 
 - **保留普通 affine 网格**，给 `compute_encodings()` 或 `run_onnx_ptq()` 传入 `enable_po2=False`。导出与重载都支持 affine。已有 ONNX 元数据不会覆盖本次指定的校准方案。
-- **保留独立 bias 网格**，在 JSON1 设 `defaults.bias_alignment.enabled=false`，或在创建模拟器的 `create_onnx_ptq_sim()`、`run_onnx_ptq()` 中传入 `align_bias_scale=False`。关闭输入或权重量化但保留整数 bias 时，创建阶段就会检查对齐条件。原生层的两路 Linear 在算子内部处理，见 [Bias 编码](../explanation/bias.md#bias-编码差异)。
+- **保留独立 bias 网格**，在 JSON1 设 `defaults.bias_alignment.enabled=false`，或在创建模拟器的 `create_onnx_ptq_sim()`、`run_onnx_ptq()` 中传入 `align_bias_scale=False`。关闭输入或权重量化但保留整数 bias 时，创建阶段就会检查对齐条件。原生层的两路 Linear 在算子内部处理，见 [Bias 编码](../explanation/quantization.md#bias-编码差异)。
 
 ### 核对节点与端口设置
 
@@ -231,7 +231,7 @@ print(metadata["restored_quantized_vs_pre_export"])
 | 负数被截成零 | `*_signed=false` 选择 UINT。它与 `*_symmetric` 独立，无符号对称量化不会自动切回 INT |
 | 多个分支的设置不同 | 共享图输入时各分支可以独立量化。如果实际共用同一量化器且配置冲突，修改前会报错。共享权重也受此限制 |
 | InstanceNorm 类型不匹配 | 按节点自身输入的空间维数选择 1d/2d/3d。图内可能插入 Unsqueeze。秩未知且别名规则不一致时会报错 |
-| MatMul 输入需要不同位宽 | 上游计算输出可保留 INT16，MatMul 数据输入用独立的 INT8 网格。两个动态输入可写 `"input_bitwidth": [8, 8]`，`[8, null]` 表示第二个继承 JSON1。[静态权重](../reference/configuration.md#静态-matmul-的角色配置)写入 `param_encodings` |
+| MatMul 输入需要不同位宽 | 上游计算输出可保留 INT16，MatMul 数据输入用独立的 INT8 网格。两个动态输入可写 `"input_bitwidth": [8, 8]`，`[8, null]` 表示第二个继承 JSON1。[静态权重](../reference/quant_config.md#静态-matmul-的角色配置)写入 `param_encodings` |
 | 端口没有自己的编码 | Transpose、Reshape 等搬运数据的算子可能沿用上游网格。Gather 的 indices、Reshape 的 shape、TopK/MaxPool 索引、Dropout mask、Pad 控制参数以及整数、布尔输入输出不继承浮点数据网格 |
 
 导出时检查真实 dtype、量化器覆盖率和编码归属。向非浮点端口写入编码或给索引端口追加编码会导致导出或恢复失败。schema 4 的 `excluded_layers` 记录排除的节点，ONNX 记录端口禁用状态。重载时用这些记录和共享关系核对网格。数学常量、原生层、Linear 生成的视图和 Conv→BN 内部端口另有[图处理规则](../explanation/onnx.md)。
