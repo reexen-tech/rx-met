@@ -315,7 +315,7 @@ class CompilerGraphValidationTest(unittest.TestCase):
                 document["activation_encodings"].pop("clip")
                 document["param_encodings"]["epsilon"] = encoding(channels=1)
                 document["param_encodings"]["epsilon"]["enc_type"] = "PER_TENSOR"
-                with self.assertRaisesRegex(ValueError, "Clip-only"):
+                with self.assertRaisesRegex(ValueError, "control-only"):
                     validate_compiler_encoding_graph(model, document)
                 model.graph.node.append(helper.make_node("Add", ["y", "epsilon"], ["shifted"], name="shifted"))
                 model.graph.output.append(helper.make_tensor_value_info("shifted", TensorProto.FLOAT, None))

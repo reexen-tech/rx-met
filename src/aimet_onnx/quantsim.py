@@ -159,9 +159,6 @@ op_outputs_to_ignore = [
     "Identity",
 ]
 
-# List of ops whose params are not to be quantized
-op_params_to_ignore = ["Resize"]
-
 allowed_op_type_for_per_channel = ["Conv", "Gemm", "MatMul", "ConvTranspose"]
 
 # List of op types whose input and output quantizers to be tied
@@ -762,16 +759,6 @@ class QuantizationSimModel:
         """
         if name in self._input_roles.control_only or not self._is_quantizable_dtype(name):
             return False
-
-        # Check if the tensor is param to certain ops (eg: Resize)
-        consumer_nodes = self.input_name_to_nodes.get(name)
-        if consumer_nodes:
-            for consumer_node in consumer_nodes:
-                if (
-                    consumer_node.op_type in op_params_to_ignore
-                    and consumer_node.input[0] != name
-                ):  # except first input rest are params (only valid for unary ops)
-                    return False
 
         # Check if the tensor is output of certain ops
         producer_node = self.output_name_to_node.get(name)

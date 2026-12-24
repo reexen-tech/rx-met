@@ -1,50 +1,27 @@
 """Consumer-specific control paths that must not acquire data QDQ grids."""
 
-from collections import defaultdict
 import copy
 import hashlib
 
+from aimet_common.control_ports import TRANSPARENT_OPS, control_inputs, control_roles
+
 from .math_scalar_constants import identify_math_scalar_constants, scalar_attribute_ports
-
-
-_TRANSPARENT_OPS = frozenset({"Identity", "Cast", "Reshape", "Transpose", "Squeeze", "Unsqueeze", "Flatten"})
 
 
 class QuantizationInputRoles:
     """Protect control values and canonical mathematical literal ports.
 
-    Numeric producer inputs keep their ordinary quantization. Transparent views used
-    as bounds read the pre-QDQ source, without changing data consumers.
+    Transparent views used as controls read the pre-QDQ source, without changing
+    other data consumers of the same tensor.
     """
 
     def __init__(self, model):
         self._inputs = {node.name: tuple(node.input) for node in model.graph.node}
         self._producers = {name: copy.deepcopy(node) for node in model.graph.node for name in node.output if name}
-        self._bounds = {(node.name, index): name for node in model.graph.node
-                        if node.op_type == "Clip" and not node.domain
-                        for index, name in enumerate(node.input) if index in (1, 2) and name}
         self.attribute_ports = scalar_attribute_ports(model)
         self.math_scalar_ports = identify_math_scalar_constants(model, attributes=self.attribute_ports)
-        self._raw_ports = {**self._bounds, **self.math_scalar_ports}
-        self.control_ports = set(self._raw_ports)
-        self.control_only = set()
-        consumers = defaultdict(set)
-        for node in model.graph.node:
-            for index, name in enumerate(node.input):
-                if name:
-                    consumers[name].add((node.name, index))
-        outputs = {item.name for item in model.graph.output}
-        pending = list(self._raw_ports.values())
-        while pending:
-            name = pending.pop()
-            if name in self.control_only or name in outputs or not consumers[name] <= self.control_ports:
-                continue
-            self.control_only.add(name)
-            producer = self._producers.get(name)
-            if producer is not None and not producer.domain and producer.op_type in _TRANSPARENT_OPS:
-                port = (producer.name, 0)
-                self.control_ports.add(port)
-                pending.append(producer.input[0])
+        self._raw_ports = {**control_inputs(model), **self.math_scalar_ports}
+        self.control_ports, self.control_only = control_roles(model, self._raw_ports)
 
     def is_control_port(self, node_name, index):
         return (node_name, index) in self.control_ports
@@ -66,7 +43,7 @@ class QuantizationInputRoles:
             if name in raw_values:
                 return raw_values[name]
             producer = self._producers.get(name)
-            if producer is None or producer.domain or producer.op_type not in _TRANSPARENT_OPS:
+            if producer is None or producer.domain not in ("", "ai.onnx") or producer.op_type not in TRANSPARENT_OPS:
                 return name
             source = raw_value(producer.input[0])
             original = runtime[producer.name]

@@ -652,8 +652,11 @@ def _apply_rules(sim, rules, backup, saved_bindings):
     constants.difference_update(sim.param_names)
     external_sources = graph_inputs | constants
     external = {}
-    # Keep compiler attributes raw when another consumer quantizes the same literal.
+    # A global parameter grid would also change compiler attributes and Resize geometry.
     local_inputs = {origin(tensor) for tensor in sim._input_roles.attribute_ports.values()}
+    local_inputs.update(origin(tensor) for node in model.graph.node if node.op_type == "Resize"
+                        for i, tensor in enumerate(node.input)
+                        if tensor and sim._input_roles.is_control_port(node.name, i))
     for n, op, roles, _, settings in plans:
         if n.name in passive_views:
             continue

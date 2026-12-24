@@ -10,8 +10,10 @@ from contextvars import ContextVar
 
 import torch
 from torch.utils import _pytree
+from aimet_common.control_ports import is_control_input
 from aimet_common.rx_config import activation_channel_axis, validate_fused_port
 
+from aimet_torch._base.nn.modules import custom
 from aimet_torch.native_recurrent import named_native_recurrent
 from aimet_torch.onnx_utils import map_torch_types_to_onnx
 from aimet_torch.utils import get_param_channel_axis
@@ -196,6 +198,28 @@ def _onnx_type(module):
     return _operator_type(type(module))
 
 
+def _is_control_input(module, op_type, index):
+    """Map Torch call arguments to ONNX ports without renumbering data grids."""
+    if isinstance(module, (custom.Max, custom.Min)):
+        # The tensor overload is elementwise. A dim argument is already
+        # excluded by its non-floating type during tracing.
+        return False
+    if isinstance(module, custom.Where):
+        op_type = "Where"
+    elif isinstance(module, custom.Interpolate):
+        # interpolate(X, size, scale_factor, ...) has no roi argument.
+        op_type = "Resize"
+        if index == 1:
+            index = 3
+    elif isinstance(module, torch.nn.Embedding):
+        index = 1  # Gather's data input is the embedding weight.
+    elif isinstance(module, (custom.Gather, custom.IndexSelect, custom.Select)) and index == 2:
+        index = 1  # Torch passes dim before the index tensor.
+    elif isinstance(module, custom.Pad) and index == 3:
+        index = 2  # F.pad's fourth argument is constant_value, not axes.
+    return is_control_input(op_type, index)
+
+
 def _operator_type(module_type):
     for cls in module_type.__mro__:
         names = map_torch_types_to_onnx.get(cls)
@@ -348,6 +372,9 @@ def apply_rules(model, rules, *, verbose=False):
         for index in getattr(mod, "_rx_parameter_inputs", ()):
             roles[index] = "parameter"
         typ = _onnx_type(mod)
+        for index in range(len(roles)):
+            if _is_control_input(mod, typ, index):
+                roles[index] = "control"
         fused = getattr(mod, "_rx_fused_ports", ())
         convolution = isinstance(mod, torch.nn.modules.conv._ConvNd)
         group_type = None

@@ -13,6 +13,7 @@ import onnx
 
 from aimet_common.compiler_encoding_coverage import float_recurrent_consumers, validate_declared_encoding_coverage
 from aimet_common.quantization_grid import integer_bounds
+from aimet_common.control_ports import control_inputs, control_roles
 from aimet_common.quantsim_config.compute_ops import is_compute_op, is_grid_preserving_op
 
 
@@ -91,29 +92,7 @@ def _port(entry, kind, index):
 
 
 def _control_roles(model):
-    transparent = {"Identity", "Cast", "Reshape", "Transpose", "Squeeze", "Unsqueeze", "Flatten"}
-    producers = {name: node for node in model.graph.node for name in node.output if name}
-    consumers = defaultdict(set)
-    for node in model.graph.node:
-        for index, name in enumerate(node.input):
-            if name:
-                consumers[name].add((node.name, index))
-    bounds = {(node.name, index): name for node in model.graph.node
-              if node.op_type == "Clip" and node.domain in ("", "ai.onnx")
-              for index, name in enumerate(node.input) if index in (1, 2) and name}
-    ports, control_only = set(bounds), set()
-    graph_outputs = {value.name for value in model.graph.output}
-    pending = list(bounds.values())
-    while pending:
-        name = pending.pop()
-        if name in control_only or name in graph_outputs or not consumers[name] <= ports:
-            continue
-        control_only.add(name)
-        producer = producers.get(name)
-        if producer is not None and producer.domain in ("", "ai.onnx") and producer.op_type in transparent:
-            ports.add((producer.name, 0))
-            pending.append(producer.input[0])
-    return ports, control_only
+    return control_roles(model, control_inputs(model))
 
 
 def omitted_recurrent_points(entry, kind):
@@ -345,7 +324,7 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
         if not _floating(initializer.data_type):
             raise ValueError(f"param_encodings.{name}: encoding on non-floating initializer")
         if name in (control_only if name in initializers else raw_control_only):
-            raise ValueError(f"param_encodings.{name}: encoding on Clip-only control initializer")
+            raise ValueError(f"param_encodings.{name}: encoding on control-only initializer")
     _validate_parameter_channels(model, parameters, raw_initializers | initializers, reference_graph)
     for name, entry in activations.items():
         node = nodes.get(name)
@@ -387,7 +366,7 @@ def validate_compiler_encoding_graph(model, encodings, *, reference_graph=None,
                 if index >= len(tensors) or not tensors[index]:
                     raise ValueError(f"{name}.{kind}[{index}]: nonexistent or empty ONNX port")
                 if kind == "input" and (name, index) in (control_ports if name in nodes else raw_control_ports):
-                    raise ValueError(f"{name}.{kind}[{index}]: encoding on Clip control port")
+                    raise ValueError(f"{name}.{kind}[{index}]: encoding on {node.op_type} control port")
                 if not _floating(node_types.get(tensors[index])):
                     raise ValueError(f"{name}.{kind}[{index}]: encoding on non-floating or unknown ONNX tensor {tensors[index]}")
     consumers = defaultdict(list)

@@ -936,6 +936,20 @@ LSTM 使用同样的 `bias` 配置。部署时应选择目标硬件和编译器�
 
 普通激活设置作用于实际存在的浮点数据端口。整数、布尔张量和控制端口保持原类型，例如 Gather 的索引、Reshape 的形状和 Clip 的上下界。若要单独量化融合内部的连接，请先核对[量化边界](#共享张量与融合)。
 
+PyTorch 和 ONNX 按端口用途区分控制输入和数据输入。开启 VE、覆盖单个节点或设置未量化端口的浮点精度时，控制输入仍保留原值。编译器 JSON 省略控制输入的量化编码，其余输入沿用原始 ONNX 端口编号。一个张量同时用于控制和数据时，数据分支仍可独立量化。
+
+| ONNX 算子 | 保留原值的输入 |
+|---|---|
+| Resize | roi、scales、sizes。opset 10 的 scales 是输入 1，opset 11 起为输入 2 |
+| Reshape、Expand、Tile、TopK | shape、shape、repeats、K |
+| Gather、GatherElements、GatherND | indices |
+| Slice、Split | Slice 的 starts、ends、axes、steps 和 Split 的 split |
+| Squeeze、Unsqueeze、Reduce 系列 | 作为输入传入的 axes |
+| Clip、Pad | Clip 的 min、max 和 Pad 的 pads、axes。Pad 的 constant_value 是数据 |
+| Where | 输入 0 的 condition，数据分支仍用编号 1、2 |
+
+例如，`Resize` 的输入 0 可以使用 INT8，缩放因子 `[1, 1, 2, 2]` 始终保持原值。更新前若已为这些控制端口导出量化编码，请重新校准并配套导出 ONNX 和 JSON。
+
 <details>
 <summary>PyTorch 与 ONNX 的参数角色及合并节点的命名</summary>
 

@@ -120,10 +120,10 @@ class CompilerEncodingConverter:
         if node_name in getattr(self.sim, "_rx_native_recurrent", {}):
             return False  # Native operators supply their complete port/internal schema.
         node = self.original_model.graph.node[node_index]
-        if io_name == "input" and self.input_roles.is_control_port(node_name, io_index):
-            raise ValueError(f"Quantization encoding on ONNX control port: {node_name}.input[{io_index}]")
         tensor = node.input[io_index] if io_name == "input" else node.output[io_index]
         self.graph.validate_encoding_type(tensor)
+        if io_name == "input" and self.input_roles.is_control_port(node_name, io_index):
+            raise ValueError(f"Quantization encoding on ONNX control port: {node_name}.input[{io_index}]")
         node_entry = self.activation.setdefault(node_name, {})
         io_entry = node_entry.setdefault(io_name, {})
         key = str(io_index)
@@ -296,6 +296,9 @@ class CompilerEncodingConverter:
             if len(enabled) > 1:
                 raise RuntimeError(f'{name}: multiple Linear output quantizers: {sorted(enabled)}; '
                                    'recalibrate with one terminal output boundary')
+        for name, quantizer in self.sim.qc_quantize_op_dict.items():
+            if quantizer.enabled:
+                self.graph.validate_encoding_type(name)
         validate_quantizer_state(self.sim)
         literal_values = static_tensors(self.original_model)
         for name in set(self.input_roles.math_scalar_ports.values()):
@@ -323,7 +326,6 @@ class CompilerEncodingConverter:
                     f"请在{quantization_config_hint(self.sim)}中将对应算子的 "
                     "input_per_channel_quantization 或 output_per_channel_quantization 设为 false，并重新校准。"
                 )
-            self.graph.validate_encoding_type(name)
             encoding = self._encoding_from_quantizer(name, quantizer)
             if name in port_names:
                 port_encodings[name] = encoding
