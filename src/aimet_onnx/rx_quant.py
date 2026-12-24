@@ -8,6 +8,7 @@ from aimet_common.rx_config import quantization_config_hint
 from aimet_common.rx_workflow import Workflow, check_exportable
 from .rx_ptq import apply_node_override_config, create_onnx_ptq_sim, export_onnx_json as _export
 from .rx_ptq import po2
+from .rx_ptq.division import DivisionGuard
 from .rx_ptq.validation import validate_quantizer_state
 
 __all__ = ["QuantizationSimModel", "apply_node_override_config", "compute_encodings", "export_onnx_json"]
@@ -40,6 +41,8 @@ def _restore(q, width, signed, symmetric, strict, encodings):
 
 
 class _OnnxWorkflow(Workflow):
+    division_guard = DivisionGuard
+
     def constructor_widths(self):
         return self.sim._activation_type.to_legacy_repr()[1], self.sim._param_type.to_legacy_repr()[1]
 

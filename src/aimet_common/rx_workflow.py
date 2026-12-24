@@ -5,6 +5,7 @@ from copy import deepcopy
 from itertools import chain
 
 from .rx_config import effective_config, quantization_config_hint
+from .rx_division import calibration_samples
 from .run_context import get_run, logged_operation
 from .rx_report import log_quantization_report, operator_snapshot
 
@@ -101,6 +102,8 @@ def _config_summary(rules, config, activation_bw, weight_bw):
 
 
 class Workflow:
+    division_guard = None
+
     def __init__(self, sim, model):
         self.sim = sim
         self.model = model
@@ -119,7 +122,15 @@ class Workflow:
                             key = prefix + field
                             rollback.callback(setattr, config, key, getattr(config, key))
             rollback.callback(_reset_native, previous)
-            report = self._compute(calibration_data, on_stage_end=on_stage_end, **options)
+            with calibration_samples(self.sim, self.division_guard, whole_model=True) as samples:
+                def check_stage(stage, sim):
+                    samples.validate(stage, remember=on_stage_end is not None)
+                    if on_stage_end is not None:
+                        on_stage_end(stage, sim)
+
+                report = self._compute(calibration_data,
+                                       on_stage_end=check_stage if samples is not None else on_stage_end,
+                                       **options)
             rollback.pop_all()
             return report
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from aimet_common.evaluation import classification_accuracy, compare_output_batches, compare_outputs
 from .calibration import inspect_model_input_dtypes, inspect_model_inputs, iter_calibration_feeds
 from .execution import ptq_execution_providers
+from .division import evaluation_check
 
 
 def load_onnx_validation_inputs(model, directory, *, labels=None):
@@ -39,8 +40,11 @@ def evaluate_onnx_dataset(source, feeds, *, reference=None, labels=None,
     else:
         import onnxruntime as ort
         session = ort.InferenceSession(str(source), providers=ptq_execution_providers(providers))
+    check_divisions = evaluation_check(source)
     outputs = []
     for feed in feeds:
+        if check_divisions is not None:
+            check_divisions(feed, len(outputs))
         values = session.run(None, feed)
         try:
             compare_outputs(values, values)

@@ -27,6 +27,7 @@ import torch
 from aimet_common.compiler_encoding_coverage import attach_compiler_encoding_coverage
 from aimet_common.compiler_encodings import finalize_compiler_encodings
 from aimet_common.rx_config import quantization_config_hint
+from aimet_common.rx_workflow import check_exportable
 from aimet_common.run_context import log_details, logged_export, log_print as print
 from .custom_gru_onnx import (
     ensure_custom_gru_op_registered,
@@ -138,6 +139,7 @@ def export_onnx_json(
     - dummy_input_shape 可传单个 shape，或按 forward 参数顺序排列的多个 shape/数组
     - 数组输入保留实际值和 dtype；shape 输入生成浮点零张量
     """
+    check_exportable(sim)
     for name, module in sim.model.named_modules():
         for side in ("input", "output"):
             for index, quantizer in enumerate(getattr(module, f"{side}_quantizers", ())):

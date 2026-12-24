@@ -38,6 +38,7 @@ from .linear import (
 )
 from .po2 import align_onnx_bias_scale, apply_power_of_2_workflow  # legacy module exports
 from .execution import ptq_execution_providers
+from aimet_common.rx_workflow import check_exportable
 from .validation import validate_quantizer_state
 from .gemm import normalize_gemm_coefficients, validate_gemm_coefficients
 from .topk import normalize_topk_length
@@ -364,6 +365,7 @@ def export_onnx_json(
     filename_prefix: str,
 ) -> Dict[str, Any]:
     """Export the paired clean ONNX and compiler encodings JSON."""
+    check_exportable(sim)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 

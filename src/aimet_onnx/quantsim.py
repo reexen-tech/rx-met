@@ -325,7 +325,9 @@ def compute_encodings(sim: "QuantizationSimModel"):
     """
     if hasattr(sim, "_rx_quantization_rules"):
         sim._rx_quantization_rules.log_check(sim)
-    with contextlib.ExitStack() as stack:
+    from aimet_common.rx_division import calibration_samples
+    from .rx_ptq.division import DivisionGuard, record_feeds
+    with calibration_samples(sim, DivisionGuard) as samples, contextlib.ExitStack() as stack:
         if getattr(sim, "_rx_rounding_active", False):
             from .rx_ptq.rules import set_float_rounding
             set_float_rounding(sim, False)
@@ -350,7 +352,8 @@ def compute_encodings(sim: "QuantizationSimModel"):
         from .percentile import calibration_context
         stack.enter_context(calibration_context(sim, enabled_quantizers))
 
-        yield
+        with record_feeds(sim, samples):
+            yield
 
         for op_name, qc_op in enabled_quantizers.items():
             if (
@@ -1772,6 +1775,8 @@ class QuantizationSimModel:
         :param filename_prefix: filename to save encoding files
         :param export_model: If True, then ONNX model is exported. When False, only encodings are exported.
         """
+        from aimet_common.rx_workflow import check_exportable
+        check_exportable(self)
         if quantsim.encoding_version == "0.6.1":
             msg = _red(
                 "Encoding version 0.6.1 was deprecated in favor of 1.0.0 since aimet-onnx==2.1. "
