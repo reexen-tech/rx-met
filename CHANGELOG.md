@@ -4,42 +4,31 @@
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，正式版本遵循
 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
-
-### Changed
-
-- 新建整模型量化任务时，PyTorch 和 ONNX 的 `rx_quant.QuantizationSimModel` 以及 ONNX 的 `create_onnx_ptq_sim`、`run_onnx_ptq` 都要求显式指定 `base_config_file`。可同时传入 `node_override_config_file`，工具合并后再校验。原分步覆盖接口继续可用。
-- 迁移旧调用时，请传入已有 JSON1 文件的路径。若要沿用原内置初值，可显式传入内容为 `{}` 的 JSON 文件。已有制品的重载仍可使用内嵌规则。
-- KWS 和 ONNX PTQ 示例及其发布验证脚本现在要求用 `--base-config` 指定基础配置。沿用随包配置时，传入 `--base-config examples/config/base_config.json`。如需继续使用示例的节点例外，还要加上 `--node-override-config examples/config/node_override_config.json`。省略该选项时只应用基础规则。
-- 整网校准前，终端和 `run.log` 会显示配置来源、默认位宽、TE/VE 分组开关，以及本次采用的校准、Po2 和 bias 对齐策略。
-
-### Fixed
-
-- PyTorch 和 ONNX 共用控制输入判定。开启 VE 后，`Resize` 的空 roi 和缩放因子不再进入量化器，避免空张量执行错误及 Po2 转换改变输出尺寸。导出时保留数据输入的原始端口编号。
-- PyTorch 和 ONNX 会检查校准及验证中的除法分母。浮点模型已有的零值会触发警告，量化新增的零值会中止流程并阻止导出，即使后续掩码隐藏了异常。检查覆盖 PyTorch 局部校准和整模型评估回调。
-- ONNX 更新节点覆盖配置时，即使量化参数保持不变，也会刷新节点匹配统计。
-- KWS 评估遇到 NaN 或 Inf 会在计算准确率前报错。KWS 和 ONNX PTQ 示例使用同一批输入比较导出前和重载后的量化输出，超出容差时会报错。
-
 ## [1.2.1] - 2026-12-21
 
 ### Added
 
-- PyTorch 和 ONNX 分别提供 `aimet_torch.rx_quant` 和 `aimet_onnx.rx_quant`，使用同名接口创建 QuantSim、覆盖节点配置、校准和导出。`compute_encodings()` 只遍历一次校准数据，可通过 `on_stage_end` 分别评估 PTQ 和 Po2 阶段。
-- JSON1 可用 `op_group.TE` 和 `op_group.VE` 分组控制普通算子量化，按算子类型或 JSON2 节点规则设置例外。GRU/LSTM 独立启停，内部量化点可继承对应算子的量化格式。
-- QuantGRU 和 QuantLSTM 支持混合量化，可单独关闭部分门、状态和输出的量化，支持 CUDA QAT。显式传入的初始状态也参与校准。
-- `run.log` 汇总校准样本数、各阶段耗时和制品路径，`debug.log` 记录调试细节。`quantization_report.json` 可按节点查看规则来源、量化器覆盖情况和实际编码。
-- ONNX 校准和评估遇到 NaN 或 Inf 时提供节点和张量诊断。评估失败时按批追踪异常输出的上游分支，帮助定位分母被舍入为零等问题。
+- PyTorch 和 ONNX 分别提供 `aimet_torch.rx_quant` 和 `aimet_onnx.rx_quant`，使用同名接口创建 QuantSim、覆盖节点配置、校准和导出。`compute_encodings()` 只遍历一次用户提供的校准数据，可通过 `on_stage_end` 分别评估 PTQ 和 Po2 阶段。
+- 基础配置（JSON1）新增 `op_group.TE` 和 `op_group.VE`，可分组控制普通算子量化，再按算子类型或节点配置（JSON2）设置例外。
+- QuantGRU 和 QuantLSTM 可独立启停，支持混合量化和 CUDA QAT。门、状态和输出可分别关闭量化，内部量化点可继承对应算子的量化格式。显式传入的初始状态也参与校准。
+- 校准前，终端和 `run.log` 显示配置来源、默认位宽、TE/VE 开关、校准方法、Po2 和 bias 对齐策略。`run.log` 还汇总样本数、阶段耗时和制品路径，`debug.log` 记录调试细节，`quantization_report.json` 记录节点规则来源、量化器覆盖和实际编码。
+- 应用包新增离线文档，包含配置参考、算子索引和导出恢复指南。
 
 ### Changed
 
-- 两端的 `rx_quant` 默认使用 99.99 百分位校准，随后执行 Po2 转换和 bias 对齐。可在 JSON1 的 `defaults` 中分别配置 `calibration`、`power_of_2` 和 `bias_alignment`，显式 API 参数优先。
-- 启用的 bias 先独立校准，再按需对齐到最终输入和权重 scale 的乘积，默认对齐为 INT32。Conv、ConvTranspose、Gemm 和 MatMul 对齐整数 bias 时，需同时启用输入和权重量化。`run_onnx_ptq(align_bias_scale=False)` 现可保留独立的 bias 网格。
+- **新建整模型量化任务必须指定 JSON1 文件路径。** 两端的 `rx_quant.QuantizationSimModel` 和 ONNX 的 `create_onnx_ptq_sim`、`run_onnx_ptq` 推荐使用 `base_config_file`。可同时传入 `node_override_config_file`，合并两份配置后再校验。原分步覆盖接口仍可用。
+- 两端的 `rx_quant` 在 JSON1 未指定校准方法时默认使用第 99.99 百分位校准。随包的 `examples/config/base_config.json` 显式使用 MinMax。JSON1 的 `defaults` 可分别设置 `calibration`、`power_of_2` 和 `bias_alignment`，显式 API 参数优先。
+- 默认在校准后执行 Po2 转换和 INT32 bias 对齐。启用的 bias 先独立校准，再按需对齐到最终输入和权重 scale 的乘积。Conv、ConvTranspose、Gemm 和 MatMul 对齐整数 bias 时，需同时启用输入和权重量化。`run_onnx_ptq(align_bias_scale=False)` 可保留独立的 bias 网格。
 - 相邻算子可共享兼容的量化网格，上游输出和下游输入仍可独立启停。ONNX PTQ 推理可跳过相同网格上的重复舍入，导出时保留两端编码。
 - ONNX 重载时恢复保存的端口绑定和校准设置。显式传入的校准方案和百分位优先于保存值。
-- 应用包新增 `docs/`，包含量化配置、算子索引和导出恢复指南。
+- PyTorch 和 ONNX 在校准及验证时按位置检查除法分母。浮点模型已有的零值触发告警，量化新增的零值会中止流程并阻止导出，即使后续掩码隐藏了异常。检查也覆盖 PyTorch 局部校准和整模型评估回调。含除法的模型会额外回放校准样本。
 
 ### Fixed
 
+- PyTorch 和 ONNX 统一保护控制输入。开启 VE 或节点量化后，`Resize` 的 `roi`、`scales` 和 `sizes` 仍保留原值，避免空 `roi` 导致执行失败或 Po2 转换改变输出尺寸。导出时省略控制输入的量化编码，保留数据输入的原始端口编号。
+- ONNX 更新节点覆盖配置时，即使量化参数保持不变，也会刷新节点匹配统计。
+- KWS 评估遇到 NaN 或 Inf 会在计算准确率前报错。KWS 和 ONNX PTQ 示例使用同一批输入比较导出前和重载后的量化输出，超出容差时会报错。
+- ONNX 校准和评估遇到 NaN 或 Inf 时提供节点和张量诊断。评估失败时按批追踪异常输出的上游分支，修复 CUDA 诊断回放无法读取中间张量的问题。
 - 修复 PyTorch 分阶段加载部分编码后，共享端口或循环层分支改写已锁定网格的问题。加载前检查锁定冲突，FX 重建浮点模型时清除残留量化规则。
 - 修复 ONNX 多分支图中 Concat 和其他消费者相互覆盖输入网格的问题。共享数据常量按各输入端口的规则量化，浮点分支保留原值，Pow 的静态标量指数保持精确。
 - 修正 ONNX Linear 规范化时的参数绑定以及分组 ConvTranspose 的 bias 通道对齐，避免重载后使用错误的 scale。
@@ -47,7 +36,9 @@
 
 ### Upgrade notes
 
-- 从 1.2.0 升级时，请先核对[量化配置](docs/reference/quant_config.md)。未知字段由告警改为报错，未知算子类型也会阻止加载。合法规则未匹配节点时会告警并继续。只改位宽不会重新启用已关闭的量化点。
+- 旧调用若已传入 `config_file`，只需将参数名改为 `base_config_file`。旧参数仍兼容但已弃用，两者不能同时传入。若此前省略了基础配置，请补上 JSON1 路径。要沿用内置初值，可指定内容为 `{}` 的 JSON 文件。重载已有制品时仍可使用内嵌规则。
+- KWS、ONNX PTQ 示例及其发布验证脚本用 `--base-config` 指定基础配置。使用随包配置时传入 `--base-config examples/config/base_config.json`。如需示例中的节点例外，再加上 `--node-override-config examples/config/node_override_config.json`。省略该选项时只应用基础规则。
+- 从 1.2.0 升级时，请核对[量化配置](docs/reference/quant_config.md)。未知字段和未知算子类型会阻止加载，合法规则未匹配节点时会告警并继续。只改位宽不会重新启用已关闭的量化点。若旧制品包含控制端口的量化编码，请重新校准并配套导出 ONNX 和 JSON。
 - GRU/LSTM 的 RX 配置统一使用 `operator_config.bias`，旧键 `bias_ih`、`bias_hh`、`bw`、`br` 会报错。两路偏置各自计算 scale，阶段文件和编译器 JSON 仍用单条 `.bias` 编码。若旧文件把偏置拆成 `.bias_ih` 和 `.bias_hh`，请用原模型和统一配置重新生成编码。
 - PyTorch 的 `load_quantizer_encodings()` 默认锁定导入网格。如需重新校准，加载时显式传入 `allow_overwrite=True`。恢复混合量化阶段前，请先应用保存时的量化点配置。
 - 从源码构建混合量化 CUDA 支持时，需重新编译对应的 QuantGRU 或 QuantLSTM 扩展。直接链接 QuantGRU 的项目请将 `libgru_quant_shared.so` 改为 `libquant_gru_shared.so`。
