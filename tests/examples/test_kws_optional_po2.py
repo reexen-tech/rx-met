@@ -71,8 +71,10 @@ class KwsOptionalPo2Test(unittest.TestCase):
         loaders = {name: loader for name in ('train', 'val', 'test', 'calib')}
 
         def new_model(rnn_type):
+            # Keep the second dense layer so the classifier does not directly
+            # consume a potentially all-zero ReLU on the two calibration samples.
             return example.AttMHRNN(rnn_type=rnn_type, cnn_filters=(2, 1), rnn_layers=1,
-                                     rnn_units=4, heads=1, dense_units=(4,), dropout=0.)\
+                                     rnn_units=4, heads=1, dense_units=(4, 4), dropout=0.)\
                 .to(self.device)
 
         def evaluate(model, *args, **kwargs):
@@ -185,6 +187,23 @@ class KwsOptionalPo2Test(unittest.TestCase):
 
     def test_qat_without_optional_po2_exports_and_restores(self):
         self.check_workflow(ptq_only=False)
+
+    def test_zero_relu_output_can_overflow_aligned_int32_bias(self):
+        layer = nn.Conv2d(4, 1, 1)
+        with torch.no_grad():
+            layer.weight.fill_(.2)
+            layer.bias.fill_(-.43)
+        model = nn.Sequential(nn.ReLU(), layer).eval().to(self.device)
+        inputs = -torch.ones(2, 4, 1, 1, device=self.device)
+        with tempfile.TemporaryDirectory() as directory:
+            config = json.loads(BASE_CONFIG_FILE.read_text())
+            config["defaults"]["power_of_2"]["enabled"] = False
+            config["defaults"]["bias_alignment"].update(enabled=True, bitwidth=32)
+            base = Path(directory) / "base.json"
+            base.write_text(json.dumps(config))
+            sim = kws.QuantizationSimModel(model, inputs, base_config_file=base)
+            with self.assertRaisesRegex(ValueError, "bias.*32.*范围"):
+                kws.compute_encodings(sim, [inputs])
 
     def test_ptq_only_with_optional_po2_exports_and_restores(self):
         for align_bias in (False, True):
