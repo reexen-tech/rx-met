@@ -547,6 +547,8 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
             percentile_value = rx_rules.calibration.get("percentile_value")
         if quant_scheme == QuantScheme.post_training_percentile and percentile_value is not None:
             self.set_percentile_value(percentile_value)
+        from aimet_torch.rx_division import register_sim
+        register_sim(self)
 
     # pylint: disable=arguments-differ
     @overload
@@ -616,8 +618,7 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
             args = (self.model, forward_pass_callback_args)
 
         # Run forward iterations so we can collect statistics to compute the appropriate encodings
-        from aimet_torch.rx_division import record_feeds
-        with record_feeds(self), utils.in_eval_mode(self.model), torch.no_grad(), aimet_nn.compute_encodings(self.model):
+        with utils.in_eval_mode(self.model), torch.no_grad(), aimet_nn.compute_encodings(self.model):
             _ = forward_pass_callback(*args)
 
     def export(

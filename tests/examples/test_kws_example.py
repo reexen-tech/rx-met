@@ -28,6 +28,14 @@ from tests.support.encodings import (
 
 
 class KwsExampleConfigurationTest(unittest.TestCase):
+    def test_nonfinite_scores_fail_before_top1(self):
+        labels = torch.tensor([0])
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                loader = [(torch.tensor([[3., 1.]]), labels), (torch.tensor([[value, 1.]]), labels)]
+                with self.assertRaisesRegex(ValueError, r"NaN .* Inf .*batch=1"):
+                    kws.evaluate(torch.nn.Identity(), loader, "cpu")
+
     def test_base_config_is_required_even_with_node_overrides(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
             kws.parse_args(['--node-override-config', 'nodes.json'])

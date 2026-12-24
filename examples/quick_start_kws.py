@@ -65,6 +65,7 @@ from aimet_torch.rx_quant import (
 )
 from aimet_torch.staged_quantization_utils import load_quantizer_encodings
 from aimet_torch.utils_rx import freeze_quantizer_parameters, set_train_mode_freeze_bn
+from aimet_common.evaluation import classification_accuracy, verify_reloaded_outputs
 from aimet_common.run_context import execution
 from aimet_common.rx_config import read_document
 from examples.common.kws_data import (
@@ -194,14 +195,19 @@ class FeatureLoader:
 # ============================================================================
 # 通用工具
 # ============================================================================
-def evaluate(model, loader, device) -> float:
-    """让模型进入评估模式，返回给定样本的 Top-1 准确率。"""
+def evaluate(model, loader, device, *, outputs=None) -> float:
+    """计算 Top-1 准确率，按需保留各批次得分供重载校验。"""
     model.eval()
     correct, total = 0, 0
     with torch.no_grad():
-        for inputs, labels in loader:
+        for batch, (inputs, labels) in enumerate(loader):
             inputs, labels = inputs.to(device), labels.to(device)
-            preds = model(inputs).max(1).indices
+            scores = model(inputs)
+            if not torch.isfinite(scores).all():
+                raise ValueError(f"KWS 输出含 NaN 或 Inf (batch={batch})")
+            if outputs is not None:
+                outputs.append([scores.detach().cpu().numpy().copy()])
+            preds = scores.max(1).indices
             total += labels.size(0)
             correct += preds.eq(labels).sum().item()
     return correct / total if total else 0.0
@@ -379,8 +385,6 @@ def _create_kws_sim(model, dummy_input, args):
 
 def _run_kws_ptq(args, run):
     """以浮点检查点为起点执行 PTQ、Po2、导出和重载评估。"""
-    from aimet_common.evaluation import classification_accuracy
-
     if not args.fp_checkpoint.is_file():
         raise FileNotFoundError(args.fp_checkpoint)
     run.note_inputs(checkpoint=args.fp_checkpoint)
@@ -447,7 +451,10 @@ def _run_kws_ptq(args, run):
                              allow_overwrite=False, verbose=False)
     with run.step("evaluate_reloaded", "重载模型评估"):
         stage_outputs["restored"] = outputs(restored.model)
+        expected = stage_outputs["po2" if po2_report is not None else "ptq"]
+        comparison = verify_reloaded_outputs([[expected]], [[stage_outputs["restored"]]], labels=labels)
     metadata = {
+        "restored_quantized_vs_pre_export": comparison,
         "quantization_rules": sim.model._rx_quantization_rules.recurrent.snapshot(),
         "quantization_report": sim.model._rx_quantization_report,
         "config_warnings": sim.model._rx_quantization_rules.diagnostics.messages,
@@ -549,7 +556,10 @@ def _run_kws(args, run):
         # 固定量化器和 BN 的仿射参数，让其余可训练参数适应已经选定的量化网格。
         freeze_quantizer_parameters(sim.model, verbose=False, freeze_bn_affine=True)
         qat_finetune(sim, loaders["train"], DEVICE)
-        qat_accuracy = evaluate(sim.model, loaders["test"], DEVICE)
+        # 固定导出前后的测试特征和批次顺序，避免重复提取 MFCC 时引入差异。
+        test_batches = [(x.cpu(), y.cpu()) for x, y in loaders["test"]]
+        qat_outputs = []
+        qat_accuracy = evaluate(sim.model, test_batches, DEVICE, outputs=qat_outputs)
 
     qat_state_pth = run.checkpoints / "att_mh_rnn_kws_qat.pth"
     # 检查点保存未经 QDQ 的主权重，量化编码由导出的 JSON 单独保存。
@@ -574,7 +584,10 @@ def _run_kws(args, run):
         skip_if_not_found=False, allow_overwrite=False, verbose=False,
     )
     with run.step("evaluate_reloaded", "重载模型评估"):
-        reload_accuracy = evaluate(fresh_sim.model, loaders["test"], DEVICE)
+        restored_outputs = []
+        reload_accuracy = evaluate(fresh_sim.model, test_batches, DEVICE, outputs=restored_outputs)
+        labels = torch.cat([y for _, y in test_batches]).numpy()
+        verify_reloaded_outputs(qat_outputs, restored_outputs, labels=labels)
 
     print_accuracy_summary(fp_accuracy, ptq_accuracy, po2_accuracy, qat_accuracy, reload_accuracy)
 

@@ -126,7 +126,8 @@ class Workflow:
                 def check_stage(stage, sim):
                     samples.validate(stage, remember=on_stage_end is not None)
                     if on_stage_end is not None:
-                        on_stage_end(stage, sim)
+                        with samples.guard.observe_validation():
+                            on_stage_end(stage, sim)
 
                 report = self._compute(calibration_data,
                                        on_stage_end=check_stage if samples is not None else on_stage_end,

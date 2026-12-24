@@ -13,7 +13,7 @@ from aimet_torch.power_of_2_quantization import named_generic_quantizers
 from aimet_torch.rx_export.export_onnx_json import export_onnx_json as _export
 from aimet_torch.v2 import nn, quantsim
 from .rx_grids import frozen as _frozen, sync_native, verify_grids
-from .rx_division import DivisionGuard, record_feeds
+from .rx_division import DivisionGuard
 
 
 @logged_operation(capture_config=False, step=("create_sim", "创建 PyTorch QuantSim"), model_init=True)
@@ -61,7 +61,7 @@ class _TorchWorkflow(Workflow):
         utils_rx._bias_alignment_candidates(self.model, calibrated=False)
 
     def calibrate(self, samples):
-        with record_feeds(self.sim), torch.no_grad(), nn.compute_encodings(self.model):
+        with torch.no_grad(), nn.compute_encodings(self.model):
             for sample in samples:
                 self.model(*(sample if isinstance(sample, tuple) else (sample,)))
 

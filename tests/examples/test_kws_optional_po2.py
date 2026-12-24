@@ -170,6 +170,7 @@ class KwsOptionalPo2Test(unittest.TestCase):
                         if not skip_po2:
                             expected_stages.add('po2')
                         self.assertEqual(set(metadata['accuracy']), expected_stages)
+                        self.assertEqual(metadata['restored_quantized_vs_pre_export'][0]['sample_count'], 2)
                         self.assertNotIn('restore_max_abs', metadata)
                         self.assertNotIn('restore_atol', metadata)
                         self.assertNotIn('restore_rtol', metadata)

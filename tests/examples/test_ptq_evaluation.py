@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 import onnx
 
-from aimet_common.evaluation import classification_accuracy, compare_output_batches
+from aimet_common.evaluation import classification_accuracy, compare_output_batches, verify_reloaded_outputs
 from aimet_onnx.rx_ptq import pipeline
 from aimet_onnx.rx_ptq.evaluation import evaluate_onnx_dataset, load_onnx_validation_inputs
 from tests.support import onnx as fixtures
@@ -82,6 +82,22 @@ class PtqEvaluationTest(unittest.TestCase):
                 base_config_file=self.fixture.config, quant_scheme='tf',
                 validation_feeds=[self.fixture.feed, self.fixture.feed],
                 expected_validation_outputs=[expected, expected_second])
+
+    def test_same_top1_does_not_hide_reload_drift(self):
+        scores = np.array([[1., 2.]], dtype=np.float32)
+        expected = [[scores], [scores]]
+        with self.assertRaisesRegex(RuntimeError, "output 0 differs in batch 1"):
+            verify_reloaded_outputs(expected, [[scores], [scores + .01]], labels=[1, 1])
+        with self.assertRaisesRegex(RuntimeError, "batch counts differ"):
+            verify_reloaded_outputs(expected, [[scores]])
+
+    def test_reload_accuracy_threshold_still_applies_within_tolerance(self):
+        expected = np.zeros((200, 2), dtype=np.float32)
+        actual = expected.copy()
+        actual[0, 1] = 1e-6
+        verify_reloaded_outputs([[expected]], [[actual]])
+        with self.assertRaisesRegex(RuntimeError, "0.5 percentage points"):
+            verify_reloaded_outputs([[expected]], [[actual]], labels=[0] * 200)
 
     def test_pipeline_uses_separate_validation_feeds_and_reports_accuracy(self):
         model = fixtures.make_graph()

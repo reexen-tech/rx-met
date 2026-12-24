@@ -493,7 +493,7 @@ def _apply_rules(sim, rules, backup, saved_bindings):
         sim._rx_quantization_rules = rules
         for n, _, _, _, settings in plans:
             sim._rx_quantization_report[n.name].update(match=settings.match, sources=settings.sources)
-        return dict(sim._rx_rule_stats)
+        return _update_rule_stats(sim, len(plans))
     set_float_rounding(sim, False)
     base_owned = sim.__dict__.setdefault("_rx_base_input_owned_io", frozenset(sim._rx_input_owned_io))
     sim._rx_input_owned_io = set(base_owned)
@@ -835,12 +835,20 @@ def _apply_rules(sim, rules, backup, saved_bindings):
     for _, apply in native_plans.values():
         apply()
     sim._rx_last_effective = signature
+    return _update_rule_stats(sim, len(plans))
+
+
+def _update_rule_stats(sim, plan_count):
+    # Explicit JSON2 matches can change even when all effective grids are identical.
+    report = sim._rx_quantization_report
+    matched = sum(bool(entry.get("match")) for entry in report.values())
+    disabled = len(sim._excluded_layer_names)
     sim._rx_rule_stats = {
-        "name_matched": sum(bool(x.get("match")) for x in report.values()),
-        "disabled_ops": len(excluded),
-        "applied_ops": len(plans) - len(excluded),
+        "name_matched": matched,
+        "disabled_ops": disabled,
+        "applied_ops": plan_count - disabled,
         "type_matched": 0,
-        "default_ops": sum(not x.get("match") for x in report.values()),
+        "default_ops": len(report) - matched,
         "ignored_types": [],
         "unsupported_types": [],
     }

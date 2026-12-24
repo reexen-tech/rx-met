@@ -13,6 +13,12 @@
 - KWS 和 ONNX PTQ 示例及其发布验证脚本现在要求用 `--base-config` 指定基础配置。沿用随包配置时，传入 `--base-config examples/config/base_config.json`。如需继续使用示例的节点例外，还要加上 `--node-override-config examples/config/node_override_config.json`。省略该选项时只应用基础规则。
 - 整网校准前，终端和 `run.log` 会显示配置来源、默认位宽、TE/VE 分组开关，以及本次采用的校准、Po2 和 bias 对齐策略。
 
+### Fixed
+
+- PyTorch 和 ONNX 会检查校准及验证中的除法分母。浮点模型已有的零值会触发警告，量化新增的零值会中止流程并阻止导出，即使后续掩码隐藏了异常。检查覆盖 PyTorch 局部校准和整模型评估回调。
+- ONNX 更新节点覆盖配置时，即使量化参数保持不变，也会刷新节点匹配统计。
+- KWS 评估遇到 NaN 或 Inf 会在计算准确率前报错。KWS 和 ONNX PTQ 示例使用同一批输入比较导出前和重载后的量化输出，超出容差时会报错。
+
 ## [1.2.1] - 2026-12-21
 
 ### Added

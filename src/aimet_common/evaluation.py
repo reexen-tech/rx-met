@@ -68,3 +68,22 @@ def classification_accuracy(outputs, labels, *, output_index=0):
         raise ValueError('Classification label exceeds the model output class range')
     correct = int(np.count_nonzero(scores.argmax(axis=1) == labels))
     return {'sample_count': len(labels), 'correct_count': correct, 'top1_accuracy': correct / len(labels)}
+
+
+def verify_reloaded_outputs(expected, actual, *, labels=None, atol=1e-5, rtol=1e-4):
+    """Validate all batches against the quantized model immediately before export."""
+    report = compare_output_batches(expected, actual)
+    for batch_index, (before, after) in enumerate(zip(expected, actual)):
+        for index, (reference, value) in enumerate(zip(before, after)):
+            if not np.allclose(value, reference, atol=atol, rtol=rtol):
+                raise RuntimeError(
+                    f"Restored quantized output {index} differs in batch {batch_index} "
+                    f"(atol={atol}, rtol={rtol}): {compare_outputs(before, after)[index]}"
+                )
+    if labels is not None:
+        original = classification_accuracy(expected, labels)
+        restored = classification_accuracy(actual, labels)
+        if abs(restored["correct_count"] - original["correct_count"]) * 200 >= original["sample_count"]:
+            raise RuntimeError("Restored classification accuracy differs by at least 0.5 percentage points")
+        report[0].update(restored, reference_top1_accuracy=original["top1_accuracy"])
+    return report

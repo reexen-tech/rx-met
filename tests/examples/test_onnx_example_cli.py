@@ -74,6 +74,7 @@ class OnnxExampleCliTest(unittest.TestCase):
         metadata_path, = output.glob('*/exports/gemm.meta.json')
         metadata = json.loads(metadata_path.read_text())
         self.assertEqual(metadata['evaluation']['reloaded']['feed_count'], 2)
+        self.assertEqual(metadata['evaluation']['reloaded']['comparison'][0]['max_abs'], 0.)
         self.assertTrue(metadata['align_bias_scale'])
         self.assertEqual(metadata['bias_align']['modified'], 1)
         payload = json.loads((metadata_path.parent / 'gemm.json').read_text())

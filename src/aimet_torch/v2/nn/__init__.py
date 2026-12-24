@@ -63,26 +63,27 @@ def compute_encodings(model: torch.nn.Module):
     from aimet_torch.native_recurrent import calibrate_native_recurrent
     from aimet_torch.rx_rules import calibration
     from aimet_torch.rx_grids import share_grids, sync_native
+    from aimet_torch.rx_division import record_feeds
 
     if hasattr(model, "_rx_quantization_rules"):
         model._rx_quantization_rules.log_check(model)
     share_grids(model)
-    with (
-        calibration(),
-        calibrate_native_recurrent(model),
-        _register_zero3_forward_hooks(model, use_dummy_params=False),
-        contextlib.ExitStack() as stack,
-    ):
-        for module in model.modules():
-            if isinstance(module, BaseQuantizationMixin):  # pylint: disable=undefined-variable
-                ctx = module.compute_encodings()
-                stack.enter_context(ctx)
-            elif getattr(module, '_param_quantization_enabled', False):
-                from aimet_torch.v2.quantsim.fx_parameters import compute_parameter_encodings
-                stack.enter_context(compute_parameter_encodings(module))
-
-        yield
-    sync_native(model)
+    with record_feeds(model):
+        with (
+            calibration(),
+            calibrate_native_recurrent(model),
+            _register_zero3_forward_hooks(model, use_dummy_params=False),
+            contextlib.ExitStack() as stack,
+        ):
+            for module in model.modules():
+                if isinstance(module, BaseQuantizationMixin):  # pylint: disable=undefined-variable
+                    ctx = module.compute_encodings()
+                    stack.enter_context(ctx)
+                elif getattr(module, '_param_quantization_enabled', False):
+                    from aimet_torch.v2.quantsim.fx_parameters import compute_parameter_encodings
+                    stack.enter_context(compute_parameter_encodings(module))
+            yield
+        sync_native(model)
 
 
 def compute_param_encodings(model: torch.nn.Module):

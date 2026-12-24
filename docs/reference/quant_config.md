@@ -984,13 +984,15 @@ ONNX 将 MatMul 和 Add 合并为 Linear 后，仍按原节点名匹配 JSON2。
 
 如果 `Div` 输出 NaN 或 Inf，先用同一输入比较浮点与量化模型中 `Sqrt` 的输入、输出及 `Div` 的第二个输入。量化可能使 `sqrt(方差 + epsilon)` 中的 epsilon 丢失，也可能把开方后的小正数舍入为零。工具不会自动抬高分母。
 
-PyTorch 和 ONNX 共用同一套除零检查。整模型 PTQ 在校准完成后逐批检查分母，启用 Po2 时还会在转换后再次检查。PyTorch 检查 `Divide` 模块和建图时识别为 `Div` 的函数式除法，ONNX 检查主图的 `Div` 节点。检查在校准和评估时执行，直接调用模型前向不会自动启动检查。
+PyTorch 和 ONNX 共用同一套除零检查。整模型 PTQ 在校准完成后逐批检查分母，启用 Po2 时还会在转换后再次检查。PyTorch 检查 `Divide` 模块和建图时识别为 `Div` 的函数式除法，ONNX 检查主图的 `Div` 节点。
+
+使用局部校准时，PyTorch 的 `with aimet_torch.v2.nn.compute_encodings(sim.model)` 和 ONNX 的 `sim.compute_encodings(feeds)` 都会在校准结束时检查本次输入。PyTorch 需要保留模拟器实例并通过 `sim.model(...)` 执行前向。使用独立验证集时，在 PyTorch 的 `on_stage_end` 回调内调用 `current.model(...)`，或在 ONNX 端调用 `evaluate_onnx_dataset` 并传入模拟器。普通推理时直接运行模型不会自动启动检查。
 
 若某个位置的浮点分母非零、量化后变成零，即使后续 `Where` 或 `Clip` 让最终输出恢复为有限值，也会抛出 `ValueError` 并阻止导出。错误中的 `new_denominator_zeros` 表示新增零值数，`denominator_zeros` 表示该分母的全部零值数。浮点分母原本为零的位置不计入新增零值。最终输出的 NaN 或 Inf 检查仍然生效。
 
 如果量化后分母为零的位置在浮点模型中也都为零，工具会记录 `WARNING` 并允许继续量化和导出。一次量化中每个 `Div` 节点只提醒一次，计数对应首次触发警告的批次。后续批次或 Po2 阶段出现新增零值仍会报错。
 
-检查会回放校准样本，含 `Div` 的模型会产生额外推理和存储开销。样本快照超过 64 MiB 时使用临时文件。PyTorch 在发现零值时创建浮点模型副本进行对照。ONNX 通过 `evaluate_onnx_dataset` 评估独立验证集时也会检查分母。请按报错节点检查分母上游的量化规则，调整配置后重新校准。
+检查会回放校准样本，含 `Div` 的模型会产生额外推理和存储开销。样本快照超过 64 MiB 时使用临时文件。PyTorch 在发现零值时创建浮点模型副本进行对照。请按报错节点检查分母上游的量化规则，调整配置后重新校准。
 
 若后端支持 VE 浮点计算，可以只对出错的节点在 JSON2 设置 `is_quantized: false`。也可在 JSON1 关闭整类算子的端口量化，保留 VE 组的其他设置。
 

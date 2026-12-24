@@ -19,7 +19,7 @@ from aimet_common.compiler_encoding_coverage import (
 )
 from aimet_common.compiler_graph_validation import validate_compiler_encoding_graph
 from aimet_common.defs import QuantizationDataType
-from aimet_common.evaluation import classification_accuracy, compare_output_batches, compare_outputs
+from aimet_common.evaluation import compare_output_batches, compare_outputs, verify_reloaded_outputs
 from aimet_common.run_context import (
     get_run, logged_export, logged_operation, logged_workflow, metadata_output, note_output,
     reuse_config_snapshots,
@@ -522,25 +522,11 @@ def verify_onnx_ptq_artifacts(
                     f"Restored quantized output {index} differs from its pre-export value: {report[index]}"
                 )
         if validation_feeds is not None:
-            restored_outputs, dataset_report = evaluate_onnx_dataset(
-                restored, validation_feeds, reference=expected_validation_outputs,
-                labels=validation_labels, providers=providers,
+            restored_outputs, _ = evaluate_onnx_dataset(
+                restored, validation_feeds, providers=providers,
             )
-            for batch_index, (expected_batch, actual_batch) in enumerate(
-                zip(expected_validation_outputs, restored_outputs)
-            ):
-                for index, (expected, actual) in enumerate(zip(expected_batch, actual_batch)):
-                    if not np.allclose(actual, expected, atol=atol, rtol=rtol):
-                        raise RuntimeError(f"Restored quantized output {index} differs in batch {batch_index}")
-            report = dataset_report["comparison"]
-            if validation_labels is not None:
-                expected_accuracy = classification_accuracy(expected_validation_outputs, validation_labels)
-                correct_gap = abs(dataset_report["correct_count"] - expected_accuracy["correct_count"])
-                if correct_gap * 200 >= expected_accuracy["sample_count"]:
-                    raise RuntimeError("Restored classification accuracy differs by at least 0.5 percentage points")
-                report[0].update({key: dataset_report[key]
-                                  for key in ("sample_count", "correct_count", "top1_accuracy")})
-                report[0]["reference_top1_accuracy"] = expected_accuracy["top1_accuracy"]
+            report = verify_reloaded_outputs(expected_validation_outputs, restored_outputs,
+                                             labels=validation_labels, atol=atol, rtol=rtol)
     return report
 
 

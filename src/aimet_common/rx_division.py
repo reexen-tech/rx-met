@@ -4,7 +4,7 @@ Frontends record calibration inputs and collect boolean nonzero masks at the
 actual denominator ports. All comparisons use the same input and positions.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from tempfile import SpooledTemporaryFile
 
 import numpy as np
@@ -19,6 +19,10 @@ class DivisionGuard:
         # A workflow may evaluate a freshly reloaded model in the same run.
         run = active_run()
         self.warned = set() if run is None else run.__dict__.setdefault("_rx_warned_divisions", set())
+
+    def observe_validation(self):
+        """Frontends with a dedicated dataset evaluator check feeds there."""
+        return nullcontext()
 
     def compare(self, name, denominator, before, after, batch, stage, hint):
         """Compare nonzero masks. Repeated warnings never suppress a new zero."""

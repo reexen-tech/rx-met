@@ -118,6 +118,21 @@ class UnifiedTest(unittest.TestCase):
                     api.compute_encodings(sim, [sample])
                 self.assertEqual(grids(combined), grids(staged))
 
+    def test_same_policy_override_refreshes_match_counts_without_changing_grids(self):
+        for api, name, matched, default in ((tq, "0", "name_matched_count", "default_count"),
+                                            (oq, "conv", "name_matched", "default_ops")):
+            with self.subTest(api=api.__name__):
+                sim, sample = self.create(api)
+                api.compute_encodings(sim, [sample])
+                previous = grids(sim)
+                owner = sim.model if api is tq else sim
+                for enabled in (True, False):
+                    nodes = {name: {"is_input_quantized": True}} if enabled else {}
+                    stats = api.apply_node_override_config(sim, {"layer_name_config": nodes}, verbose=False)
+                    self.assertEqual(bool(owner._rx_quantization_report[name]["match"]), enabled)
+                    self.assertEqual((stats[matched], stats[default]), (1, 0) if enabled else (0, 1))
+                    self.assertEqual(grids(sim), previous)
+
     def test_linear_group_uses_normalized_type(self):
         from tests.support.onnx import make_graph
 

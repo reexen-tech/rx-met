@@ -52,6 +52,7 @@ from aimet_onnx.rx_ptq import (
     load_onnx_validation_inputs,
     write_onnx_ptq_metadata,
 )
+from aimet_common.evaluation import verify_reloaded_outputs
 from aimet_common.run_context import execution
 from aimet_common.rx_config import read_document
 
@@ -295,9 +296,11 @@ def _run_onnx_ptq(run, args) -> None:
 
     # 可选回调用独立样本比较各阶段。只关心最终模型时可省略 on_stage_end。
     evaluations = {"fp32": fp32_evaluation}
+    pre_export_batches = None
 
     def evaluate_stage(name, current):
-        _, result = evaluate_onnx_dataset(
+        nonlocal pre_export_batches
+        pre_export_batches, result = evaluate_onnx_dataset(
             current, evaluation_feeds, reference=fp32_batches, labels=validation_labels, providers=providers
         )
         evaluations[name] = result
@@ -326,8 +329,10 @@ def _run_onnx_ptq(run, args) -> None:
     # 从制品恢复会话，用相同的验证样本评估。
     restored = load_onnx_ptq_artifacts(artifacts, evaluation_feeds[0], providers=providers)
     with run.step("evaluate_reloaded", "重载模型评估"):
-        _, reload_evaluation = evaluate_onnx_dataset(
+        reloaded_batches, reload_evaluation = evaluate_onnx_dataset(
             restored, evaluation_feeds, labels=validation_labels, providers=providers)
+        reload_evaluation["comparison"] = verify_reloaded_outputs(
+            pre_export_batches, reloaded_batches, labels=validation_labels)
         evaluations["reloaded"] = reload_evaluation
         print_accuracy_report("重新加载后的模型", reload_evaluation)
 

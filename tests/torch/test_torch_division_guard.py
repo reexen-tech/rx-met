@@ -11,6 +11,7 @@ from torch import nn
 from aimet_torch._base.nn.modules import custom
 from aimet_torch.rx_export.export_onnx_json import export_onnx_json as export_artifacts
 from aimet_torch.rx_quant import QuantizationSimModel, compute_encodings, export_onnx_json
+from aimet_torch.v2 import nn as quant_nn
 
 
 class _MaskedDivision(nn.Module):
@@ -122,6 +123,32 @@ class TorchDivisionGuardTest(unittest.TestCase):
             sim.export(str(self.root), "unsafe", _inputs())
         with self.assertRaisesRegex(RuntimeError, "校准未完成"):
             export_artifacts(sim, str(self.root), "unsafe", _inputs())
+
+    def test_local_calibration_checks_functional_division_and_can_retry(self):
+        sim = self._sim(_FunctionalDivision(), {"Relu": {"is_output_quantized": True}})
+        with self.assertRaisesRegex(ValueError, "Div.*new_denominator_zeros=1"):
+            with quant_nn.compute_encodings(sim.model):
+                sim.model(*_inputs(1e-5, .25))
+        with self.assertRaisesRegex(RuntimeError, "校准未完成"):
+            export_onnx_json(sim, self.root, "unsafe")
+        with quant_nn.compute_encodings(sim.model):
+            sim.model(*_inputs(.5, .25))
+        self.assertFalse(sim._rx_calibration_incomplete)
+
+    def test_validation_callback_checks_kwargs_and_removes_hooks(self):
+        sim = self._sim()
+        safe = _inputs(.5, .25)
+        hooks = tuple(sim.model._forward_pre_hooks), tuple(sim.model._forward_hooks)
+
+        def validate(stage, current):
+            if stage == "po2":
+                current.model(numerator=safe[0], denominator=_inputs(1e-5, .25)[1])
+
+        with self.assertRaisesRegex(ValueError, "stage=evaluation.*divide_features"):
+            compute_encodings(sim, [safe], on_stage_end=validate)
+        self.assertEqual((tuple(sim.model._forward_pre_hooks), tuple(sim.model._forward_hooks)), hooks)
+        compute_encodings(sim, [safe], on_stage_end=lambda stage, current: current.model(*safe))
+        self.assertFalse(sim._rx_calibration_incomplete)
 
     def test_po2_introduces_a_zero_after_ptq(self):
         sim = self._sim()
